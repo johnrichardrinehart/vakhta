@@ -1,0 +1,101 @@
+{ inputs, ... }:
+{
+  imports = [
+    inputs.git-hooks.flakeModule
+    inputs.treefmt-nix.flakeModule
+  ];
+
+  perSystem =
+    {
+      config,
+      pkgs,
+      ...
+    }:
+    let
+      workspaceSrc = pkgs.lib.fileset.toSource {
+        root = ../..;
+        fileset = pkgs.lib.fileset.unions [
+          ../../Cargo.toml
+          ../../Cargo.lock
+          ../../crates
+        ];
+      };
+    in
+    {
+      treefmt = {
+        projectRootFile = "flake.nix";
+        flakeCheck = false;
+        programs = {
+          deadnix.enable = true;
+          nixfmt.enable = true;
+          prettier.enable = true;
+          rustfmt.enable = true;
+          shellcheck.enable = true;
+          shfmt.enable = true;
+          statix.enable = true;
+          taplo.enable = true;
+        };
+        settings = {
+          global.excludes = [ "Cargo.lock" ];
+          formatter = {
+            shellcheck.includes = [
+              "*.sh"
+              ".envrc"
+            ];
+            shfmt.includes = [
+              "*.sh"
+              ".envrc"
+            ];
+          };
+        };
+      };
+
+      pre-commit.settings.hooks = {
+        treefmt.enable = true;
+        check-added-large-files.enable = true;
+        check-merge-conflicts.enable = true;
+
+        flake-check-before-push = {
+          enable = true;
+          name = "authoritative Nix checks";
+          entry = "${pkgs.nix}/bin/nix flake check --print-build-logs";
+          always_run = true;
+          pass_filenames = false;
+          require_serial = true;
+          stages = [ "pre-push" ];
+        };
+      };
+
+      checks = {
+        c2-fabric = config.packages.c2-fabric;
+        clippy = pkgs.rustPlatform.buildRustPackage {
+          pname = "c2-fabric-clippy";
+          version = "0.1.0";
+          src = workspaceSrc;
+          cargoLock.lockFile = ../../Cargo.lock;
+          nativeBuildInputs = [ pkgs.clippy ];
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --workspace --all-targets -- -D warnings
+            runHook postBuild
+          '';
+          doCheck = false;
+          installPhase = ''
+            touch "$out"
+          '';
+        };
+      };
+
+      devShells.default = pkgs.mkShell {
+        packages = [
+          pkgs.cargo
+          pkgs.clippy
+          pkgs.nixd
+          pkgs.rust-analyzer
+          pkgs.rustc
+          pkgs.rustfmt
+        ];
+        shellHook = config.pre-commit.installationScript;
+      };
+    };
+}
