@@ -1,0 +1,40 @@
+pub mod cas;
+pub mod snapshot;
+
+/// Authoritative Tiny Postgres initial schema migration.
+pub const MIGRATION_001_INIT: &str = include_str!("../migrations/001_init.sql");
+
+#[cfg(test)]
+mod tests {
+    use super::MIGRATION_001_INIT;
+
+    #[test]
+    fn migration_contains_all_authoritative_tables() {
+        let required_tables = [
+            "CREATE TABLE IF NOT EXISTS sessions",
+            "CREATE TABLE IF NOT EXISTS session_turn_digests",
+            "CREATE TABLE IF NOT EXISTS steering_intents",
+            "CREATE TABLE IF NOT EXISTS memory_notes",
+            "CREATE TABLE IF NOT EXISTS memory_evidence",
+            "CREATE TABLE IF NOT EXISTS memory_summary_blocks",
+            "CREATE TABLE IF NOT EXISTS memory_admin_alerts",
+            "CREATE TABLE IF NOT EXISTS memory_reputation_events",
+            "CREATE TABLE IF NOT EXISTS classifier_tags",
+            "CREATE TABLE IF NOT EXISTS classifier_human_overrides",
+            "CREATE TABLE IF NOT EXISTS classifier_corrections",
+            "CREATE TABLE IF NOT EXISTS capability_trust_modes",
+            "CREATE TABLE IF NOT EXISTS capability_budgets",
+            "CREATE TABLE IF NOT EXISTS capability_approvals",
+            "CREATE TABLE IF NOT EXISTS capability_audit_log",
+        ];
+
+        for table in required_tables {
+            assert!(
+                MIGRATION_001_INIT.contains(table),
+                "missing schema definition: {table}"
+            );
+        }
+        assert!(MIGRATION_001_INIT.contains("search_tsv TSVECTOR"));
+        assert!(MIGRATION_001_INIT.contains("USING GIN (search_tsv)"));
+    }
+}
