@@ -1,0 +1,745 @@
+use std::collections::BTreeMap;
+
+use c2_core::broker::{TrustMode, TrustScope};
+use c2_core::memory::{FeedbackKind, Provenance, Scope};
+use c2_core::now_ms;
+use c2_core::session::{HostId, SemanticDelta, SessionId};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("invalid server URL (expected http://host:port): {0}")]
+    InvalidUrl(String),
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+    #[error("server returned HTTP {status}: {body}")]
+    Server { status: u16, body: String },
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "c2ctl", about = "CLI for the c2-fabric control plane")]
+struct Cli {
+    /// Base HTTP URL of the c2-fabric control plane.
+    #[arg(long, env = "C2_SERVER_URL", default_value = "http://127.0.0.1:8080")]
+    server: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// List sessions grouped by classification group and facet.
+    Sessions,
+
+    /// Attach to a session SSE event stream.
+    Attach {
+        /// Session identifier.
+        id: String,
+        /// Observe events without sending interactive steering prompts.
+        #[arg(long)]
+        read_only: bool,
+        /// Catch up from deltas strictly after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        /// Operator name recorded on interactive steering intents.
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+
+    /// Send an idempotent steering prompt to a session.
+    Steer {
+        /// Session identifier.
+        id: String,
+        /// Prompt text.
+        prompt: String,
+        /// Explicit idempotency key (defaults to generated timestamp key).
+        #[arg(long)]
+        request_id: Option<String>,
+        /// Operator name recorded with the intent.
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+
+    /// Apply sticky human classifier overrides to a session.
+    Override(OverrideArgs),
+
+    /// Set capability broker trust mode at global, host, or session scope.
+    Trust {
+        #[arg(value_enum)]
+        scope: CliTrustScope,
+        #[arg(value_enum)]
+        mode: CliTrustMode,
+        /// Host ID or session ID required for host/session scopes.
+        #[arg(long)]
+        target: Option<String>,
+    },
+
+    /// Approve a pending capability approval request.
+    Approve {
+        /// Approval request ID (for example `apr-000001`).
+        req_id: String,
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+
+    /// Reject a pending capability approval request.
+    Reject {
+        /// Approval request ID (for example `apr-000001`).
+        req_id: String,
+        #[arg(long, default_value = "operator")]
+        by: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Inspect and mutate CRDT shared memory.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
+    },
+}
+
+#[derive(Debug, Args)]
+struct OverrideArgs {
+    /// Session identifier.
+    id: String,
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(long)]
+    facet: Option<String>,
+    #[arg(long)]
+    description: Option<String>,
+    #[arg(long)]
+    progress: Option<f32>,
+    #[arg(long, default_value = "operator")]
+    by: String,
+    #[arg(long, default_value = "cli override")]
+    context: String,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTrustScope {
+    Global,
+    Host,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTrustMode {
+    Trusted,
+    Untrusted,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliProvenance {
+    Human,
+    Tool,
+    Agent,
+    Untrusted,
+}
+
+impl From<CliProvenance> for Provenance {
+    fn from(value: CliProvenance) -> Self {
+        match value {
+            CliProvenance::Human => Self::HumanAuthored,
+            CliProvenance::Tool => Self::VerifiedTool,
+            CliProvenance::Agent => Self::TrustedAgent,
+            CliProvenance::Untrusted => Self::UntrustedSource,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommands {
+    /// Add a new CRDT shared-memory note.
+    Note {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        content: String,
+        /// Scope (`global`, `project:<name>`, or `task:<name>`).
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, value_enum, default_value = "human")]
+        provenance: CliProvenance,
+        #[arg(long)]
+        summary_block: Option<String>,
+    },
+    /// Query ranked CRDT shared memory.
+    Query {
+        text: String,
+        #[arg(long, default_value = "cli")]
+        session: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Record positive utility feedback for a note.
+    Useful {
+        note_id: String,
+        #[arg(long, default_value = "cli")]
+        rater: String,
+        #[arg(long, default_value_t = 1.0)]
+        weight: f64,
+    },
+    /// Flag a note as dangerous (quarantines immediately and alerts admins).
+    Dangerous {
+        note_id: String,
+        #[arg(long, default_value = "cli")]
+        rater: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Confirm a dangerous note as an admin and scrub it across replicas.
+    Scrub {
+        note_id: String,
+        #[arg(long, default_value = "admin")]
+        by: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+fn parse_scope(raw: &str) -> Result<Scope, CliError> {
+    if raw.eq_ignore_ascii_case("global") {
+        return Ok(Scope::Global);
+    }
+    if let Some(project) = raw.strip_prefix("project:") {
+        if !project.is_empty() {
+            return Ok(Scope::Project(project.to_string()));
+        }
+    }
+    if let Some(task) = raw.strip_prefix("task:") {
+        if !task.is_empty() {
+            return Ok(Scope::TaskGroup(task.to_string()));
+        }
+    }
+    Err(CliError::InvalidArg(format!(
+        "invalid scope '{raw}'; use global, project:<name>, or task:<name>"
+    )))
+}
+
+fn parse_server(url: &str) -> Result<(String, u16, String), CliError> {
+    let stripped = url
+        .strip_prefix("http://")
+        .ok_or_else(|| CliError::InvalidUrl(url.to_string()))?;
+    let (host_port, base_path) = match stripped.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
+        None => (stripped, String::new()),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            let port_num = p
+                .parse::<u16>()
+                .map_err(|_| CliError::InvalidUrl(url.to_string()))?;
+            (h.to_string(), port_num)
+        }
+        None => (host_port.to_string(), 80),
+    };
+    Ok((host, port, base_path))
+}
+
+async fn send_json_request(
+    server: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, CliError> {
+    let (host, port, base_path) = parse_server(server)?;
+    let stream = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let full_path = format!("{base_path}{path}");
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(full_path)
+        .header("host", format!("{host}:{port}"));
+
+    let payload = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        Bytes::from(serde_json::to_vec(&val)?)
+    } else {
+        Bytes::new()
+    };
+
+    let req = builder
+        .body(Full::new(payload))
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?
+        .to_bytes();
+
+    if !status.is_success() {
+        return Err(CliError::Server {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        });
+    }
+
+    if bytes.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+fn format_grouped_sessions(sessions: &[Value]) -> String {
+    let mut grouped: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
+    for item in sessions {
+        let group = item["classification"]["group"]
+            .as_str()
+            .unwrap_or("ungrouped")
+            .to_string();
+        let facet = item["classification"]["facet"]
+            .as_str()
+            .unwrap_or("general")
+            .to_string();
+        grouped.entry((group, facet)).or_default().push(item);
+    }
+
+    if grouped.is_empty() {
+        return "No sessions found.\n".to_string();
+    }
+
+    let mut out = String::new();
+    for ((group, facet), items) in grouped {
+        out.push_str(&format!("[{group} / {facet}]\n"));
+        for item in items {
+            let sid = item["session"]["session_id"].as_str().unwrap_or("?");
+            let host = item["session"]["host_id"].as_str().unwrap_or("?");
+            let epoch = item["session"]["epoch"].as_u64().unwrap_or(0);
+            let status = item["session"]["status"].as_str().unwrap_or("?");
+            let progress = item["classification"]["progress"].as_f64().unwrap_or(0.0);
+            let sticky = if item["has_human_overrides"].as_bool().unwrap_or(false) {
+                " [sticky]"
+            } else {
+                ""
+            };
+            let desc = item["classification"]["description"].as_str().unwrap_or("");
+            out.push_str(&format!(
+                "  - {sid} host={host} epoch={epoch} status={status} progress={:.0}%{sticky} {desc}\n",
+                progress * 100.0
+            ));
+        }
+    }
+    out
+}
+
+async fn run_attach(
+    server: &str,
+    id: &str,
+    read_only: bool,
+    since_seq: u64,
+    by: &str,
+) -> Result<(), CliError> {
+    let (host, port, base_path) = parse_server(server)?;
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let path = format!("{base_path}/v1/sessions/{id}/events?since_seq={since_seq}");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let n = reader.read_line(&mut header).await?;
+        if n == 0 || header == "\r\n" {
+            break;
+        }
+    }
+
+    if !read_only {
+        let server_owned = server.to_string();
+        let id_owned = id.to_string();
+        let by_owned = by.to_string();
+        tokio::spawn(async move {
+            let mut stdin = BufReader::new(tokio::io::stdin());
+            let mut input = String::new();
+            while let Ok(n) = stdin.read_line(&mut input).await {
+                if n == 0 {
+                    break;
+                }
+                let prompt = input.trim().to_string();
+                input.clear();
+                if prompt.is_empty() {
+                    continue;
+                }
+                let req_id = format!("cli-{}", now_ms());
+                let _ = send_json_request(
+                    &server_owned,
+                    Method::POST,
+                    &format!("/v1/sessions/{id_owned}/steer"),
+                    Some(json!({
+                        "request_id": req_id,
+                        "prompt": prompt,
+                        "requested_by": by_owned,
+                    })),
+                )
+                .await;
+            }
+        });
+    }
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(payload) = line.strip_prefix("data:") {
+            if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
+                println!(
+                    "[seq={} epoch={} {:?}] {}",
+                    delta.seq,
+                    delta.epoch.value(),
+                    delta.kind,
+                    delta.summary
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Commands::Sessions => {
+            let val = send_json_request(&cli.server, Method::GET, "/v1/sessions", None).await?;
+            let list = val.as_array().cloned().unwrap_or_default();
+            print!("{}", format_grouped_sessions(&list));
+        }
+        Commands::Attach {
+            id,
+            read_only,
+            since_seq,
+            by,
+        } => {
+            run_attach(&cli.server, &id, read_only, since_seq, &by).await?;
+        }
+        Commands::Steer {
+            id,
+            prompt,
+            request_id,
+            by,
+        } => {
+            let req_id = request_id.unwrap_or_else(|| format!("steer-{}", now_ms()));
+            let resp = send_json_request(
+                &cli.server,
+                Method::POST,
+                &format!("/v1/sessions/{id}/steer"),
+                Some(json!({
+                    "request_id": req_id,
+                    "prompt": prompt,
+                    "requested_by": by,
+                })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Override(args) => {
+            let resp = send_json_request(
+                &cli.server,
+                Method::POST,
+                &format!("/v1/sessions/{}/override", args.id),
+                Some(json!({
+                    "group": args.group,
+                    "facet": args.facet,
+                    "description": args.description,
+                    "progress": args.progress,
+                    "overridden_by": args.by,
+                    "context_snippet": args.context,
+                })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Trust {
+            scope,
+            mode,
+            target,
+        } => {
+            let trust_scope = match scope {
+                CliTrustScope::Global => TrustScope::Global,
+                CliTrustScope::Host => {
+                    let h = target.ok_or_else(|| {
+                        CliError::InvalidArg("--target <host-id> is required for host scope".into())
+                    })?;
+                    TrustScope::Host(HostId::new(h))
+                }
+                CliTrustScope::Session => {
+                    let s = target.ok_or_else(|| {
+                        CliError::InvalidArg(
+                            "--target <session-id> is required for session scope".into(),
+                        )
+                    })?;
+                    TrustScope::Session(SessionId::new(s))
+                }
+            };
+            let trust_mode = match mode {
+                CliTrustMode::Trusted => TrustMode::Trusted,
+                CliTrustMode::Untrusted => TrustMode::Untrusted,
+            };
+            let resp = send_json_request(
+                &cli.server,
+                Method::POST,
+                "/v1/trust-mode",
+                Some(json!({
+                    "scope": trust_scope,
+                    "mode": trust_mode,
+                })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Approve { req_id, by } => {
+            let resp = send_json_request(
+                &cli.server,
+                Method::POST,
+                &format!("/v1/approvals/{req_id}/resolve"),
+                Some(json!({
+                    "approved": true,
+                    "actor": by,
+                })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Reject { req_id, by, reason } => {
+            let resp = send_json_request(
+                &cli.server,
+                Method::POST,
+                &format!("/v1/approvals/{req_id}/resolve"),
+                Some(json!({
+                    "approved": false,
+                    "actor": by,
+                    "reason": reason,
+                })),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Memory { action } => match action {
+            MemoryCommands::Note {
+                session,
+                content,
+                scope,
+                provenance,
+                summary_block,
+            } => {
+                let parsed_scope = parse_scope(&scope)?;
+                let prov: Provenance = provenance.into();
+                let resp = send_json_request(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/memory/notes",
+                    Some(json!({
+                        "session_id": session,
+                        "scope": parsed_scope,
+                        "provenance": prov,
+                        "content": content,
+                        "summary_block_id": summary_block,
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MemoryCommands::Query {
+                text,
+                session,
+                scope,
+                limit,
+            } => {
+                let parsed_scope = parse_scope(&scope)?;
+                let resp = send_json_request(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/memory/query",
+                    Some(json!({
+                        "requesting_session": session,
+                        "scope": parsed_scope,
+                        "query_text": text,
+                        "limit": limit,
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MemoryCommands::Useful {
+                note_id,
+                rater,
+                weight,
+            } => {
+                let resp = send_json_request(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/memory/feedback",
+                    Some(json!({
+                        "note_id": note_id,
+                        "rater_session": rater,
+                        "kind": FeedbackKind::Useful,
+                        "weight": weight,
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MemoryCommands::Dangerous {
+                note_id,
+                rater,
+                reason,
+            } => {
+                let resp = send_json_request(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/memory/feedback",
+                    Some(json!({
+                        "note_id": note_id,
+                        "rater_session": rater,
+                        "kind": FeedbackKind::Dangerous,
+                        "weight": 1.0,
+                        "reason": reason,
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MemoryCommands::Scrub {
+                note_id,
+                by,
+                reason,
+            } => {
+                let resp = send_json_request(
+                    &cli.server,
+                    Method::POST,
+                    &format!("/v1/memory/scrub/{note_id}"),
+                    Some(json!({
+                        "actor": by,
+                        "reason": reason,
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_required_subcommands() {
+        let cli = Cli::try_parse_from(["c2ctl", "sessions"]).expect("sessions");
+        assert!(matches!(cli.command, Commands::Sessions));
+
+        let cli =
+            Cli::try_parse_from(["c2ctl", "attach", "sess-1", "--read-only"]).expect("attach");
+        assert!(matches!(
+            cli.command,
+            Commands::Attach {
+                read_only: true,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["c2ctl", "steer", "sess-1", "run tests"]).expect("steer");
+        assert!(matches!(cli.command, Commands::Steer { .. }));
+
+        let cli = Cli::try_parse_from(["c2ctl", "trust", "host", "untrusted", "--target", "h1"])
+            .expect("trust");
+        assert!(matches!(cli.command, Commands::Trust { .. }));
+
+        let cli = Cli::try_parse_from(["c2ctl", "approve", "apr-000001"]).expect("approve");
+        assert!(matches!(cli.command, Commands::Approve { .. }));
+
+        let cli = Cli::try_parse_from(["c2ctl", "reject", "apr-000001", "--reason", "nope"])
+            .expect("reject");
+        assert!(matches!(cli.command, Commands::Reject { .. }));
+
+        let cli = Cli::try_parse_from([
+            "c2ctl",
+            "memory",
+            "dangerous",
+            "100:sess-1:1",
+            "--reason",
+            "unsafe",
+        ])
+        .expect("memory dangerous");
+        assert!(matches!(
+            cli.command,
+            Commands::Memory {
+                action: MemoryCommands::Dangerous { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn grouped_session_formatter_renders_groups_and_sticky_marker() {
+        let formatted = format_grouped_sessions(&[json!({
+            "session": {
+                "session_id": "sess-1",
+                "host_id": "host-a",
+                "epoch": 2,
+                "status": "active"
+            },
+            "classification": {
+                "group": "platform",
+                "facet": "storage",
+                "description": "CAS failover",
+                "progress": 0.5
+            },
+            "has_human_overrides": true
+        })]);
+        assert!(formatted.contains("[platform / storage]"));
+        assert!(formatted.contains("sess-1"));
+        assert!(formatted.contains("[sticky]"));
+    }
+}
