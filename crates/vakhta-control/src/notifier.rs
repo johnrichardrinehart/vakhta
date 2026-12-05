@@ -2,13 +2,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use c2_core::broker::{ApprovalRequest, Capability, TrustMode};
 use http::{Method, Request};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+use vakhta_core::broker::{ApprovalRequest, Capability, TrustMode};
 
 /// Payload dispatched to operators when a capability request requires approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +132,7 @@ impl ApprovalNotifier for HttpNtfyNotifier {
             let body = serde_json::to_vec(&notification)
                 .map_err(|err| format!("ntfy encode failed: {err}"))?;
             let title = format!(
-                "c2-fabric approval {} ({:?})",
+                "vakhta approval {} ({:?})",
                 notification.approval_id, notification.capability
             );
             let req = Request::builder()
@@ -142,7 +142,7 @@ impl ApprovalNotifier for HttpNtfyNotifier {
                 .header("content-type", "application/json")
                 .header("title", title)
                 .header("priority", "high")
-                .header("tags", "shield,c2-fabric")
+                .header("tags", "shield,vakhta")
                 .body(Full::new(Bytes::from(body)))
                 .map_err(|err| format!("ntfy request build failed: {err}"))?;
 

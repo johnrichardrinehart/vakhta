@@ -13,19 +13,19 @@
     in
     {
       packages = {
-        c2-fabric = pkgs.rustPlatform.buildRustPackage {
-          pname = "c2-fabric";
+        vakhta = pkgs.rustPlatform.buildRustPackage {
+          pname = "vakhta";
           version = "0.1.0";
           src = workspaceSrc;
           cargoLock.lockFile = ../../Cargo.lock;
           doCheck = true;
           meta = {
-            description = "Control plane, CRDT memory, capability broker, and CLI for c2-fabric";
-            mainProgram = "c2ctl";
+            description = "Control plane, CRDT memory, capability broker, and CLI for vakhta";
+            mainProgram = "vakhta";
           };
         };
 
-        default = config.packages.c2-fabric;
+        default = config.packages.vakhta;
       };
     };
 }

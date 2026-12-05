@@ -10,27 +10,27 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use c2_core::broker::{
-    ApprovalRequest, ApprovalStatus, AuditEntry, BrokerDecision, BrokerError, Capability,
-    CapabilityRequest, TrustMode, TrustScope,
-};
-use c2_core::classifier::{HumanOverrides, SessionClassification};
-use c2_core::memory::{
-    AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
-    QuarantineStatus, RankedMemory, Scope, ScrubResult,
-};
-use c2_core::now_ms;
-use c2_core::session::{
-    DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SteeringIntent,
-    SteeringReceipt,
-};
-use c2_storage::cas::{MultiBackendCas, StorageError};
-use c2_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+use vakhta_core::broker::{
+    ApprovalRequest, ApprovalStatus, AuditEntry, BrokerDecision, BrokerError, Capability,
+    CapabilityRequest, TrustMode, TrustScope,
+};
+use vakhta_core::classifier::{HumanOverrides, SessionClassification};
+use vakhta_core::memory::{
+    AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
+    QuarantineStatus, RankedMemory, Scope, ScrubResult,
+};
+use vakhta_core::now_ms;
+use vakhta_core::session::{
+    DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SteeringIntent,
+    SteeringReceipt,
+};
+use vakhta_storage::cas::{MultiBackendCas, StorageError};
+use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::notifier::{ApprovalNotification, ApprovalNotifier};
 use crate::restate::RestateAwakeableRegistry;

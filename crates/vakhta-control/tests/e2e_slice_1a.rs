@@ -4,20 +4,20 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use c2_control::{
-    ApprovalNotification, ApprovalNotifier, AwakeableState, ControlPlane, HttpNtfyNotifier,
-    RecordingNotifier, build_router,
-};
-use c2_core::broker::{ApprovalStatus, BrokerDecision, Capability, TrustMode};
-use c2_core::memory::{MemoryNote, MemoryQuery, QuarantineStatus, RankedMemory, Scope};
-use c2_core::session::{DeltaKind, SemanticDelta, SessionId, SteeringReceipt};
-use c2_storage::cas::{FsObjectStore, MemoryObjectStore, MultiBackendCas, ObjectStore};
-use c2_storage::snapshot::JsonFileSnapshotStore;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
+use vakhta_control::{
+    ApprovalNotification, ApprovalNotifier, AwakeableState, ControlPlane, HttpNtfyNotifier,
+    RecordingNotifier, build_router,
+};
+use vakhta_core::broker::{ApprovalStatus, BrokerDecision, Capability, TrustMode};
+use vakhta_core::memory::{MemoryNote, MemoryQuery, QuarantineStatus, RankedMemory, Scope};
+use vakhta_core::session::{DeltaKind, SemanticDelta, SessionId, SteeringReceipt};
+use vakhta_storage::cas::{FsObjectStore, MemoryObjectStore, MultiBackendCas, ObjectStore};
+use vakhta_storage::snapshot::JsonFileSnapshotStore;
 
 async fn send_json(
     router: &Router,
@@ -283,7 +283,7 @@ async fn untrusted_mode_forces_justification_approval_awakeable_and_ntfy_webhook
     let captured_ntfy: Arc<Mutex<Vec<ApprovalNotification>>> = Arc::new(Mutex::new(Vec::new()));
     let ntfy_sink = captured_ntfy.clone();
     let ntfy_app = Router::new().route(
-        "/c2-approvals",
+        "/vakhta-approvals",
         post(move |Json(payload): Json<ApprovalNotification>| {
             let sink = ntfy_sink.clone();
             async move {
@@ -305,7 +305,7 @@ async fn untrusted_mode_forces_justification_approval_awakeable_and_ntfy_webhook
         1,
     ));
     let notifier: Arc<dyn ApprovalNotifier> = Arc::new(HttpNtfyNotifier::new(format!(
-        "http://{ntfy_addr}/c2-approvals"
+        "http://{ntfy_addr}/vakhta-approvals"
     )));
     let cp = ControlPlane::open(snapshot_store, cas, notifier).expect("open cp");
     let router = build_router(cp.clone());
@@ -390,7 +390,7 @@ async fn untrusted_mode_forces_justification_approval_awakeable_and_ntfy_webhook
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let resolved: c2_core::broker::ApprovalRequest =
+    let resolved: vakhta_core::broker::ApprovalRequest =
         serde_json::from_value(resolved_val).expect("decode resolved");
     assert!(matches!(resolved.status, ApprovalStatus::Approved { .. }));
     assert!(matches!(

@@ -465,7 +465,7 @@ mod tests {
             host_id: HostId::new("host-1"),
             session_id: SessionId::new("sess-1"),
             capability: cap,
-            resource: "repo/c2-fabric".to_string(),
+            resource: "repo/vakhta".to_string(),
             justification: justification.to_string(),
             estimated_cost_units: cost,
             timestamp_ms: 1_000,

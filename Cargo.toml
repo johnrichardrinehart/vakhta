@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/c2-core",
-  "crates/c2-storage",
-  "crates/c2-control",
-  "crates/c2-cli",
+  "crates/vakhta-core",
+  "crates/vakhta-storage",
+  "crates/vakhta-control",
+  "crates/vakhta-cli",
 ]
 
 [workspace.package]

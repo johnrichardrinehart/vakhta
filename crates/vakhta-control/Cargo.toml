@@ -1,18 +1,18 @@
 [package]
-name = "c2-control"
+name = "vakhta-control"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "c2-controld"
+name = "vakhtad"
 path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
-c2-core = { path = "../c2-core" }
-c2-storage = { path = "../c2-storage" }
+vakhta-core = { path = "../vakhta-core" }
+vakhta-storage = { path = "../vakhta-storage" }
 futures-core.workspace = true
 http.workspace = true
 http-body-util.workspace = true

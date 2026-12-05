@@ -67,9 +67,9 @@
       };
 
       checks = {
-        c2-fabric = config.packages.c2-fabric;
+        vakhta = config.packages.vakhta;
         clippy = pkgs.rustPlatform.buildRustPackage {
-          pname = "c2-fabric-clippy";
+          pname = "vakhta-clippy";
           version = "0.1.0";
           src = workspaceSrc;
           cargoLock.lockFile = ../../Cargo.lock;

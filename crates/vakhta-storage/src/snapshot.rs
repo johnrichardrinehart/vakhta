@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use c2_core::broker::CapabilityBroker;
-use c2_core::classifier::ClassifierRegistry;
-use c2_core::memory::MemoryStore;
-use c2_core::session::{SessionId, SessionState};
 use serde::{Deserialize, Serialize};
+use vakhta_core::broker::CapabilityBroker;
+use vakhta_core::classifier::ClassifierRegistry;
+use vakhta_core::memory::MemoryStore;
+use vakhta_core::session::{SessionId, SessionState};
 
 use crate::cas::StorageError;
 
@@ -91,7 +91,7 @@ impl SnapshotStore for JsonFileSnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use c2_core::session::HostId;
+    use vakhta_core::session::HostId;
 
     #[test]
     fn json_snapshot_roundtrips_cleanly() {

@@ -1,9 +1,5 @@
 use std::collections::BTreeMap;
 
-use c2_core::broker::{TrustMode, TrustScope};
-use c2_core::memory::{FeedbackKind, Provenance, Scope};
-use c2_core::now_ms;
-use c2_core::session::{HostId, SemanticDelta, SessionId};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
@@ -13,6 +9,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use vakhta_core::broker::{TrustMode, TrustScope};
+use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
+use vakhta_core::now_ms;
+use vakhta_core::session::{HostId, SemanticDelta, SessionId};
 
 #[derive(Debug, Error)]
 enum CliError {
@@ -31,10 +31,14 @@ enum CliError {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "c2ctl", about = "CLI for the c2-fabric control plane")]
+#[command(name = "vakhta", about = "CLI for the vakhta control plane")]
 struct Cli {
-    /// Base HTTP URL of the c2-fabric control plane.
-    #[arg(long, env = "C2_SERVER_URL", default_value = "http://127.0.0.1:8080")]
+    /// Base HTTP URL of the vakhta control plane.
+    #[arg(
+        long,
+        env = "VAKHTA_SERVER_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
     server: String,
 
     #[command(subcommand)]
@@ -677,11 +681,11 @@ mod tests {
 
     #[test]
     fn parses_all_required_subcommands() {
-        let cli = Cli::try_parse_from(["c2ctl", "sessions"]).expect("sessions");
+        let cli = Cli::try_parse_from(["vakhta", "sessions"]).expect("sessions");
         assert!(matches!(cli.command, Commands::Sessions));
 
         let cli =
-            Cli::try_parse_from(["c2ctl", "attach", "sess-1", "--read-only"]).expect("attach");
+            Cli::try_parse_from(["vakhta", "attach", "sess-1", "--read-only"]).expect("attach");
         assert!(matches!(
             cli.command,
             Commands::Attach {
@@ -690,22 +694,22 @@ mod tests {
             }
         ));
 
-        let cli = Cli::try_parse_from(["c2ctl", "steer", "sess-1", "run tests"]).expect("steer");
+        let cli = Cli::try_parse_from(["vakhta", "steer", "sess-1", "run tests"]).expect("steer");
         assert!(matches!(cli.command, Commands::Steer { .. }));
 
-        let cli = Cli::try_parse_from(["c2ctl", "trust", "host", "untrusted", "--target", "h1"])
+        let cli = Cli::try_parse_from(["vakhta", "trust", "host", "untrusted", "--target", "h1"])
             .expect("trust");
         assert!(matches!(cli.command, Commands::Trust { .. }));
 
-        let cli = Cli::try_parse_from(["c2ctl", "approve", "apr-000001"]).expect("approve");
+        let cli = Cli::try_parse_from(["vakhta", "approve", "apr-000001"]).expect("approve");
         assert!(matches!(cli.command, Commands::Approve { .. }));
 
-        let cli = Cli::try_parse_from(["c2ctl", "reject", "apr-000001", "--reason", "nope"])
+        let cli = Cli::try_parse_from(["vakhta", "reject", "apr-000001", "--reason", "nope"])
             .expect("reject");
         assert!(matches!(cli.command, Commands::Reject { .. }));
 
         let cli = Cli::try_parse_from([
-            "c2ctl",
+            "vakhta",
             "memory",
             "dangerous",
             "100:sess-1:1",

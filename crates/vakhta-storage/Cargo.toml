@@ -1,11 +1,16 @@
 [package]
-name = "c2-core"
+name = "vakhta-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+vakhta-core = { path = "../vakhta-core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
