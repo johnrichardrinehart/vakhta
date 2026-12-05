@@ -1,0 +1,15 @@
+pub mod broker;
+pub mod classifier;
+pub mod memory;
+pub mod session;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Return the current wall-clock time in Unix milliseconds.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
