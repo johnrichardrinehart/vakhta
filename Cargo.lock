@@ -1987,9 +1987,26 @@ dependencies = [
 name = "vakhta-core"
 version = "0.1.0"
 dependencies = [
+ "hmac 0.12.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vakhta-relay"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "vakhta-core",
 ]
 
 [[package]]

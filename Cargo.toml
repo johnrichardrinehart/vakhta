@@ -5,6 +5,7 @@ members = [
   "crates/vakhta-storage",
   "crates/vakhta-control",
   "crates/vakhta-cli",
+  "crates/vakhta-relay",
 ]
 
 [workspace.package]
