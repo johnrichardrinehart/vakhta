@@ -53,7 +53,8 @@ let
           allow_ip_sans=true \
           allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
           max_ttl=24h \
-          key_type=ed25519
+          key_type=ec \
+          key_bits=256
       else
         curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
       fi
