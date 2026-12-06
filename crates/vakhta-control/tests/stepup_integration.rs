@@ -310,7 +310,23 @@ async fn guest_observe_succeeds_and_privileged_mutations_require_human_verified_
     assert_eq!(steer_json["deduplicated"], Value::Bool(false));
     assert!(steer_json["delta"].is_object());
 
-    // 7. Wrong-action token is rejected 403 Forbidden.
+    // 7. Wrong-action token is rejected 403 Forbidden (both trust-mode and deep archive search).
+    let (status, err) = send_json(
+        &router,
+        Method::GET,
+        "/v1/search?q=note&deep=true&session_id=sess-stepup",
+        &guest_with_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("step_up_required:")
+    );
+
     let (status, err) = send_json(
         &router,
         Method::POST,

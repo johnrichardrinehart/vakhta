@@ -1728,9 +1728,14 @@ fn search_in_memory_digests(
 
 async fn search_digests(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Result<Response, ApiError> {
     let deep = query.deep.unwrap_or(false);
+    if deep {
+        let resource = query.session_id.as_deref().unwrap_or("*");
+        enforce_guest_stepup(&cp, &headers, StepUpAction::ReadDeepArchive, resource)?;
+    }
     if query.q.trim().is_empty() || query.limit == 0 {
         return if deep {
             Ok(Json(Vec::<DeepSearchHit>::new()).into_response())
