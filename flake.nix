@@ -2,7 +2,7 @@
   description = "Distributed control plane for agent sessions, shared CRDT memory, and capability brokering";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
     flake-parts = {
       url = "github:hercules-ci/flake-parts";

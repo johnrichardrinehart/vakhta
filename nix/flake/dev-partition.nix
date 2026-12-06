@@ -12,6 +12,7 @@
       ...
     }:
     let
+      pgWithVector = pkgs.postgresql_19.withPackages (ps: [ ps.pgvector ]);
       workspaceSrc = pkgs.lib.fileset.toSource {
         root = ../..;
         fileset = pkgs.lib.fileset.unions [
@@ -88,9 +89,11 @@
 
       devShells.default = pkgs.mkShell {
         packages = [
+          pgWithVector
           pkgs.cargo
           pkgs.clippy
           pkgs.nixd
+          pkgs.openbao
           pkgs.rust-analyzer
           pkgs.rustc
           pkgs.rustfmt
