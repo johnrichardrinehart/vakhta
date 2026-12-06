@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -909,27 +910,80 @@ fn generate_ephemeral_csr(identity: &SpiffeIdentity) -> Result<String, CliError>
         .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))
 }
 
-fn format_search_hits(hits: &[Value]) -> String {
+fn use_color() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn format_progress_bar(progress: f64) -> String {
+    let clamped = progress.clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let filled = (clamped * 10.0).round() as usize;
+    let filled = filled.min(10);
+    let empty = 10 - filled;
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+fn format_relative_age(updated_at_ms: u64, current_ms: u64) -> Option<String> {
+    if updated_at_ms == 0 || current_ms < updated_at_ms {
+        return None;
+    }
+    let secs = (current_ms - updated_at_ms) / 1000;
+    let label = if secs < 15 {
+        "now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    };
+    Some(label)
+}
+
+fn status_symbol(status: &str, color: bool) -> (&'static str, &'static str) {
+    match status {
+        "active" | "running" => ("●", if color { "\x1b[32m" } else { "" }),
+        "paused" | "waiting" | "migrating" => ("◐", if color { "\x1b[33m" } else { "" }),
+        "failed" | "error" | "terminated" => ("✖", if color { "\x1b[31m" } else { "" }),
+        _ => ("○", if color { "\x1b[2m" } else { "" }),
+    }
+}
+
+fn format_search_hits_styled(hits: &[Value], color: bool) -> String {
     if hits.is_empty() {
         return "No matching turn digests found.\n".to_string();
     }
+    let (bold, cyan, yellow, dim, reset) = if color {
+        ("\x1b[1m", "\x1b[36m", "\x1b[33m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
+
     let mut out = String::new();
-    for hit in hits {
+    for (idx, hit) in hits.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
         if let Some(source) = hit.get("source").and_then(Value::as_str) {
             let rank = hit["rank"].as_f64().unwrap_or(0.0);
             let sid = hit["session_id"].as_str().unwrap_or("?");
             let seq = hit["seq"].as_u64().unwrap_or(0);
             let snippet = hit["snippet"].as_str().unwrap_or("");
-            let digest_suffix =
+            let digest_part =
                 hit.get("cas_digest")
                     .and_then(Value::as_str)
                     .map_or_else(String::new, |d| {
                         let short: String = d.chars().take(12).collect();
-                        format!(" cas={short}")
+                        format!(" · cas:{short}")
                     });
             out.push_str(&format!(
-                "[rank={rank:.3} source={source}] {sid} seq={seq}{digest_suffix}: {snippet}\n"
+                "  {yellow}{rank:>5.3}{reset}  {bold}{sid}{reset}  {dim}#{seq} · {source}{digest_part}{reset}\n"
             ));
+            if !snippet.is_empty() {
+                out.push_str(&format!("         {snippet}\n"));
+            }
             continue;
         }
         let rank = hit["rank"].as_f64().unwrap_or(0.0);
@@ -940,14 +994,21 @@ fn format_search_hits(hits: &[Value]) -> String {
         let kind = delta["kind"].as_str().unwrap_or("?");
         let summary = delta["summary"].as_str().unwrap_or("");
         out.push_str(&format!(
-            "[rank={rank:.3}] {sid} seq={seq} epoch={epoch} kind={kind}: {summary}\n"
+            "  {yellow}{rank:>5.3}{reset}  {bold}{sid}{reset}  {cyan}#{seq}{reset} {dim}(e{epoch} · {kind}){reset}\n"
         ));
+        if !summary.is_empty() {
+            out.push_str(&format!("         {summary}\n"));
+        }
     }
     out
 }
 
-fn format_grouped_sessions(sessions: &[Value]) -> String {
+fn format_grouped_sessions_styled(sessions: &[Value], color: bool, current_ms: u64) -> String {
     let mut grouped: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
+    let mut max_sid_len: usize = 0;
+    let mut max_host_len: usize = 0;
+    let mut max_status_len: usize = 0;
+
     for item in sessions {
         let group = item["classification"]["group"]
             .as_str()
@@ -957,6 +1018,10 @@ fn format_grouped_sessions(sessions: &[Value]) -> String {
             .as_str()
             .unwrap_or("general")
             .to_string();
+        max_sid_len = max_sid_len.max(item["session"]["session_id"].as_str().unwrap_or("?").len());
+        max_host_len = max_host_len.max(item["session"]["host_id"].as_str().unwrap_or("?").len());
+        max_status_len =
+            max_status_len.max(item["session"]["status"].as_str().unwrap_or("?").len());
         grouped.entry((group, facet)).or_default().push(item);
     }
 
@@ -964,25 +1029,53 @@ fn format_grouped_sessions(sessions: &[Value]) -> String {
         return "No sessions found.\n".to_string();
     }
 
+    let (bold, cyan, yellow, dim, reset) = if color {
+        ("\x1b[1m", "\x1b[36m", "\x1b[33m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
+
     let mut out = String::new();
-    for ((group, facet), items) in grouped {
-        out.push_str(&format!("[{group} / {facet}]\n"));
+    for (group_idx, ((group, facet), items)) in grouped.into_iter().enumerate() {
+        if group_idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{bold}{cyan}{group} / {facet}{reset} {dim}({}){reset}\n",
+            items.len()
+        ));
         for item in items {
             let sid = item["session"]["session_id"].as_str().unwrap_or("?");
             let host = item["session"]["host_id"].as_str().unwrap_or("?");
             let epoch = item["session"]["epoch"].as_u64().unwrap_or(0);
             let status = item["session"]["status"].as_str().unwrap_or("?");
             let progress = item["classification"]["progress"].as_f64().unwrap_or(0.0);
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round();
+            let bar = format_progress_bar(progress);
+            let (dot, dot_color) = status_symbol(status, color);
             let sticky = if item["has_human_overrides"].as_bool().unwrap_or(false) {
-                " [sticky]"
+                format!("  {yellow}[sticky]{reset}")
             } else {
-                ""
+                String::new()
             };
-            let desc = item["classification"]["description"].as_str().unwrap_or("");
+            let updated_ms = item["session"]["updated_at_ms"].as_u64().unwrap_or(0);
+            let age = if current_ms > 0 {
+                format_relative_age(updated_ms, current_ms)
+                    .map_or_else(String::new, |a| format!("  {dim}{a}{reset}"))
+            } else {
+                String::new()
+            };
+            let desc = item["classification"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+
             out.push_str(&format!(
-                "  - {sid} host={host} epoch={epoch} status={status} progress={:.0}%{sticky} {desc}\n",
-                progress * 100.0
+                "  {dot_color}{dot}{reset} {bold}{sid:<max_sid_len$}{reset}  {cyan}{host:<max_host_len$}{reset}  {dim}e{epoch:<2}{reset}  {dot_color}{status:<max_status_len$}{reset}  {bar} {pct:>3.0}%{age}{sticky}\n"
             ));
+            if !desc.is_empty() {
+                out.push_str(&format!("    {dim}{desc}{reset}\n"));
+            }
         }
     }
     out
@@ -1257,7 +1350,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 let list = val.as_array().cloned().unwrap_or_default();
-                print!("{}", format_grouped_sessions(&list));
+                print!(
+                    "{}",
+                    format_grouped_sessions_styled(&list, use_color(), now_ms())
+                );
             }
         }
         Commands::Attach {
@@ -1567,7 +1663,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 let list = val.as_array().cloned().unwrap_or_default();
-                print!("{}", format_search_hits(&list));
+                print!("{}", format_search_hits_styled(&list, use_color()));
             }
         }
         Commands::Stepup { action } => match action {
@@ -2369,40 +2465,49 @@ mod tests {
             percent_encode_query("MultiBackendCas::scrub a+b"),
             "MultiBackendCas%3A%3Ascrub%20a%2Bb"
         );
-        let formatted = format_search_hits(&[json!({
-            "rank": 0.875,
-            "delta": {
-                "session_id": "sess-1",
-                "seq": 3,
-                "epoch": 2,
-                "kind": "turn_digest",
-                "summary": "Fixed E_EPOCH_STALE_409"
-            }
-        })]);
-        assert!(formatted.contains("[rank=0.875]"));
+        let formatted = format_search_hits_styled(
+            &[json!({
+                "rank": 0.875,
+                "delta": {
+                    "session_id": "sess-1",
+                    "seq": 3,
+                    "epoch": 2,
+                    "kind": "turn_digest",
+                    "summary": "Fixed E_EPOCH_STALE_409"
+                }
+            })],
+            false,
+        );
+        assert!(formatted.contains("0.875"));
         assert!(formatted.contains("sess-1"));
         assert!(formatted.contains("Fixed E_EPOCH_STALE_409"));
     }
 
     #[test]
     fn grouped_session_formatter_renders_groups_and_sticky_marker() {
-        let formatted = format_grouped_sessions(&[json!({
-            "session": {
-                "session_id": "sess-1",
-                "host_id": "host-a",
-                "epoch": 2,
-                "status": "active"
-            },
-            "classification": {
-                "group": "platform",
-                "facet": "storage",
-                "description": "CAS failover",
-                "progress": 0.5
-            },
-            "has_human_overrides": true
-        })]);
-        assert!(formatted.contains("[platform / storage]"));
+        let formatted = format_grouped_sessions_styled(
+            &[json!({
+                "session": {
+                    "session_id": "sess-1",
+                    "host_id": "host-a",
+                    "epoch": 2,
+                    "status": "active"
+                },
+                "classification": {
+                    "group": "platform",
+                    "facet": "storage",
+                    "description": "CAS failover",
+                    "progress": 0.5
+                },
+                "has_human_overrides": true
+            })],
+            false,
+            0,
+        );
+        assert!(formatted.contains("platform / storage (1)"));
         assert!(formatted.contains("sess-1"));
+        assert!(formatted.contains("█████░░░░░  50%"));
+        assert!(formatted.contains("CAS failover"));
         assert!(formatted.contains("[sticky]"));
     }
 }
