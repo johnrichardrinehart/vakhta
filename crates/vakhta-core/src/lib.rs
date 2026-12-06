@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod classifier;
+pub mod compute;
 pub mod identity;
 pub mod memory;
 pub mod session;

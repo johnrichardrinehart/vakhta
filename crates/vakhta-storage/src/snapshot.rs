@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vakhta_core::broker::CapabilityBroker;
 use vakhta_core::classifier::ClassifierRegistry;
+use vakhta_core::compute::ComputeRegistry;
 use vakhta_core::memory::MemoryStore;
 use vakhta_core::session::{SessionId, SessionState};
 use vakhta_core::stepup::StepUpRegistry;
@@ -23,6 +24,8 @@ pub struct ControlPlaneSnapshot {
     pub broker: CapabilityBroker,
     #[serde(default)]
     pub classifier: ClassifierRegistry,
+    #[serde(default)]
+    pub compute: ComputeRegistry,
     #[serde(default)]
     pub cas_tombstones: BTreeSet<String>,
     #[serde(default)]
