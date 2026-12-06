@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vakhta_core::broker::CapabilityBroker;
 use vakhta_core::classifier::ClassifierRegistry;
+use vakhta_core::cloud::CloudRegistry;
 use vakhta_core::compute::ComputeRegistry;
+use vakhta_core::escalation::EscalationRegistry;
 use vakhta_core::memory::MemoryStore;
+use vakhta_core::pubsub::PubSubRegistry;
 use vakhta_core::session::{SessionId, SessionState};
 use vakhta_core::stepup::StepUpRegistry;
 
@@ -30,6 +33,12 @@ pub struct ControlPlaneSnapshot {
     pub cas_tombstones: BTreeSet<String>,
     #[serde(default)]
     pub stepup: StepUpRegistry,
+    #[serde(default)]
+    pub cloud: CloudRegistry,
+    #[serde(default)]
+    pub pubsub: PubSubRegistry,
+    #[serde(default)]
+    pub escalation: EscalationRegistry,
 }
 
 /// Persistence adapter for authoritative control-plane snapshots.
@@ -126,5 +135,8 @@ mod tests {
             serde_json::from_slice(legacy_json).expect("legacy snapshot decodes");
         assert!(loaded.stepup.challenges.is_empty());
         assert!(loaded.stepup.grants.is_empty());
+        assert!(loaded.cloud.instances.is_empty());
+        assert!(loaded.pubsub.topics.is_empty());
+        assert!(loaded.escalation.events_by_approval.is_empty());
     }
 }

@@ -1,8 +1,11 @@
 pub mod broker;
 pub mod classifier;
+pub mod cloud;
 pub mod compute;
+pub mod escalation;
 pub mod identity;
 pub mod memory;
+pub mod pubsub;
 pub mod session;
 pub mod stepup;
 

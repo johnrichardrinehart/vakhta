@@ -99,6 +99,7 @@ pub enum Provenance {
     VerifiedTool,
     TrustedAgent,
     UntrustedSource,
+    UntrustedExternal,
 }
 
 impl Provenance {
@@ -110,6 +111,7 @@ impl Provenance {
             Self::VerifiedTool => 0.70,
             Self::TrustedAgent => 0.55,
             Self::UntrustedSource => 0.35,
+            Self::UntrustedExternal => 0.30,
         }
     }
 
@@ -121,6 +123,7 @@ impl Provenance {
             Self::VerifiedTool => 0.85,
             Self::TrustedAgent => 0.70,
             Self::UntrustedSource => 0.40,
+            Self::UntrustedExternal => 0.35,
         }
     }
 }

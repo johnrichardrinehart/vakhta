@@ -287,6 +287,17 @@ impl CapabilityBroker {
         seq
     }
 
+    /// Record a control-plane audit entry directly in the immutable audit log.
+    pub fn record_audit(
+        &mut self,
+        request: &CapabilityRequest,
+        trust_mode: TrustMode,
+        decision: impl Into<String>,
+        timestamp_ms: u64,
+    ) {
+        self.push_audit(request, trust_mode, decision.into(), timestamp_ms);
+    }
+
     fn push_audit(
         &mut self,
         request: &CapabilityRequest,

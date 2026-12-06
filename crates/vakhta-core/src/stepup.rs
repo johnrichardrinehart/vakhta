@@ -32,6 +32,8 @@ pub enum StepUpAction {
     SetTrustMode,
     ScrubMemory,
     ReadDeepArchive,
+    ProvisionCloud,
+    TeardownCloud,
     AnyPrivileged,
 }
 
@@ -51,6 +53,8 @@ impl StepUpAction {
             Self::SetTrustMode => "set_trust_mode",
             Self::ScrubMemory => "scrub_memory",
             Self::ReadDeepArchive => "read_deep_archive",
+            Self::ProvisionCloud => "provision_cloud",
+            Self::TeardownCloud => "teardown_cloud",
             Self::AnyPrivileged => "any_privileged",
         }
     }

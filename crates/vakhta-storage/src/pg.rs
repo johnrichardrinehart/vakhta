@@ -185,6 +185,7 @@ fn provenance_str(prov: Provenance) -> &'static str {
         Provenance::VerifiedTool => "verified_tool",
         Provenance::TrustedAgent => "trusted_agent",
         Provenance::UntrustedSource => "untrusted_source",
+        Provenance::UntrustedExternal => "untrusted_external",
     }
 }
 
@@ -194,6 +195,7 @@ fn parse_provenance(raw: &str) -> Result<Provenance, StorageError> {
         "verified_tool" => Ok(Provenance::VerifiedTool),
         "trusted_agent" => Ok(Provenance::TrustedAgent),
         "untrusted_source" => Ok(Provenance::UntrustedSource),
+        "untrusted_external" => Ok(Provenance::UntrustedExternal),
         other => Err(StorageError::Database(format!(
             "unknown memory provenance: {other}"
         ))),
