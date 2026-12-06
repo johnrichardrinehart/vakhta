@@ -13,6 +13,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use vakhta_core::broker::{TrustMode, TrustScope};
+use vakhta_core::compute::ConfidentialityLevel;
 use vakhta_core::identity::{HardwareKeyKind, SpiffeIdentity};
 use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
 use vakhta_core::now_ms;
@@ -140,6 +141,18 @@ enum Commands {
     Stepup {
         #[command(subcommand)]
         action: StepUpCommands,
+    },
+
+    /// Inspect compute fabric hosts and schedule workloads.
+    Compute {
+        #[command(subcommand)]
+        action: ComputeCommands,
+    },
+
+    /// Submit allowlisted remote Nix builds through the nixbuild.net capability provider.
+    Nixbuild {
+        #[command(subcommand)]
+        action: NixbuildCommands,
     },
 }
 
@@ -277,9 +290,79 @@ struct SearchArgs {
     /// Maximum number of digest hits to return.
     #[arg(long, default_value_t = 20)]
     limit: usize,
+    /// Inspect full archived CAS transcripts in addition to turn digests.
+    #[arg(long)]
+    deep: bool,
     /// Output raw JSON response instead of formatted lines.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliConfidentiality {
+    Confidential,
+    Filtered,
+    Public,
+}
+
+impl From<CliConfidentiality> for ConfidentialityLevel {
+    fn from(value: CliConfidentiality) -> Self {
+        match value {
+            CliConfidentiality::Confidential => Self::Confidential,
+            CliConfidentiality::Filtered => Self::Filtered,
+            CliConfidentiality::Public => Self::Public,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ComputeCommands {
+    /// List registered compute fabric hosts.
+    Hosts,
+    /// Schedule a session workload onto an eligible compute host.
+    Schedule {
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_enum)]
+        confidentiality: CliConfidentiality,
+        #[arg(long)]
+        min_ram_mib: u32,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long, default_value = "/workspace")]
+        workspace: String,
+        #[arg(long)]
+        heavy_build: bool,
+        #[arg(long)]
+        driver_only: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NixbuildCommands {
+    /// Request a budgeted, allowlisted remote build grant from nixbuild.net.
+    Submit {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        flake_ref: String,
+        #[arg(long)]
+        attr: String,
+        #[arg(long)]
+        system: String,
+        #[arg(long)]
+        cost: u64,
+        #[arg(long)]
+        justification: String,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, default_value = "default")]
+        deployment: String,
+        #[arg(long = "flag")]
+        flags: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -529,6 +612,23 @@ fn format_search_hits(hits: &[Value]) -> String {
     }
     let mut out = String::new();
     for hit in hits {
+        if let Some(source) = hit.get("source").and_then(Value::as_str) {
+            let rank = hit["rank"].as_f64().unwrap_or(0.0);
+            let sid = hit["session_id"].as_str().unwrap_or("?");
+            let seq = hit["seq"].as_u64().unwrap_or(0);
+            let snippet = hit["snippet"].as_str().unwrap_or("");
+            let digest_suffix =
+                hit.get("cas_digest")
+                    .and_then(Value::as_str)
+                    .map_or_else(String::new, |d| {
+                        let short: String = d.chars().take(12).collect();
+                        format!(" cas={short}")
+                    });
+            out.push_str(&format!(
+                "[rank={rank:.3} source={source}] {sid} seq={seq}{digest_suffix}: {snippet}\n"
+            ));
+            continue;
+        }
         let rank = hit["rank"].as_f64().unwrap_or(0.0);
         let delta = &hit["delta"];
         let sid = delta["session_id"].as_str().unwrap_or("?");
@@ -992,6 +1092,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(ref sid) = args.session {
                 path.push_str(&format!("&session_id={}", percent_encode_query(sid)));
             }
+            if args.deep {
+                path.push_str("&deep=true");
+            }
             let val = send_json_request_with_headers(
                 &cli.server,
                 Method::GET,
@@ -1090,6 +1193,83 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+        Commands::Compute { action } => match action {
+            ComputeCommands::Hosts => {
+                let val = send_json_request_with_headers(
+                    &cli.server,
+                    Method::GET,
+                    "/v1/compute/hosts",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::Schedule {
+                session,
+                confidentiality,
+                min_ram_mib,
+                arch,
+                workspace,
+                heavy_build,
+                driver_only,
+            } => {
+                let level: ConfidentialityLevel = confidentiality.into();
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/compute/schedule",
+                    Some(json!({
+                        "session_id": session,
+                        "confidentiality": level,
+                        "required_arch": arch,
+                        "min_ram_mib": min_ram_mib,
+                        "needs_heavy_build": heavy_build,
+                        "driver_only": driver_only,
+                        "workspace_path": workspace,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+        Commands::Nixbuild { action } => match action {
+            NixbuildCommands::Submit {
+                session,
+                host,
+                flake_ref,
+                attr,
+                system,
+                cost,
+                justification,
+                request_id,
+                deployment,
+                flags,
+            } => {
+                let req_id = request_id.unwrap_or_else(|| format!("nixbuild-{}", now_ms()));
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/providers/nixbuild/submit",
+                    Some(json!({
+                        "request_id": req_id,
+                        "deployment": deployment,
+                        "host_id": host,
+                        "session_id": session,
+                        "flake_ref": flake_ref,
+                        "attr": attr,
+                        "target_system": system,
+                        "extra_flags": flags,
+                        "justification": justification,
+                        "estimated_cost_units": cost,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
     }
     Ok(())
 }
@@ -1173,9 +1353,13 @@ mod tests {
             "sess-1",
             "--limit",
             "5",
+            "--deep",
         ])
         .expect("search");
-        assert!(matches!(cli.command, Commands::Search(_)));
+        assert!(matches!(
+            cli.command,
+            Commands::Search(SearchArgs { deep: true, .. })
+        ));
 
         let cli = Cli::try_parse_from([
             "vakhta",
@@ -1243,6 +1427,65 @@ mod tests {
         );
         assert_eq!(cli.step_up_token.as_deref(), Some("vkt-stepup-000002-abc"));
         assert!(matches!(cli.command, Commands::Steer { .. }));
+
+        let cli = Cli::try_parse_from(["vakhta", "compute", "hosts"]).expect("compute hosts");
+        assert!(matches!(
+            cli.command,
+            Commands::Compute {
+                action: ComputeCommands::Hosts
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "compute",
+            "schedule",
+            "--session",
+            "sess-1",
+            "--confidentiality",
+            "confidential",
+            "--min-ram-mib",
+            "4096",
+            "--heavy-build",
+        ])
+        .expect("compute schedule");
+        assert!(matches!(
+            cli.command,
+            Commands::Compute {
+                action: ComputeCommands::Schedule {
+                    heavy_build: true,
+                    driver_only: false,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "nixbuild",
+            "submit",
+            "--session",
+            "sess-1",
+            "--host",
+            "host-a",
+            "--flake-ref",
+            "github:johnrichardrinehart/vakhta",
+            "--attr",
+            ".#packages.x86_64-linux.vakhta-driver",
+            "--system",
+            "x86_64-linux",
+            "--cost",
+            "150",
+            "--justification",
+            "build edge driver",
+        ])
+        .expect("nixbuild submit");
+        assert!(matches!(
+            cli.command,
+            Commands::Nixbuild {
+                action: NixbuildCommands::Submit { cost: 150, .. }
+            }
+        ));
     }
 
     #[test]
