@@ -1,0 +1,603 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use vakhta_control::{ControlPlane, RecordingNotifier, build_router};
+use vakhta_core::session::HostId;
+use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
+use vakhta_storage::snapshot::JsonFileSnapshotStore;
+
+async fn send_json(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let req_body = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&val).expect("serialize request"))
+    } else {
+        Body::empty()
+    };
+
+    let response = router
+        .clone()
+        .oneshot(builder.body(req_body).expect("build request"))
+        .await
+        .expect("oneshot request");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+fn build_test_router() -> (tempfile::TempDir, Arc<ControlPlane>, Router) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snapshot_store = Arc::new(JsonFileSnapshotStore::new(dir.path().join("state.json")));
+    let cas = Arc::new(MultiBackendCas::new(
+        vec![Arc::new(MemoryObjectStore::new("mem-cas")) as Arc<dyn ObjectStore>],
+        1,
+    ));
+    let notifier = Arc::new(RecordingNotifier::new());
+    let cp = ControlPlane::open(snapshot_store, cas, notifier).expect("open control plane");
+    let router = build_router(cp.clone());
+    (dir, cp, router)
+}
+
+#[tokio::test]
+async fn hostless_session_claimed_by_runner_and_persists_checkpoint() {
+    let (_dir, _cp, router) = build_test_router();
+
+    // Create a hostless session with no explicit session_id or host_id and an initial prompt.
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "initial_prompt": "inspect repository status"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {created}");
+
+    let session_id = created["session"]["session_id"]
+        .as_str()
+        .expect("generated session_id")
+        .to_string();
+    assert!(
+        session_id.starts_with("sess-"),
+        "expected generated sess-* id, got {session_id}"
+    );
+    assert_eq!(created["session"]["host_id"], HostId::UNASSIGNED);
+    assert_eq!(created["session"]["status"], "pending");
+    assert_eq!(created["session"]["epoch"], 1);
+
+    // Runner A registers and polls to claim the Pending session at epoch 1.
+    let (reg_status, reg_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-a",
+            "capabilities": ["pty", "steer"],
+            "lease_ttl_ms": 10_000,
+            "max_concurrency": 4
+        })),
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::OK, "register failed: {reg_body}");
+    assert_eq!(reg_body["host_id"], "runner-a");
+
+    let (poll_status, poll_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-a",
+            "timeout_ms": 1_000
+        })),
+    )
+    .await;
+    assert_eq!(poll_status, StatusCode::OK, "poll failed: {poll_body}");
+    assert_eq!(poll_body["work"]["kind"], "steer");
+    assert_eq!(poll_body["work"]["session_id"], session_id);
+    assert_eq!(poll_body["work"]["epoch"], 1);
+    assert_eq!(poll_body["work"]["prompt"], "inspect repository status");
+    assert!(poll_body["work"]["checkpoint_cas_digest"].is_null());
+
+    // Runner A posts a TurnDigest with checkpoint_text.
+    let checkpoint_payload = "turn 1 checkpoint state: repo clean";
+    let (delta_status, delta_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/deltas"),
+        Some(json!({
+            "epoch": 1,
+            "kind": "turn_digest",
+            "summary": "inspected repository status",
+            "checkpoint_text": checkpoint_payload,
+            "payload": {"step": 1}
+        })),
+    )
+    .await;
+    assert_eq!(delta_status, StatusCode::OK, "delta failed: {delta_body}");
+
+    // Verify the session is now active on runner-a and checkpoint_cas_digest resolves in CAS.
+    let (get_status, fetched) = send_json(
+        &router,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(fetched["session"]["host_id"], "runner-a");
+    assert_eq!(fetched["session"]["status"], "active");
+    assert_eq!(fetched["session"]["epoch"], 1);
+    let digest = fetched["session"]["checkpoint_cas_digest"]
+        .as_str()
+        .expect("checkpoint_cas_digest saved")
+        .to_string();
+    assert!(!digest.is_empty());
+
+    let cas_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/cas/{digest}"))
+                .body(Body::empty())
+                .expect("cas request"),
+        )
+        .await
+        .expect("cas oneshot");
+    assert_eq!(cas_resp.status(), StatusCode::OK);
+    let cas_bytes = cas_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("cas body")
+        .to_bytes();
+    assert_eq!(cas_bytes.as_ref(), checkpoint_payload.as_bytes());
+}
+
+#[tokio::test]
+async fn expired_runner_triggers_automatic_failover_fencing_and_checkpoint_handoff() {
+    let (_dir, _cp, router) = build_test_router();
+
+    // Create hostless session with an initial prompt.
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "initial_prompt": "start build"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = created["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    // Runner A registers with a short 50ms lease TTL and claims the session.
+    let (reg_a, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-a",
+            "capabilities": ["pty", "steer"],
+            "lease_ttl_ms": 50,
+            "max_concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(reg_a, StatusCode::OK);
+
+    let (poll_a, work_a) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-a",
+            "timeout_ms": 500
+        })),
+    )
+    .await;
+    assert_eq!(poll_a, StatusCode::OK);
+    assert_eq!(work_a["work"]["kind"], "steer");
+    assert_eq!(work_a["work"]["epoch"], 1);
+
+    // Runner A saves a checkpoint at epoch 1.
+    let (delta_a, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/deltas"),
+        Some(json!({
+            "epoch": 1,
+            "kind": "turn_digest",
+            "summary": "build step 1 complete",
+            "checkpoint_text": "checkpoint-after-step-1"
+        })),
+    )
+    .await;
+    assert_eq!(delta_a, StatusCode::OK);
+
+    let (_, session_after_a) = send_json(
+        &router,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    let saved_digest = session_after_a["session"]["checkpoint_cas_digest"]
+        .as_str()
+        .expect("checkpoint digest")
+        .to_string();
+
+    // Runner B registers with a healthy lease while Runner A stops heartbeating.
+    let (reg_b, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-b",
+            "capabilities": ["pty", "steer"],
+            "lease_ttl_ms": 10_000,
+            "max_concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(reg_b, StatusCode::OK);
+
+    // Wait past Runner A's 50ms lease TTL.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // GET /v1/runners reports runner-a as alive=false before reaping.
+    let (list_status, runners) = send_json(&router, Method::GET, "/v1/runners", None).await;
+    assert_eq!(list_status, StatusCode::OK);
+    let runner_a_view = runners
+        .as_array()
+        .expect("runners array")
+        .iter()
+        .find(|r| r["host_id"] == "runner-a")
+        .expect("runner-a listed");
+    assert_eq!(runner_a_view["alive"], false);
+
+    // Enqueue the next steering prompt for the session.
+    let (steer_status, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/steer"),
+        Some(json!({
+            "request_id": "steer-after-crash",
+            "prompt": "continue build step 2"
+        })),
+    )
+    .await;
+    assert_eq!(steer_status, StatusCode::OK);
+
+    // Runner B polls: Runner A is reaped, the session is released & re-claimed by Runner B at epoch > 1,
+    // and Runner B receives the steer work item with checkpoint_cas_digest preserved.
+    let (poll_b, work_b) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-b",
+            "timeout_ms": 1_000
+        })),
+    )
+    .await;
+    assert_eq!(poll_b, StatusCode::OK, "runner-b poll failed: {work_b}");
+    assert_eq!(work_b["work"]["kind"], "steer");
+    assert_eq!(work_b["work"]["session_id"], session_id);
+    assert_eq!(work_b["work"]["request_id"], "steer-after-crash");
+    assert_eq!(work_b["work"]["prompt"], "continue build step 2");
+    assert_eq!(work_b["work"]["checkpoint_cas_digest"], saved_digest);
+    let new_epoch = work_b["work"]["epoch"].as_u64().expect("new epoch u64");
+    assert!(new_epoch > 1, "expected epoch > 1, got {new_epoch}");
+
+    // Stale delta from dead Runner A at epoch 1 is rejected with 409 Conflict.
+    let (stale_status, stale_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/deltas"),
+        Some(json!({
+            "epoch": 1,
+            "kind": "turn_digest",
+            "summary": "zombie write from runner-a"
+        })),
+    )
+    .await;
+    assert_eq!(
+        stale_status,
+        StatusCode::CONFLICT,
+        "stale epoch must return 409: {stale_body}"
+    );
+
+    // Runner B writes cleanly at the new epoch.
+    let (fresh_status, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/deltas"),
+        Some(json!({
+            "epoch": new_epoch,
+            "kind": "turn_digest",
+            "summary": "build step 2 complete on runner-b"
+        })),
+    )
+    .await;
+    assert_eq!(fresh_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn remote_pty_rpc_routes_for_pending_on_demand_and_leased_sessions() {
+    let (_dir, _cp, router) = build_test_router();
+
+    // Register Runner B as the live runner in the pool.
+    let (reg_status, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-b",
+            "capabilities": ["pty"],
+            "lease_ttl_ms": 10_000,
+            "max_concurrency": 4
+        })),
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::OK);
+
+    // Create a hostless Pending session with no initial_prompt.
+    let (create_status, created) =
+        send_json(&router, Method::POST, "/v1/sessions", Some(json!({}))).await;
+    assert_eq!(create_status, StatusCode::CREATED);
+    let session_id = created["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    assert_eq!(created["session"]["status"], "pending");
+
+    // 1. Operator sends pty/open on the Pending session -> claimed on demand by Runner B.
+    let expected_open_reply = json!({
+        "ok": true,
+        "pid": 4242,
+        "pty_id": "pty-remote-1"
+    });
+    let op_router = router.clone();
+    let sid_for_open = session_id.clone();
+    let open_task = tokio::spawn(async move {
+        send_json(
+            &op_router,
+            Method::POST,
+            &format!("/v1/sessions/{sid_for_open}/pty/open"),
+            Some(json!({
+                "argv": ["/bin/sh", "-c", "hostname"],
+                "rows": 30,
+                "cols": 100
+            })),
+        )
+        .await
+    });
+
+    // Runner B polls and receives the pty_op work item, then posts the driver response.
+    let (poll_open_status, poll_open) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-b",
+            "timeout_ms": 2_000
+        })),
+    )
+    .await;
+    assert_eq!(poll_open_status, StatusCode::OK, "poll failed: {poll_open}");
+    assert_eq!(poll_open["work"]["kind"], "pty_op");
+    assert_eq!(poll_open["work"]["session_id"], session_id);
+    assert_eq!(poll_open["work"]["epoch"], 1);
+    assert_eq!(poll_open["work"]["request"]["op"], "pty_open");
+    assert_eq!(poll_open["work"]["request"]["rows"], 30);
+    assert_eq!(poll_open["work"]["request"]["cols"], 100);
+    let open_op_id = poll_open["work"]["op_id"]
+        .as_str()
+        .expect("op_id")
+        .to_string();
+
+    let (reply_status, reply_ack) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/runners/pty-result/{open_op_id}"),
+        Some(expected_open_reply.clone()),
+    )
+    .await;
+    assert_eq!(reply_status, StatusCode::OK);
+    assert_eq!(reply_ack["ok"], true);
+
+    let (open_http_status, open_http_body) = open_task.await.expect("join pty_open");
+    assert_eq!(open_http_status, StatusCode::OK);
+    assert_eq!(open_http_body, expected_open_reply);
+
+    // Session is now Active and leased to Runner B.
+    let (_, fetched) = send_json(
+        &router,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(fetched["session"]["host_id"], "runner-b");
+    assert_eq!(fetched["session"]["status"], "active");
+
+    // 2. Subsequent PTY op on the already-leased session routes directly to Runner B.
+    let expected_read_reply = json!({
+        "ok": true,
+        "data": "vakhta-runner-b\n",
+        "eof": false
+    });
+    let op_router_2 = router.clone();
+    let sid_for_read = session_id.clone();
+    let read_task = tokio::spawn(async move {
+        send_json(
+            &op_router_2,
+            Method::POST,
+            &format!("/v1/sessions/{sid_for_read}/pty/read"),
+            Some(json!({ "timeout_ms": 500 })),
+        )
+        .await
+    });
+
+    let (poll_read_status, poll_read) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-b",
+            "timeout_ms": 2_000
+        })),
+    )
+    .await;
+    assert_eq!(poll_read_status, StatusCode::OK);
+    assert_eq!(poll_read["work"]["kind"], "pty_op");
+    assert_eq!(poll_read["work"]["request"]["op"], "pty_read");
+    let read_op_id = poll_read["work"]["op_id"]
+        .as_str()
+        .expect("read op_id")
+        .to_string();
+
+    let (read_reply_status, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/runners/pty-result/{read_op_id}"),
+        Some(expected_read_reply.clone()),
+    )
+    .await;
+    assert_eq!(read_reply_status, StatusCode::OK);
+
+    let (read_http_status, read_http_body) = read_task.await.expect("join pty_read");
+    assert_eq!(read_http_status, StatusCode::OK);
+    assert_eq!(read_http_body, expected_read_reply);
+}
+
+#[tokio::test]
+async fn heartbeat_reaps_expired_runner_releases_session_and_poll_times_out_cleanly() {
+    let (_dir, _cp, router) = build_test_router();
+
+    let (create_status, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "initial_prompt": "initial work"
+        })),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED);
+    let session_id = created["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let (reg_a, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-a",
+            "capabilities": ["steer"],
+            "lease_ttl_ms": 40,
+            "max_concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(reg_a, StatusCode::OK);
+
+    let (poll_a, work_a) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-a",
+            "timeout_ms": 500
+        })),
+    )
+    .await;
+    assert_eq!(poll_a, StatusCode::OK);
+    assert_eq!(work_a["work"]["kind"], "steer");
+
+    let (reg_b, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-b",
+            "capabilities": ["steer"],
+            "lease_ttl_ms": 10_000,
+            "max_concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(reg_b, StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_millis(70)).await;
+
+    // Heartbeat from Runner B reaps expired Runner A and releases its session back to Pending.
+    let (hb_status, hb_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/heartbeat",
+        Some(json!({
+            "host_id": "runner-b",
+            "active_sessions": []
+        })),
+    )
+    .await;
+    assert_eq!(hb_status, StatusCode::OK, "heartbeat failed: {hb_body}");
+    assert_eq!(hb_body["ok"], true);
+    assert_eq!(hb_body["reaped_hosts"], json!(["runner-a"]));
+    assert_eq!(hb_body["released_sessions"], json!([session_id]));
+
+    let (_, fetched) = send_json(
+        &router,
+        Method::GET,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(fetched["session"]["status"], "pending");
+    assert_eq!(fetched["session"]["host_id"], HostId::UNASSIGNED);
+    assert_eq!(fetched["session"]["epoch"], 2);
+
+    // Polling with no queued work returns { "work": null } once timeout_ms elapses.
+    let (idle_status, idle_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({
+            "host_id": "runner-b",
+            "timeout_ms": 30
+        })),
+    )
+    .await;
+    assert_eq!(idle_status, StatusCode::OK);
+    assert!(idle_body["work"].is_null());
+}

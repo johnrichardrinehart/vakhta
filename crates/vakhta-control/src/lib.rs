@@ -8,6 +8,7 @@ pub mod notifier;
 pub mod openbao;
 pub mod pty_proxy;
 pub mod restate;
+pub mod runner_pool;
 
 pub use api::{
     ControlPlane, ControlPlaneOptions, DeepSearchHit, EscalateApprovalResp, build_router,
@@ -38,4 +39,7 @@ pub use pty_proxy::{PtyProxyError, send_driver_op};
 pub use restate::{
     AwakeableState, RestateAwakeableRegistry, RestateClient, RestateWireConfig, RestateWireError,
     ScheduledTimer, format_restate_delay,
+};
+pub use runner_pool::{
+    ClaimedWork, PendingPtyOp, PendingSteer, RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem,
 };

@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -36,8 +38,8 @@ use vakhta_core::memory::{
 use vakhta_core::now_ms;
 use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
 use vakhta_core::session::{
-    DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SteeringIntent,
-    SteeringReceipt,
+    DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SessionStatus,
+    SteeringIntent, SteeringReceipt,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
@@ -65,6 +67,7 @@ use crate::openbao::{
 };
 use crate::pty_proxy::{PtyProxyError, send_driver_op};
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
+use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
 #[derive(Default)]
@@ -133,6 +136,7 @@ pub struct ControlPlane {
     driver_sock: Option<PathBuf>,
     classifier: EventDrivenClassifier,
     nixbuild_policy: NixBuildPolicy,
+    runner_pool: Arc<RunnerPool>,
 }
 
 impl ControlPlane {
@@ -218,7 +222,13 @@ impl ControlPlane {
             driver_sock: options.driver_sock,
             classifier,
             nixbuild_policy: options.nixbuild_policy,
+            runner_pool: Arc::new(RunnerPool::new()),
         }))
+    }
+
+    #[must_use]
+    pub fn runner_pool(&self) -> &Arc<RunnerPool> {
+        &self.runner_pool
     }
 
     #[must_use]
@@ -285,6 +295,120 @@ impl ControlPlane {
     fn publish_topic_message(&self, message: &TopicMessage) {
         let tx = self.topic_channel_for(&message.topic);
         let _ = tx.send(message.clone());
+    }
+
+    /// Reap expired runners, release their non-terminated sessions back to `Pending`,
+    /// persist the snapshot and PG projection, and wake live polling runners.
+    async fn reap_expired_runners(
+        &self,
+        now: u64,
+    ) -> Result<(Vec<HostId>, Vec<SessionId>), ApiError> {
+        let reaped_hosts = self.runner_pool.reap_expired_hosts(now);
+        if reaped_hosts.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        struct ReleasedSessionUpdate {
+            delta: SemanticDelta,
+            session: SessionState,
+            embedding: Vec<f32>,
+        }
+
+        let reaped_set: BTreeSet<HostId> = reaped_hosts.iter().cloned().collect();
+        let (released_ids, released_updates) = {
+            let mut guard = self.inner.write().expect("lock poisoned");
+            let target_ids: Vec<SessionId> = guard
+                .sessions
+                .iter()
+                .filter(|(_, session)| {
+                    session.status != SessionStatus::Terminated
+                        && reaped_set.contains(&session.host_id)
+                })
+                .map(|(sid, _)| sid.clone())
+                .collect();
+
+            let mut updates = Vec::with_capacity(target_ids.len());
+            let mut ids = Vec::with_capacity(target_ids.len());
+            for sid in target_ids {
+                if let Some(session) = guard.sessions.get_mut(&sid) {
+                    if let Ok(delta) = session.release_to_pool("runner_lease_expired", now) {
+                        let snapshot_session = session.clone();
+                        let embedding = guard
+                            .memory
+                            .session_profiles
+                            .get(&sid)
+                            .map(|p| p.embedding.clone())
+                            .unwrap_or_default();
+                        ids.push(sid);
+                        updates.push(ReleasedSessionUpdate {
+                            delta,
+                            session: snapshot_session,
+                            embedding,
+                        });
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                self.persist_locked(&mut guard)?;
+            }
+            (ids, updates)
+        };
+
+        for update in &released_updates {
+            self.publish_delta(&update.delta);
+            if let Some(ref pg) = self.pg {
+                let _ = pg.upsert_session(&update.session, &update.embedding).await;
+                let _ = pg.append_turn_digest(&update.delta, None).await;
+            }
+        }
+        if !released_updates.is_empty() {
+            self.runner_pool.notify();
+        }
+
+        Ok((reaped_hosts, released_ids))
+    }
+
+    /// Atomically claim/pop the next work item for `host_id` and persist any claim transition.
+    async fn try_take_work_for_runner(
+        &self,
+        host_id: &HostId,
+        now: u64,
+    ) -> Result<Option<RunnerWorkItem>, ApiError> {
+        let claimed = {
+            let mut guard = self.inner.write().expect("lock poisoned");
+            let claimed = self
+                .runner_pool
+                .take_work_for_runner(host_id, &mut guard.sessions, now);
+            let Some(claimed) = claimed else {
+                return Ok(None);
+            };
+            let emb = if let Some(ref session) = claimed.claimed_session {
+                self.persist_locked(&mut guard)?;
+                guard
+                    .memory
+                    .session_profiles
+                    .get(&session.session_id)
+                    .map(|p| p.embedding.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (claimed, emb)
+        };
+
+        let (claimed, emb) = claimed;
+        if let Some(ref delta) = claimed.claim_delta {
+            self.publish_delta(delta);
+            if let Some(ref pg) = self.pg {
+                if let Some(ref session) = claimed.claimed_session {
+                    let _ = pg.upsert_session(session, &emb).await;
+                }
+                let _ = pg.append_turn_digest(delta, None).await;
+            }
+            self.runner_pool.notify();
+        }
+
+        Ok(Some(claimed.work))
     }
 
     /// Dispatch Tier 1 (`ntfy`) immediately and schedule Restate delayed escalation + default-deny timers.
@@ -384,6 +508,14 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}/pty/write", post(pty_write))
         .route("/v1/sessions/{id}/pty/resize", post(pty_resize))
         .route("/v1/sessions/{id}/pty/close", post(pty_close))
+        .route("/v1/runners", get(list_runners))
+        .route("/v1/runners/register", post(register_runner))
+        .route("/v1/runners/heartbeat", post(runner_heartbeat))
+        .route("/v1/runners/poll", post(poll_runner))
+        .route(
+            "/v1/runners/pty-result/{op_id}",
+            post(complete_runner_pty_op),
+        )
         .route("/v1/classifier/rules", get(list_classifier_rules))
         .route("/v1/cas/{digest}", get(get_cas_object))
         .route("/v1/capabilities/request", post(request_capability))
@@ -702,10 +834,16 @@ async fn healthz() -> Json<Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+static GENERATED_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionReq {
-    pub session_id: String,
-    pub host_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
     #[serde(default)]
     pub embedding: Vec<f32>,
     #[serde(default)]
@@ -727,18 +865,34 @@ async fn create_session(
     State(cp): State<Arc<ControlPlane>>,
     Json(req): Json<CreateSessionReq>,
 ) -> Result<(StatusCode, Json<SessionSummaryView>), ApiError> {
-    if req.session_id.trim().is_empty() || req.host_id.trim().is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "session_id and host_id are required",
-        ));
-    }
     let ts = now_ms();
-    let sid = SessionId::new(req.session_id);
-    let hid = HostId::new(req.host_id);
+    let sid = match req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(explicit) => SessionId::new(explicit),
+        None => {
+            let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+            SessionId::new(format!("sess-{ts:x}-{seq:x}"))
+        }
+    };
+    let explicit_host = req
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != HostId::UNASSIGNED)
+        .map(HostId::new);
+    let initial_prompt = req
+        .initial_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let has_explicit_cls = req.classification.is_some();
 
-    let (mut view, llm_candidate) = {
+    let (mut view, llm_candidate, initial_steer) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         if guard.sessions.contains_key(&sid) {
             return Err(ApiError::new(
@@ -746,7 +900,24 @@ async fn create_session(
                 format!("session {sid} already exists"),
             ));
         }
-        let session = SessionState::new(sid.clone(), hid.clone(), ts);
+        let mut session = match explicit_host {
+            Some(host) => SessionState::new(sid.clone(), host, ts),
+            None => SessionState::new_pending(sid.clone(), ts),
+        };
+        let initial_steer = if let Some(ref prompt) = initial_prompt {
+            let intent = SteeringIntent {
+                request_id: format!("init-{ts}"),
+                session_id: sid.clone(),
+                prompt: prompt.clone(),
+                requested_by: default_operator(),
+                timestamp_ms: ts,
+            };
+            let receipt = session.apply_steering(&intent)?;
+            Some((intent.request_id, intent.prompt, receipt.delta))
+        } else {
+            None
+        };
+        let hid = session.host_id.clone();
         guard.sessions.insert(sid.clone(), session.clone());
         if !req.embedding.is_empty() {
             guard
@@ -758,7 +929,7 @@ async fn create_session(
             host_id: hid,
             repo_locator: req.repo_locator,
             new_paths: req.initial_paths,
-            summary: None,
+            summary: initial_prompt.clone(),
             increment_turn: false,
             timestamp_ms: ts,
         });
@@ -789,8 +960,17 @@ async fn create_session(
                 has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
             },
             llm_candidate,
+            initial_steer,
         )
     };
+
+    if let Some((request_id, prompt, delta)) = initial_steer {
+        if let Some(ref delta) = delta {
+            cp.publish_delta(delta);
+        }
+        cp.runner_pool
+            .enqueue_steer(view.session.session_id.clone(), request_id, prompt);
+    }
 
     if let Some((signals, corrections)) = llm_candidate {
         if let Some(llm_cls) = cp
@@ -868,6 +1048,8 @@ pub struct AppendDeltaReq {
     #[serde(default)]
     pub artifact_text: Option<String>,
     #[serde(default)]
+    pub checkpoint_text: Option<String>,
+    #[serde(default)]
     pub payload: Value,
 }
 
@@ -883,10 +1065,20 @@ async fn append_delta(
     } else {
         None
     };
+    let checkpoint_digest = if let Some(text) = req
+        .checkpoint_text
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let report = cp.cas.put(text.as_bytes())?;
+        Some(report.digest)
+    } else {
+        None
+    };
 
-    let (delta, llm_candidate) = {
+    let (delta, llm_candidate, updated_session) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
-        let (delta, host_id) = {
+        let (delta, host_id, updated_session) = {
             let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
             })?;
@@ -898,7 +1090,13 @@ async fn append_delta(
                 req.payload,
                 now_ms(),
             )?;
-            (delta, session.host_id.clone())
+            let updated_session = if let Some(digest) = checkpoint_digest {
+                session.checkpoint_cas_digest = Some(digest);
+                Some(session.clone())
+            } else {
+                None
+            };
+            (delta, session.host_id.clone(), updated_session)
         };
 
         let (delta_repo, delta_paths) =
@@ -930,7 +1128,7 @@ async fn append_delta(
             None
         };
         cp.persist_locked(&mut guard)?;
-        (delta, llm_candidate)
+        (delta, llm_candidate, updated_session)
     };
 
     if let Some((trigger, signals, corrections)) = llm_candidate {
@@ -947,6 +1145,18 @@ async fn append_delta(
 
     cp.publish_delta(&delta);
     if let Some(ref pg) = cp.pg {
+        if let Some(ref session) = updated_session {
+            let emb = {
+                let guard = cp.inner.read().expect("lock poisoned");
+                guard
+                    .memory
+                    .session_profiles
+                    .get(&sid)
+                    .map(|p| p.embedding.clone())
+                    .unwrap_or_default()
+            };
+            let _ = pg.upsert_session(session, &emb).await;
+        }
         let _ = pg.append_turn_digest(&delta, None).await;
     }
     Ok(Json(delta))
@@ -999,6 +1209,10 @@ async fn steer_session(
 
     if let Some(ref delta) = receipt.delta {
         cp.publish_delta(delta);
+    }
+    if !receipt.deduplicated {
+        cp.runner_pool
+            .enqueue_steer(sid, intent.request_id, intent.prompt);
     }
     Ok(Json(receipt))
 }
@@ -2956,7 +3170,188 @@ async fn list_approval_escalations(
 }
 
 // ---------------------------------------------------------------------------
-// Live PTY Proxy (vakhtad -> vakhta-driver Unix Socket)
+// Live Runner Pool (Register, Heartbeat, Long-Poll Work Dispatch, PTY Reply)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterRunnerReq {
+    pub host_id: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_runner_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    #[serde(default = "default_runner_max_concurrency")]
+    pub max_concurrency: usize,
+}
+
+const fn default_runner_lease_ttl_ms() -> u64 {
+    15_000
+}
+
+const fn default_runner_max_concurrency() -> usize {
+    16
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunnerHeartbeatReq {
+    pub host_id: String,
+    #[serde(default)]
+    pub active_sessions: Vec<SessionId>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunnerHeartbeatResp {
+    pub ok: bool,
+    pub reaped_hosts: Vec<HostId>,
+    pub released_sessions: Vec<SessionId>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunnerPollReq {
+    pub host_id: String,
+    #[serde(default = "default_runner_poll_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+const fn default_runner_poll_timeout_ms() -> u64 {
+    10_000
+}
+
+const MAX_RUNNER_POLL_TIMEOUT_MS: u64 = 60_000;
+const REMOTE_PTY_CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_PTY_OP_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunnerPollResp {
+    pub work: Option<RunnerWorkItem>,
+}
+
+async fn register_runner(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<RegisterRunnerReq>,
+) -> Result<Json<RunnerInfo>, ApiError> {
+    let trimmed = req.host_id.trim();
+    if trimmed.is_empty() || trimmed == HostId::UNASSIGNED {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "host_id must be a non-empty runner identifier",
+        ));
+    }
+    if req.lease_ttl_ms == 0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "lease_ttl_ms must be greater than zero",
+        ));
+    }
+
+    let info = cp.runner_pool.register(
+        HostId::new(trimmed),
+        req.capabilities,
+        req.lease_ttl_ms,
+        req.max_concurrency,
+        now_ms(),
+    );
+    Ok(Json(info))
+}
+
+async fn runner_heartbeat(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<RunnerHeartbeatReq>,
+) -> Result<Json<RunnerHeartbeatResp>, ApiError> {
+    let trimmed = req.host_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "host_id is required",
+        ));
+    }
+
+    let host_id = HostId::new(trimmed);
+    let now = now_ms();
+    let active: BTreeSet<SessionId> = req.active_sessions.into_iter().collect();
+    let ok = cp.runner_pool.heartbeat(&host_id, active, now);
+    let (reaped_hosts, released_sessions) = cp.reap_expired_runners(now).await?;
+
+    Ok(Json(RunnerHeartbeatResp {
+        ok,
+        reaped_hosts,
+        released_sessions,
+    }))
+}
+
+async fn list_runners(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<RunnerView>> {
+    Json(cp.runner_pool.list(now_ms()))
+}
+
+async fn poll_runner(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<RunnerPollReq>,
+) -> Result<Json<RunnerPollResp>, ApiError> {
+    let trimmed = req.host_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "host_id is required",
+        ));
+    }
+
+    let host_id = HostId::new(trimmed);
+    let timeout = Duration::from_millis(req.timeout_ms.min(MAX_RUNNER_POLL_TIMEOUT_MS));
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        // Register the wakeup before inspecting queues so concurrent enqueues cannot be missed.
+        let notified = cp.runner_pool.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let now = now_ms();
+        if !cp.runner_pool.touch_runner(&host_id, now) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("runner {host_id} is not registered"),
+            ));
+        }
+        let _ = cp.reap_expired_runners(now).await?;
+
+        if let Some(work) = cp.try_take_work_for_runner(&host_id, now).await? {
+            return Ok(Json(RunnerPollResp { work: Some(work) }));
+        }
+
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            return Ok(Json(RunnerPollResp { work: None }));
+        }
+        let remaining = deadline - now_inst;
+        let wait_dur = match cp.runner_pool.time_until_next_expiry(&host_id, now_ms()) {
+            Some(next_exp) => remaining.min(next_exp.max(Duration::from_millis(5))),
+            None => remaining,
+        };
+
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(wait_dur) => {}
+        }
+    }
+}
+
+async fn complete_runner_pty_op(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(op_id): Path<String>,
+    Json(response): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if cp.runner_pool.complete_pty_op(&op_id, response) {
+        Ok(Json(serde_json::json!({ "ok": true })))
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("pty op {op_id} not found or already completed"),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live PTY Proxy (Remote Runner RPC or Local vakhta-driver Unix Socket)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -3005,25 +3400,63 @@ pub struct PtyResizeReq {
     pub cols: u16,
 }
 
-fn require_session_and_driver<'a>(
-    cp: &'a ControlPlane,
+async fn execute_pty_op(
+    cp: &ControlPlane,
     session_id: &SessionId,
-) -> Result<&'a std::path::Path, ApiError> {
-    {
+    request: Value,
+) -> Result<Value, ApiError> {
+    let now = now_ms();
+    let _ = cp.reap_expired_runners(now).await?;
+
+    let (status, host_id, epoch) = {
         let guard = cp.inner.read().expect("lock poisoned");
-        if !guard.sessions.contains_key(session_id) {
-            return Err(ApiError::new(
+        let session = guard.sessions.get(session_id).ok_or_else(|| {
+            ApiError::new(
                 StatusCode::NOT_FOUND,
                 format!("session {session_id} not found"),
-            ));
+            )
+        })?;
+        if session.status == SessionStatus::Terminated {
+            return Err(ApiError::from(SessionError::Terminated(session_id.clone())));
         }
+        (session.status, session.host_id.clone(), session.epoch)
+    };
+
+    if status == SessionStatus::Pending && cp.runner_pool.has_any_alive_runner(now) {
+        return cp
+            .runner_pool
+            .dispatch_pending_session_pty_op(
+                session_id.clone(),
+                request,
+                REMOTE_PTY_CLAIM_TIMEOUT,
+                REMOTE_PTY_OP_TIMEOUT,
+            )
+            .await
+            .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err));
     }
-    cp.driver_sock.as_deref().ok_or_else(|| {
+
+    if cp.runner_pool.is_runner_alive(&host_id, now) {
+        return cp
+            .runner_pool
+            .dispatch_pty_op(
+                host_id,
+                session_id.clone(),
+                epoch.value(),
+                request,
+                REMOTE_PTY_OP_TIMEOUT,
+            )
+            .await
+            .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err));
+    }
+
+    let sock = cp.driver_sock.as_deref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "vakhta-driver Unix socket is not configured (set VAKHTA_DRIVER_SOCK)",
         )
-    })
+    })?;
+    let resp = send_driver_op(sock, &request).await?;
+    Ok(resp)
 }
 
 async fn record_pty_audit_delta(
@@ -3076,10 +3509,10 @@ async fn pty_open(
     }
 
     let sid = SessionId::new(id);
-    let sock = require_session_and_driver(&cp, &sid)?;
-    let resp = send_driver_op(
-        sock,
-        &serde_json::json!({
+    let resp = execute_pty_op(
+        &cp,
+        &sid,
+        serde_json::json!({
             "op": "pty_open",
             "argv": req.argv,
             "rows": req.rows,
@@ -3116,11 +3549,11 @@ async fn pty_read(
     body: Option<Json<PtyReadReq>>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
-    let sock = require_session_and_driver(&cp, &sid)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let resp = send_driver_op(
-        sock,
-        &serde_json::json!({
+    let resp = execute_pty_op(
+        &cp,
+        &sid,
+        serde_json::json!({
             "op": "pty_read",
             "timeout_ms": req.timeout_ms,
         }),
@@ -3144,10 +3577,10 @@ async fn pty_write(
         &id,
     )?;
     let sid = SessionId::new(id);
-    let sock = require_session_and_driver(&cp, &sid)?;
-    let resp = send_driver_op(
-        sock,
-        &serde_json::json!({
+    let resp = execute_pty_op(
+        &cp,
+        &sid,
+        serde_json::json!({
             "op": "pty_write",
             "data": req.data,
         }),
@@ -3162,10 +3595,10 @@ async fn pty_resize(
     Json(req): Json<PtyResizeReq>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
-    let sock = require_session_and_driver(&cp, &sid)?;
-    let resp = send_driver_op(
-        sock,
-        &serde_json::json!({
+    let resp = execute_pty_op(
+        &cp,
+        &sid,
+        serde_json::json!({
             "op": "pty_resize",
             "rows": req.rows,
             "cols": req.cols,
@@ -3180,8 +3613,7 @@ async fn pty_close(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
-    let sock = require_session_and_driver(&cp, &sid)?;
-    let resp = send_driver_op(sock, &serde_json::json!({ "op": "pty_close" })).await?;
+    let resp = execute_pty_op(&cp, &sid, serde_json::json!({ "op": "pty_close" })).await?;
 
     if resp["ok"] == serde_json::json!(true) {
         let exit_code = resp["exit_code"].as_i64().unwrap_or(0);
