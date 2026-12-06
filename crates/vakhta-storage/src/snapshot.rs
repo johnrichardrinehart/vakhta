@@ -8,6 +8,7 @@ use vakhta_core::broker::CapabilityBroker;
 use vakhta_core::classifier::ClassifierRegistry;
 use vakhta_core::memory::MemoryStore;
 use vakhta_core::session::{SessionId, SessionState};
+use vakhta_core::stepup::StepUpRegistry;
 
 use crate::cas::StorageError;
 
@@ -24,6 +25,8 @@ pub struct ControlPlaneSnapshot {
     pub classifier: ClassifierRegistry,
     #[serde(default)]
     pub cas_tombstones: BTreeSet<String>,
+    #[serde(default)]
+    pub stepup: StepUpRegistry,
 }
 
 /// Persistence adapter for authoritative control-plane snapshots.
@@ -111,5 +114,14 @@ mod tests {
             .expect("reload succeeds")
             .expect("snapshot exists");
         assert_eq!(loaded, snap);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_stepup_deserializes_with_default_registry() {
+        let legacy_json = br#"{"sessions":{},"cas_tombstones":[]}"#;
+        let loaded: ControlPlaneSnapshot =
+            serde_json::from_slice(legacy_json).expect("legacy snapshot decodes");
+        assert!(loaded.stepup.challenges.is_empty());
+        assert!(loaded.stepup.grants.is_empty());
     }
 }

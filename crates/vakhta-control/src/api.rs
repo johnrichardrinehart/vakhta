@@ -30,6 +30,9 @@ use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SteeringIntent,
     SteeringReceipt,
 };
+use vakhta_core::stepup::{
+    StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
+};
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
 use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
@@ -190,6 +193,10 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/certs/sign-csr", post(sign_csr))
         .route("/v1/certs/sign-ssh", post(sign_ssh))
         .route("/v1/search", get(search_digests))
+        .route("/v1/stepup/challenge", post(create_stepup_challenge))
+        .route("/v1/stepup/challenges", get(list_stepup_challenges))
+        .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
+        .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
         .with_state(state)
 }
 
@@ -284,6 +291,73 @@ impl From<OpenBaoError> for ApiError {
 impl From<RestateWireError> for ApiError {
     fn from(err: RestateWireError) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, err.to_string())
+    }
+}
+
+impl From<StepUpError> for ApiError {
+    fn from(err: StepUpError) -> Self {
+        let status = match err {
+            StepUpError::NotGuestPrincipal(_)
+            | StepUpError::EmptyResource
+            | StepUpError::InvalidGrantTtl { .. } => StatusCode::BAD_REQUEST,
+            StepUpError::ApproverNotHuman(_)
+            | StepUpError::MissingToken
+            | StepUpError::GrantNotFound
+            | StepUpError::GrantExpired
+            | StepUpError::GrantIdentityMismatch
+            | StepUpError::GrantScopeMismatch => StatusCode::FORBIDDEN,
+            StepUpError::ChallengeNotFound(_) => StatusCode::NOT_FOUND,
+            StepUpError::ChallengeNotPending { .. } => StatusCode::CONFLICT,
+            StepUpError::ChallengeExpired(_) => StatusCode::GONE,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+fn enforce_guest_stepup(
+    cp: &ControlPlane,
+    headers: &HeaderMap,
+    action: StepUpAction,
+    resource: &str,
+) -> Result<(), ApiError> {
+    let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) else {
+        return Ok(());
+    };
+    let identity = SpiffeIdentity::parse(raw_spiffe)
+        .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+    if !matches!(identity.principal, SpiffePrincipal::Guest { .. }) {
+        return Ok(());
+    }
+
+    let token = headers
+        .get("x-step-up-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "step_up_required: guest principal {} requires X-Step-Up-Token for {} on {resource}",
+                    identity.to_uri(),
+                    action.as_str()
+                ),
+            )
+        })?;
+
+    let guard = cp.inner.read().expect("lock poisoned");
+    guard
+        .stepup
+        .authorize(&identity, token, action, resource, now_ms())
+        .map(|_| ())
+        .map_err(|err| ApiError::new(StatusCode::FORBIDDEN, format!("step_up_required: {err}")))
+}
+
+fn trust_scope_resource(scope: &TrustScope) -> String {
+    match scope {
+        TrustScope::Global => "global".to_string(),
+        TrustScope::Host(host) => format!("host:{host}"),
+        TrustScope::Session(session) => format!("session:{session}"),
     }
 }
 
@@ -468,9 +542,11 @@ fn default_operator() -> String {
 
 async fn steer_session(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<SteerReq>,
 ) -> Result<Json<SteeringReceipt>, ApiError> {
+    enforce_guest_stepup(&cp, &headers, StepUpAction::SteerSession, &id)?;
     let sid = SessionId::new(id);
     let intent = SteeringIntent {
         request_id: req.request_id,
@@ -800,8 +876,11 @@ pub struct SetTrustModeReq {
 
 async fn set_trust_mode(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Json(req): Json<SetTrustModeReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let resource = trust_scope_resource(&req.scope);
+    enforce_guest_stepup(&cp, &headers, StepUpAction::SetTrustMode, &resource)?;
     let mut guard = cp.inner.write().expect("lock poisoned");
     guard.broker.trust_policy.set(req.scope.clone(), req.mode);
     cp.persist_locked(&mut guard)?;
@@ -827,9 +906,11 @@ pub struct ResolveApprovalReq {
 
 async fn resolve_approval(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ResolveApprovalReq>,
 ) -> Result<Json<ApprovalRequest>, ApiError> {
+    enforce_guest_stepup(&cp, &headers, StepUpAction::ResolveApproval, &id)?;
     let ts = now_ms();
     let (resolved, restate_action) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
@@ -1023,9 +1104,11 @@ pub struct ScrubReq {
 
 async fn scrub_memory_note(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ScrubReq>,
 ) -> Result<Json<ScrubResult>, ApiError> {
+    enforce_guest_stepup(&cp, &headers, StepUpAction::ScrubMemory, &id)?;
     let note_id = NoteId::parse_wire(&id)?;
     let result = {
         let mut guard = cp.inner.write().expect("lock poisoned");
@@ -1360,4 +1443,178 @@ async fn search_digests(
     });
     hits.truncate(query.limit);
     Ok(Json(hits))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateStepUpChallengeReq {
+    #[serde(default, alias = "spiffe_id")]
+    pub guest_spiffe_id: Option<String>,
+    pub action: StepUpAction,
+    pub resource: String,
+    #[serde(default)]
+    pub justification: Option<String>,
+}
+
+async fn create_stepup_challenge(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateStepUpChallengeReq>,
+) -> Result<(StatusCode, Json<StepUpChallenge>), ApiError> {
+    let header_id = match headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        Some(raw) => Some(
+            SpiffeIdentity::parse(raw)
+                .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let guest_identity = match req.guest_spiffe_id {
+        Some(raw) => {
+            let parsed = SpiffeIdentity::parse(&raw)?;
+            if let Some(ref hdr) = header_id {
+                if matches!(hdr.principal, SpiffePrincipal::Guest { .. }) && *hdr != parsed {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        format!("guest X-SPIFFE-ID {hdr} cannot request step-up for {parsed}"),
+                    ));
+                }
+            }
+            parsed
+        }
+        None => header_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "guest_spiffe_id or X-SPIFFE-ID header is required",
+            )
+        })?,
+    };
+
+    let (challenge, notification) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let challenge =
+            guard
+                .stepup
+                .create_challenge(guest_identity, req.action, req.resource, now_ms())?;
+        let notif = ApprovalNotification::for_stepup(&challenge, req.justification.as_deref());
+        cp.persist_locked(&mut guard)?;
+        (challenge, notif)
+    };
+
+    let _ = cp.notifier.notify(notification).await;
+    Ok((StatusCode::CREATED, Json(challenge)))
+}
+
+async fn list_stepup_challenges(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<StepUpChallenge>> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    Json(guard.stepup.list_challenges(now_ms()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyStepUpReq {
+    #[serde(default)]
+    pub approver_spiffe_id: Option<String>,
+    #[serde(default = "default_stepup_method")]
+    pub method: StepUpVerificationMethod,
+    #[serde(default)]
+    pub grant_ttl_secs: Option<u64>,
+}
+
+const fn default_stepup_method() -> StepUpVerificationMethod {
+    StepUpVerificationMethod::SecondDeviceApproval
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RejectStepUpReq {
+    #[serde(default)]
+    pub approver_spiffe_id: Option<String>,
+}
+
+fn resolve_human_approver(
+    cp: &ControlPlane,
+    headers: &HeaderMap,
+    body_approver: Option<&str>,
+) -> Result<SpiffeIdentity, ApiError> {
+    if let Some(raw_hdr) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        let hdr_id = SpiffeIdentity::parse(raw_hdr)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+        if !matches!(hdr_id.principal, SpiffePrincipal::Human { .. }) {
+            return Err(ApiError::from(StepUpError::ApproverNotHuman(
+                hdr_id.to_uri(),
+            )));
+        }
+        if let Some(raw_body) = body_approver {
+            let body_id = SpiffeIdentity::parse(raw_body)?;
+            if body_id != hdr_id {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!("X-SPIFFE-ID {hdr_id} does not match approver_spiffe_id {body_id}"),
+                ));
+            }
+        }
+        return Ok(hdr_id);
+    }
+
+    if cp.require_spiffe_auth {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing required X-SPIFFE-ID header",
+        ));
+    }
+
+    let raw_body = body_approver.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "human approver X-SPIFFE-ID header or approver_spiffe_id is required",
+        )
+    })?;
+    let body_id = SpiffeIdentity::parse(raw_body)?;
+    if !matches!(body_id.principal, SpiffePrincipal::Human { .. }) {
+        return Err(ApiError::from(StepUpError::ApproverNotHuman(
+            body_id.to_uri(),
+        )));
+    }
+    Ok(body_id)
+}
+
+async fn verify_stepup_challenge(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<VerifyStepUpReq>,
+) -> Result<Json<StepUpGrant>, ApiError> {
+    let approver = resolve_human_approver(&cp, &headers, req.approver_spiffe_id.as_deref())?;
+    let grant_ttl_ms = req.grant_ttl_secs.map(|s| s.saturating_mul(1_000));
+
+    let grant = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let grant = guard.stepup.verify_challenge_with_ttl(
+            &id,
+            &approver,
+            req.method,
+            grant_ttl_ms,
+            now_ms(),
+        )?;
+        cp.persist_locked(&mut guard)?;
+        grant
+    };
+
+    Ok(Json(grant))
+}
+
+async fn reject_stepup_challenge(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RejectStepUpReq>,
+) -> Result<Json<StepUpChallenge>, ApiError> {
+    let approver = resolve_human_approver(&cp, &headers, req.approver_spiffe_id.as_deref())?;
+
+    let rejected = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let rejected = guard.stepup.reject_challenge(&id, &approver, now_ms())?;
+        cp.persist_locked(&mut guard)?;
+        rejected
+    };
+
+    Ok(Json(rejected))
 }

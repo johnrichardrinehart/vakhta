@@ -9,6 +9,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use vakhta_core::broker::{ApprovalRequest, Capability, TrustMode};
+use vakhta_core::stepup::StepUpChallenge;
 
 /// Payload dispatched to operators when a capability request requires approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,46 @@ impl From<&ApprovalRequest> for ApprovalNotification {
             resource: req.request.resource.clone(),
             justification: req.request.justification.clone(),
             trust_mode: req.effective_trust_mode,
+        }
+    }
+}
+
+impl ApprovalNotification {
+    /// Build an operator alert for a pending guest step-up challenge.
+    #[must_use]
+    pub fn for_stepup(challenge: &StepUpChallenge, justification: Option<&str>) -> Self {
+        let detail = justification
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    format!(
+                        "Guest {} requested step-up for {} on {} (nonce {})",
+                        challenge.guest_spiffe_id.to_uri(),
+                        challenge.action.as_str(),
+                        challenge.resource,
+                        challenge.nonce
+                    )
+                },
+                |reason| {
+                    format!(
+                        "Guest {} requested step-up for {} on {} (nonce {}): {reason}",
+                        challenge.guest_spiffe_id.to_uri(),
+                        challenge.action.as_str(),
+                        challenge.resource,
+                        challenge.nonce
+                    )
+                },
+            );
+        Self {
+            approval_id: challenge.challenge_id.clone(),
+            awakeable_id: format!("stepup-nonce-{}", challenge.nonce),
+            session_id: challenge.guest_spiffe_id.to_uri(),
+            host_id: "guest-edge".to_string(),
+            capability: Capability::EphemeralLeaseFallback,
+            resource: format!("{}:{}", challenge.action.as_str(), challenge.resource),
+            justification: detail,
+            trust_mode: TrustMode::Untrusted,
         }
     }
 }

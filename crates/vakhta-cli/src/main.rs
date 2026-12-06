@@ -17,6 +17,7 @@ use vakhta_core::identity::{HardwareKeyKind, SpiffeIdentity};
 use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
 use vakhta_core::now_ms;
 use vakhta_core::session::{HostId, SemanticDelta, SessionId};
+use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
 #[derive(Debug, Error)]
 enum CliError {
@@ -44,6 +45,14 @@ struct Cli {
         default_value = "http://127.0.0.1:8080"
     )]
     server: String,
+
+    /// Optional SPIFFE identity URI attached via `X-SPIFFE-ID`.
+    #[arg(long, global = true, env = "VAKHTA_SPIFFE_ID")]
+    spiffe_id: Option<String>,
+
+    /// Optional short-lived step-up grant token attached via `X-Step-Up-Token`.
+    #[arg(long, global = true, env = "VAKHTA_STEP_UP_TOKEN")]
+    step_up_token: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -126,13 +135,96 @@ enum Commands {
 
     /// Search session turn digests via dual-config PostgreSQL full-text search.
     Search(SearchArgs),
+
+    /// Manage guest step-up authentication challenges and grants.
+    Stepup {
+        #[command(subcommand)]
+        action: StepUpCommands,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliStepUpAction {
+    Steer,
+    Approve,
+    Trust,
+    Scrub,
+    Archive,
+    Any,
+}
+
+impl From<CliStepUpAction> for StepUpAction {
+    fn from(value: CliStepUpAction) -> Self {
+        match value {
+            CliStepUpAction::Steer => Self::SteerSession,
+            CliStepUpAction::Approve => Self::ResolveApproval,
+            CliStepUpAction::Trust => Self::SetTrustMode,
+            CliStepUpAction::Scrub => Self::ScrubMemory,
+            CliStepUpAction::Archive => Self::ReadDeepArchive,
+            CliStepUpAction::Any => Self::AnyPrivileged,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliStepUpMethod {
+    SecondDevice,
+    Fido2,
+    Piv,
+}
+
+impl From<CliStepUpMethod> for StepUpVerificationMethod {
+    fn from(value: CliStepUpMethod) -> Self {
+        match value {
+            CliStepUpMethod::SecondDevice => Self::SecondDeviceApproval,
+            CliStepUpMethod::Fido2 => Self::HardwareFido2Assertion,
+            CliStepUpMethod::Piv => Self::HardwarePivSignature,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum StepUpCommands {
+    /// Request a pending step-up challenge for a guest SPIFFE identity.
+    Challenge {
+        /// Privileged action requested by the guest.
+        #[arg(long, value_enum)]
+        action: CliStepUpAction,
+        /// Target resource identifier or `*` for wildcard scope.
+        #[arg(long, default_value = "*")]
+        resource: String,
+        /// Optional operator-visible justification for the challenge.
+        #[arg(long)]
+        justification: Option<String>,
+    },
+    /// Verify a pending guest step-up challenge as an owned human principal.
+    Verify {
+        /// Challenge identifier (for example `sup-000001`).
+        challenge_id: String,
+        /// Owned human SPIFFE URI approving the challenge.
+        #[arg(long)]
+        approver_spiffe_id: String,
+        /// Hardware or second-device verification factor.
+        #[arg(long, value_enum, default_value = "second-device")]
+        method: CliStepUpMethod,
+        /// Optional grant lifetime in seconds (bounded by the 30-minute ceiling).
+        #[arg(long)]
+        grant_ttl_secs: Option<u64>,
+    },
+    /// Reject a pending guest step-up challenge as an owned human principal.
+    Reject {
+        /// Challenge identifier (for example `sup-000001`).
+        challenge_id: String,
+        /// Owned human SPIFFE URI rejecting the challenge.
+        #[arg(long)]
+        approver_spiffe_id: String,
+    },
+    /// List pending and resolved step-up challenges.
+    List,
 }
 
 #[derive(Debug, Args)]
 struct CertSignArgs {
-    /// SPIFFE workload, human, or guest URI (for example `spiffe://vakhta.internal/host/h1/session/s1`).
-    #[arg(long)]
-    spiffe_id: String,
     /// Optional path to a PEM-encoded PKCS#10 CSR (generates an ephemeral in-memory Ed25519 CSR if omitted).
     #[arg(long)]
     csr_file: Option<PathBuf>,
@@ -331,15 +423,6 @@ fn parse_server(url: &str) -> Result<(String, u16, String), CliError> {
     Ok((host, port, base_path))
 }
 
-async fn send_json_request(
-    server: &str,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
-) -> Result<Value, CliError> {
-    send_json_request_with_headers(server, method, path, body, &[]).await
-}
-
 async fn send_json_request_with_headers(
     server: &str,
     method: Method,
@@ -508,15 +591,20 @@ async fn run_attach(
     read_only: bool,
     since_seq: u64,
     by: &str,
+    auth_headers: &[(&'static str, String)],
 ) -> Result<(), CliError> {
     let (host, port, base_path) = parse_server(server)?;
     let mut stream = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| CliError::Http(e.to_string()))?;
     let path = format!("{base_path}/v1/sessions/{id}/events?since_seq={since_seq}");
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
     );
+    for (name, value) in auth_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
 
     let mut reader = BufReader::new(stream);
@@ -533,6 +621,7 @@ async fn run_attach(
         let server_owned = server.to_string();
         let id_owned = id.to_string();
         let by_owned = by.to_string();
+        let headers_owned = auth_headers.to_vec();
         tokio::spawn(async move {
             let mut stdin = BufReader::new(tokio::io::stdin());
             let mut input = String::new();
@@ -546,7 +635,7 @@ async fn run_attach(
                     continue;
                 }
                 let req_id = format!("cli-{}", now_ms());
-                let _ = send_json_request(
+                let _ = send_json_request_with_headers(
                     &server_owned,
                     Method::POST,
                     &format!("/v1/sessions/{id_owned}/steer"),
@@ -555,6 +644,7 @@ async fn run_attach(
                         "prompt": prompt,
                         "requested_by": by_owned,
                     })),
+                    &headers_owned,
                 )
                 .await;
             }
@@ -583,10 +673,33 @@ async fn run_attach(
     Ok(())
 }
 
+fn build_auth_headers(cli: &Cli) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::new();
+    if let Some(ref spiffe_id) = cli.spiffe_id {
+        if !spiffe_id.trim().is_empty() {
+            headers.push(("x-spiffe-id", spiffe_id.trim().to_string()));
+        }
+    }
+    if let Some(ref token) = cli.step_up_token {
+        if !token.trim().is_empty() {
+            headers.push(("x-step-up-token", token.trim().to_string()));
+        }
+    }
+    headers
+}
+
 async fn run(cli: Cli) -> Result<(), CliError> {
+    let auth_headers = build_auth_headers(&cli);
     match cli.command {
         Commands::Sessions => {
-            let val = send_json_request(&cli.server, Method::GET, "/v1/sessions", None).await?;
+            let val = send_json_request_with_headers(
+                &cli.server,
+                Method::GET,
+                "/v1/sessions",
+                None,
+                &auth_headers,
+            )
+            .await?;
             let list = val.as_array().cloned().unwrap_or_default();
             print!("{}", format_grouped_sessions(&list));
         }
@@ -596,7 +709,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             since_seq,
             by,
         } => {
-            run_attach(&cli.server, &id, read_only, since_seq, &by).await?;
+            run_attach(&cli.server, &id, read_only, since_seq, &by, &auth_headers).await?;
         }
         Commands::Steer {
             id,
@@ -605,7 +718,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             by,
         } => {
             let req_id = request_id.unwrap_or_else(|| format!("steer-{}", now_ms()));
-            let resp = send_json_request(
+            let resp = send_json_request_with_headers(
                 &cli.server,
                 Method::POST,
                 &format!("/v1/sessions/{id}/steer"),
@@ -614,12 +727,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "prompt": prompt,
                     "requested_by": by,
                 })),
+                &auth_headers,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Override(args) => {
-            let resp = send_json_request(
+            let resp = send_json_request_with_headers(
                 &cli.server,
                 Method::POST,
                 &format!("/v1/sessions/{}/override", args.id),
@@ -631,6 +745,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "overridden_by": args.by,
                     "context_snippet": args.context,
                 })),
+                &auth_headers,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -661,7 +776,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 CliTrustMode::Trusted => TrustMode::Trusted,
                 CliTrustMode::Untrusted => TrustMode::Untrusted,
             };
-            let resp = send_json_request(
+            let resp = send_json_request_with_headers(
                 &cli.server,
                 Method::POST,
                 "/v1/trust-mode",
@@ -669,12 +784,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "scope": trust_scope,
                     "mode": trust_mode,
                 })),
+                &auth_headers,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Approve { req_id, by } => {
-            let resp = send_json_request(
+            let resp = send_json_request_with_headers(
                 &cli.server,
                 Method::POST,
                 &format!("/v1/approvals/{req_id}/resolve"),
@@ -682,12 +798,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "approved": true,
                     "actor": by,
                 })),
+                &auth_headers,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Reject { req_id, by, reason } => {
-            let resp = send_json_request(
+            let resp = send_json_request_with_headers(
                 &cli.server,
                 Method::POST,
                 &format!("/v1/approvals/{req_id}/resolve"),
@@ -696,6 +813,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "actor": by,
                     "reason": reason,
                 })),
+                &auth_headers,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -710,7 +828,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } => {
                 let parsed_scope = parse_scope(&scope)?;
                 let prov: Provenance = provenance.into();
-                let resp = send_json_request(
+                let resp = send_json_request_with_headers(
                     &cli.server,
                     Method::POST,
                     "/v1/memory/notes",
@@ -721,6 +839,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "content": content,
                         "summary_block_id": summary_block,
                     })),
+                    &auth_headers,
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -732,7 +851,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 limit,
             } => {
                 let parsed_scope = parse_scope(&scope)?;
-                let resp = send_json_request(
+                let resp = send_json_request_with_headers(
                     &cli.server,
                     Method::POST,
                     "/v1/memory/query",
@@ -742,6 +861,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "query_text": text,
                         "limit": limit,
                     })),
+                    &auth_headers,
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -751,7 +871,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 rater,
                 weight,
             } => {
-                let resp = send_json_request(
+                let resp = send_json_request_with_headers(
                     &cli.server,
                     Method::POST,
                     "/v1/memory/feedback",
@@ -761,6 +881,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "kind": FeedbackKind::Useful,
                         "weight": weight,
                     })),
+                    &auth_headers,
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -770,7 +891,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 rater,
                 reason,
             } => {
-                let resp = send_json_request(
+                let resp = send_json_request_with_headers(
                     &cli.server,
                     Method::POST,
                     "/v1/memory/feedback",
@@ -781,6 +902,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "weight": 1.0,
                         "reason": reason,
                     })),
+                    &auth_headers,
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -790,7 +912,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 by,
                 reason,
             } => {
-                let resp = send_json_request(
+                let resp = send_json_request_with_headers(
                     &cli.server,
                     Method::POST,
                     &format!("/v1/memory/scrub/{note_id}"),
@@ -798,13 +920,17 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "actor": by,
                         "reason": reason,
                     })),
+                    &auth_headers,
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
         Commands::CertSign(args) => {
-            let identity = SpiffeIdentity::parse(&args.spiffe_id)
+            let raw_spiffe = cli.spiffe_id.as_deref().ok_or_else(|| {
+                CliError::InvalidArg("--spiffe-id is required for cert-sign".into())
+            })?;
+            let identity = SpiffeIdentity::parse(raw_spiffe)
                 .map_err(|err| CliError::InvalidArg(err.to_string()))?;
             let key_kind: HardwareKeyKind = args.key_kind.into();
             let mut headers = vec![("x-spiffe-id", identity.to_uri())];
@@ -866,7 +992,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(ref sid) = args.session {
                 path.push_str(&format!("&session_id={}", percent_encode_query(sid)));
             }
-            let val = send_json_request(&cli.server, Method::GET, &path, None).await?;
+            let val = send_json_request_with_headers(
+                &cli.server,
+                Method::GET,
+                &path,
+                None,
+                &auth_headers,
+            )
+            .await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
@@ -874,6 +1007,89 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 print!("{}", format_search_hits(&list));
             }
         }
+        Commands::Stepup { action } => match action {
+            StepUpCommands::Challenge {
+                action,
+                resource,
+                justification,
+            } => {
+                let raw_spiffe = cli.spiffe_id.as_deref().ok_or_else(|| {
+                    CliError::InvalidArg("--spiffe-id is required for stepup challenge".into())
+                })?;
+                let guest_id = SpiffeIdentity::parse(raw_spiffe)
+                    .map_err(|err| CliError::InvalidArg(err.to_string()))?;
+                let stepup_action: StepUpAction = action.into();
+                let headers = vec![("x-spiffe-id", guest_id.to_uri())];
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/stepup/challenge",
+                    Some(json!({
+                        "guest_spiffe_id": guest_id.to_uri(),
+                        "action": stepup_action,
+                        "resource": resource,
+                        "justification": justification,
+                    })),
+                    &headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            StepUpCommands::Verify {
+                challenge_id,
+                approver_spiffe_id,
+                method,
+                grant_ttl_secs,
+            } => {
+                let approver = SpiffeIdentity::parse(&approver_spiffe_id)
+                    .map_err(|err| CliError::InvalidArg(err.to_string()))?;
+                let verification_method: StepUpVerificationMethod = method.into();
+                let headers = vec![("x-spiffe-id", approver.to_uri())];
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    &format!("/v1/stepup/{challenge_id}/verify"),
+                    Some(json!({
+                        "approver_spiffe_id": approver.to_uri(),
+                        "method": verification_method,
+                        "grant_ttl_secs": grant_ttl_secs,
+                    })),
+                    &headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            StepUpCommands::Reject {
+                challenge_id,
+                approver_spiffe_id,
+            } => {
+                let approver = SpiffeIdentity::parse(&approver_spiffe_id)
+                    .map_err(|err| CliError::InvalidArg(err.to_string()))?;
+                let headers = vec![("x-spiffe-id", approver.to_uri())];
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    &format!("/v1/stepup/{challenge_id}/reject"),
+                    Some(json!({
+                        "approver_spiffe_id": approver.to_uri(),
+                    })),
+                    &headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            StepUpCommands::List => {
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::GET,
+                    "/v1/stepup/challenges",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
     }
     Ok(())
 }
@@ -960,6 +1176,73 @@ mod tests {
         ])
         .expect("search");
         assert!(matches!(cli.command, Commands::Search(_)));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "stepup",
+            "challenge",
+            "--spiffe-id",
+            "spiffe://vakhta.internal/guest/reviewer-1",
+            "--action",
+            "steer",
+            "--resource",
+            "sess-1",
+        ])
+        .expect("stepup challenge");
+        assert_eq!(
+            cli.spiffe_id.as_deref(),
+            Some("spiffe://vakhta.internal/guest/reviewer-1")
+        );
+        assert!(matches!(
+            cli.command,
+            Commands::Stepup {
+                action: StepUpCommands::Challenge { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "stepup",
+            "verify",
+            "sup-000001",
+            "--approver-spiffe-id",
+            "spiffe://vakhta.internal/human/john",
+            "--method",
+            "fido2",
+        ])
+        .expect("stepup verify");
+        assert!(matches!(
+            cli.command,
+            Commands::Stepup {
+                action: StepUpCommands::Verify { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["vakhta", "stepup", "list"]).expect("stepup list");
+        assert!(matches!(
+            cli.command,
+            Commands::Stepup {
+                action: StepUpCommands::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "--spiffe-id",
+            "spiffe://vakhta.internal/guest/reviewer-1",
+            "--step-up-token",
+            "vkt-stepup-000002-abc",
+            "steer",
+            "sess-1",
+            "run tests",
+        ])
+        .expect("guest steer with global auth flags");
+        assert_eq!(
+            cli.spiffe_id.as_deref(),
+            Some("spiffe://vakhta.internal/guest/reviewer-1")
+        );
+        assert_eq!(cli.step_up_token.as_deref(), Some("vkt-stepup-000002-abc"));
+        assert!(matches!(cli.command, Commands::Steer { .. }));
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod classifier;
 pub mod identity;
 pub mod memory;
 pub mod session;
+pub mod stepup;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
