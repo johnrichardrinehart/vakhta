@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use vakhta_control::{
-    ApprovalNotifier, ControlPlane, HttpNtfyNotifier, RecordingNotifier, build_router,
+    ApprovalNotifier, ControlPlane, ControlPlaneOptions, HttpNtfyNotifier, OpenBaoClient,
+    OpenBaoConfig, RecordingNotifier, RestateClient, RestateWireConfig, build_router,
 };
 use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore};
+use vakhta_storage::pg::PgProjectionStore;
 use vakhta_storage::snapshot::JsonFileSnapshotStore;
 
 #[tokio::main]
@@ -28,7 +30,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => Arc::new(RecordingNotifier::new()),
     };
 
-    let cp = ControlPlane::open(snapshot_store, cas, notifier)?;
+    let mut options = ControlPlaneOptions::default();
+
+    if let Ok(dsn) = env::var("VAKHTA_DATABASE_URL") {
+        if !dsn.trim().is_empty() {
+            let pg = PgProjectionStore::connect(&dsn).await?;
+            pg.migrate().await?;
+            options.pg = Some(pg);
+        }
+    }
+
+    if let Ok(ingress) = env::var("VAKHTA_RESTATE_INGRESS_URL") {
+        if !ingress.trim().is_empty() {
+            options.restate_client = Some(RestateClient::new(RestateWireConfig::new(ingress))?);
+        }
+    }
+
+    if let Ok(bao_addr) = env::var("VAKHTA_OPENBAO_ADDR") {
+        if !bao_addr.trim().is_empty() {
+            options.openbao = Some(OpenBaoClient::new(OpenBaoConfig::new(bao_addr))?);
+        }
+    }
+
+    if let Ok(flag) = env::var("VAKHTA_REQUIRE_SPIFFE_AUTH") {
+        options.require_spiffe_auth = matches!(flag.as_str(), "1" | "true" | "TRUE");
+    }
+
+    let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
     let router = build_router(cp);
 
     let listener = TcpListener::bind(bind_addr).await?;

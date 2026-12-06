@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,6 +20,7 @@ use vakhta_core::broker::{
     CapabilityRequest, TrustMode, TrustScope,
 };
 use vakhta_core::classifier::{HumanOverrides, SessionClassification};
+use vakhta_core::identity::{HardwareCsrMetadata, IdentityError, SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::memory::{
     AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
     QuarantineStatus, RankedMemory, Scope, ScrubResult,
@@ -30,10 +31,26 @@ use vakhta_core::session::{
     SteeringReceipt,
 };
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
+use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::notifier::{ApprovalNotification, ApprovalNotifier};
-use crate::restate::RestateAwakeableRegistry;
+use crate::openbao::{
+    OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
+};
+use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
+
+/// Optional live infrastructure adapters attached to a `ControlPlane`.
+#[derive(Debug, Default)]
+pub struct ControlPlaneOptions {
+    pub pg: Option<PgProjectionStore>,
+    pub restate_client: Option<RestateClient>,
+    pub openbao: Option<OpenBaoClient>,
+    /// Ephemeral in-memory OpenBao token used when a request does not supply a SPIFFE JWT-SVID.
+    pub openbao_ephemeral_token: Option<String>,
+    /// When true, capability requests must present a valid `X-SPIFFE-ID` header.
+    pub require_spiffe_auth: bool,
+}
 
 /// Shared control-plane runtime holding authoritative state, CAS, notifiers, and live streams.
 pub struct ControlPlane {
@@ -43,6 +60,10 @@ pub struct ControlPlane {
     cas: Arc<MultiBackendCas>,
     notifier: Arc<dyn ApprovalNotifier>,
     restate: Arc<RestateAwakeableRegistry>,
+    pg: Option<PgProjectionStore>,
+    openbao: Option<OpenBaoClient>,
+    openbao_ephemeral_token: Option<String>,
+    require_spiffe_auth: bool,
 }
 
 impl ControlPlane {
@@ -52,10 +73,28 @@ impl ControlPlane {
         cas: Arc<MultiBackendCas>,
         notifier: Arc<dyn ApprovalNotifier>,
     ) -> Result<Arc<Self>, StorageError> {
+        Self::open_with_options(
+            snapshot_store,
+            cas,
+            notifier,
+            ControlPlaneOptions::default(),
+        )
+    }
+
+    /// Create a control plane with optional Postgres, Restate ingress, and OpenBao adapters.
+    pub fn open_with_options(
+        snapshot_store: Arc<dyn SnapshotStore>,
+        cas: Arc<MultiBackendCas>,
+        notifier: Arc<dyn ApprovalNotifier>,
+        options: ControlPlaneOptions,
+    ) -> Result<Arc<Self>, StorageError> {
         let restored = snapshot_store.load()?.unwrap_or_default();
         cas.restore_tombstones(restored.cas_tombstones.iter().cloned());
 
-        let restate = Arc::new(RestateAwakeableRegistry::new());
+        let restate = match options.restate_client {
+            Some(client) => Arc::new(RestateAwakeableRegistry::with_remote(client)),
+            None => Arc::new(RestateAwakeableRegistry::new()),
+        };
         for approval in restored.broker.approvals.values() {
             if approval.status == ApprovalStatus::Pending {
                 restate.register(
@@ -79,6 +118,10 @@ impl ControlPlane {
             cas,
             notifier,
             restate,
+            pg: options.pg,
+            openbao: options.openbao,
+            openbao_ephemeral_token: options.openbao_ephemeral_token,
+            require_spiffe_auth: options.require_spiffe_auth,
         }))
     }
 
@@ -90,6 +133,16 @@ impl ControlPlane {
     #[must_use]
     pub fn restate(&self) -> &Arc<RestateAwakeableRegistry> {
         &self.restate
+    }
+
+    #[must_use]
+    pub fn pg(&self) -> Option<&PgProjectionStore> {
+        self.pg.as_ref()
+    }
+
+    #[must_use]
+    pub fn openbao(&self) -> Option<&OpenBaoClient> {
+        self.openbao.as_ref()
     }
 
     fn persist_locked(&self, state: &mut ControlPlaneSnapshot) -> Result<(), ApiError> {
@@ -134,6 +187,9 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/memory/feedback", post(memory_feedback))
         .route("/v1/memory/scrub/{id}", post(scrub_memory_note))
         .route("/v1/memory/alerts", get(list_memory_alerts))
+        .route("/v1/certs/sign-csr", post(sign_csr))
+        .route("/v1/certs/sign-ssh", post(sign_ssh))
+        .route("/v1/search", get(search_digests))
         .with_state(state)
 }
 
@@ -195,10 +251,39 @@ impl From<StorageError> for ApiError {
         let status = match err {
             StorageError::NotFound(_) => StatusCode::NOT_FOUND,
             StorageError::Tombstoned(_) => StatusCode::GONE,
-            StorageError::InvalidDigest(_) => StatusCode::BAD_REQUEST,
+            StorageError::InvalidDigest(_) | StorageError::InvalidEmbeddingDimension { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            StorageError::Conflict(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, err.to_string())
+    }
+}
+
+impl From<IdentityError> for ApiError {
+    fn from(err: IdentityError) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, err.to_string())
+    }
+}
+
+impl From<OpenBaoError> for ApiError {
+    fn from(err: OpenBaoError) -> Self {
+        let status = match err {
+            OpenBaoError::Identity(_) | OpenBaoError::InvalidCertificate(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            OpenBaoError::AuthRequired => StatusCode::UNAUTHORIZED,
+            OpenBaoError::Api { status: 403, .. } => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<RestateWireError> for ApiError {
+    fn from(err: RestateWireError) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, err.to_string())
     }
 }
 
@@ -266,6 +351,18 @@ async fn create_session(
     };
 
     let _ = cp.channel_for(&view.session.session_id);
+    if let Some(ref pg) = cp.pg {
+        let emb = {
+            let guard = cp.inner.read().expect("lock poisoned");
+            guard
+                .memory
+                .session_profiles
+                .get(&view.session.session_id)
+                .map(|p| p.embedding.clone())
+                .unwrap_or_default()
+        };
+        let _ = pg.upsert_session(&view.session, &emb).await;
+    }
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -351,6 +448,9 @@ async fn append_delta(
     };
 
     cp.publish_delta(&delta);
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.append_turn_digest(&delta, None).await;
+    }
     Ok(Json(delta))
 }
 
@@ -631,13 +731,36 @@ fn default_deployment() -> String {
 
 async fn request_capability(
     State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
     Json(req): Json<CapabilityHttpReq>,
 ) -> Result<Json<BrokerDecision>, ApiError> {
+    let host_id = HostId::new(req.host_id);
+    let session_id = SessionId::new(req.session_id);
+
+    // Authenticate SPIFFE identity when presented or when SPIFFE auth is enforced.
+    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        let identity = SpiffeIdentity::parse(raw_spiffe)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+        if !identity.authorizes_session(&host_id, &session_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "SPIFFE identity {identity} is not authorized for host={host_id} session={session_id}"
+                ),
+            ));
+        }
+    } else if cp.require_spiffe_auth {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing required X-SPIFFE-ID header",
+        ));
+    }
+
     let cap_req = CapabilityRequest {
         request_id: req.request_id,
         deployment: req.deployment,
-        host_id: HostId::new(req.host_id),
-        session_id: SessionId::new(req.session_id),
+        host_id,
+        session_id,
         capability: req.capability,
         resource: req.resource,
         justification: req.justification,
@@ -708,39 +831,51 @@ async fn resolve_approval(
     Json(req): Json<ResolveApprovalReq>,
 ) -> Result<Json<ApprovalRequest>, ApiError> {
     let ts = now_ms();
-    let resolved = {
+    let (resolved, restate_action) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let resolved =
             guard
                 .broker
                 .resolve_approval(&id, req.approved, req.actor, req.reason, ts)?;
-        match &resolved.status {
+        let action = match &resolved.status {
             ApprovalStatus::Approved {
                 lease_id,
                 expires_at_ms,
                 actor,
                 ..
-            } => {
-                cp.restate.resolve(
-                    &resolved.awakeable_id,
-                    serde_json::json!({
-                        "approved": true,
-                        "actor": actor,
-                        "lease_id": lease_id,
-                        "expires_at_ms": expires_at_ms,
-                    }),
-                    ts,
-                );
-            }
+            } => Some((
+                resolved.awakeable_id.clone(),
+                Ok(serde_json::json!({
+                    "approved": true,
+                    "actor": actor,
+                    "lease_id": lease_id,
+                    "expires_at_ms": expires_at_ms,
+                })),
+            )),
             ApprovalStatus::Rejected { reason, .. } => {
-                cp.restate
-                    .reject(&resolved.awakeable_id, reason.clone(), ts);
+                Some((resolved.awakeable_id.clone(), Err(reason.clone())))
             }
-            ApprovalStatus::Pending => {}
-        }
+            ApprovalStatus::Pending => None,
+        };
         cp.persist_locked(&mut guard)?;
-        resolved
+        (resolved, action)
     };
+
+    if let Some((awakeable_id, outcome)) = restate_action {
+        let idem_key = format!("approval-resolve-{}", resolved.approval_id);
+        match outcome {
+            Ok(payload) => {
+                cp.restate
+                    .resolve_and_dispatch(&awakeable_id, payload, ts, Some(&idem_key))
+                    .await?;
+            }
+            Err(reason) => {
+                cp.restate
+                    .reject_and_dispatch(&awakeable_id, reason, ts, Some(&idem_key))
+                    .await?;
+            }
+        }
+    }
 
     Ok(Json(resolved))
 }
@@ -910,4 +1045,319 @@ async fn scrub_memory_note(
 async fn list_memory_alerts(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<AdminReviewAlert>> {
     let guard = cp.inner.read().expect("lock poisoned");
     Json(guard.memory.alerts.values().cloned().collect())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SignCsrHttpReq {
+    pub csr_pem: String,
+    pub metadata: HardwareCsrMetadata,
+    #[serde(default)]
+    pub common_name: Option<String>,
+    #[serde(default = "default_cert_justification")]
+    pub justification: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SignSshHttpReq {
+    pub public_key: String,
+    pub metadata: HardwareCsrMetadata,
+    #[serde(default)]
+    pub valid_principals: Vec<String>,
+    #[serde(default = "default_cert_justification")]
+    pub justification: String,
+}
+
+fn default_cert_justification() -> String {
+    "short-lived workload certificate rotation".to_string()
+}
+
+fn identity_host_session(identity: &SpiffeIdentity) -> (HostId, SessionId) {
+    match &identity.principal {
+        SpiffePrincipal::Session {
+            host_id,
+            session_id,
+        } => (host_id.clone(), session_id.clone()),
+        SpiffePrincipal::Human { user } => (
+            HostId::new("control-plane"),
+            SessionId::new(format!("human-{user}")),
+        ),
+        SpiffePrincipal::Guest { guest_id } => (
+            HostId::new("guest-edge"),
+            SessionId::new(format!("guest-{guest_id}")),
+        ),
+    }
+}
+
+fn verify_header_matches_spiffe(
+    headers: &HeaderMap,
+    identity: &SpiffeIdentity,
+    require_spiffe: bool,
+) -> Result<(), ApiError> {
+    if let Some(raw_hdr) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        let hdr_id = SpiffeIdentity::parse(raw_hdr)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+        if hdr_id != *identity && !matches!(hdr_id.principal, SpiffePrincipal::Human { .. }) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("X-SPIFFE-ID {hdr_id} cannot mint credentials for {identity}"),
+            ));
+        }
+    } else if require_spiffe {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing required X-SPIFFE-ID header",
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_openbao_token(
+    cp: &ControlPlane,
+    openbao: &OpenBaoClient,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(jwt) = auth.strip_prefix("Bearer ").map(str::trim) {
+            if !jwt.is_empty() {
+                let lease = openbao.login_spiffe_jwt(jwt).await?;
+                return Ok(lease.client_token);
+            }
+        }
+    }
+    cp.openbao_ephemeral_token
+        .clone()
+        .ok_or_else(|| ApiError::from(OpenBaoError::AuthRequired))
+}
+
+async fn sign_csr(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<SignCsrHttpReq>,
+) -> Result<Response, ApiError> {
+    let openbao = cp.openbao.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao PKI backend is not configured",
+        )
+    })?;
+
+    let identity = SpiffeIdentity::parse(&req.metadata.spiffe_id)?;
+    verify_header_matches_spiffe(&headers, &identity, cp.require_spiffe_auth)?;
+    let validated_ttl = openbao
+        .ttl_policy()
+        .validate_x509_ttl(Some(req.metadata.requested_ttl_secs))?;
+
+    let (host_id, session_id) = identity_host_session(&identity);
+    let ts = now_ms();
+    let cap_req = CapabilityRequest {
+        request_id: format!("cert-x509-{ts}"),
+        deployment: "default".to_string(),
+        host_id,
+        session_id,
+        capability: Capability::CertSign,
+        resource: format!(
+            "x509:{}:{:?}:{}s",
+            identity.to_uri(),
+            req.metadata.key_kind,
+            validated_ttl
+        ),
+        justification: req.justification,
+        estimated_cost_units: 1,
+        timestamp_ms: ts,
+    };
+
+    let (decision, pending_notification) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let decision = guard.broker.evaluate(cap_req);
+        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+            cp.restate.register(
+                approval.awakeable_id.clone(),
+                approval.request.session_id.to_string(),
+                approval.created_at_ms,
+            );
+            Some(ApprovalNotification::from(approval.as_ref()))
+        } else {
+            None
+        };
+        cp.persist_locked(&mut guard)?;
+        (decision, notif)
+    };
+
+    if let Some(notification) = pending_notification {
+        let _ = cp.notifier.notify(notification).await;
+    }
+
+    match decision {
+        BrokerDecision::Deny { reason } => Err(ApiError::new(StatusCode::FORBIDDEN, reason)),
+        BrokerDecision::RequireApproval(approval) => {
+            Ok((StatusCode::ACCEPTED, Json(approval)).into_response())
+        }
+        BrokerDecision::Allow { .. } => {
+            let token = resolve_openbao_token(&cp, openbao, &headers).await?;
+            let signed: SignedX509Cert = openbao
+                .sign_pki_csr(
+                    &token,
+                    &SignCsrRequest {
+                        csr_pem: req.csr_pem,
+                        metadata: req.metadata,
+                        common_name: req.common_name,
+                    },
+                )
+                .await?;
+            Ok((StatusCode::OK, Json(signed)).into_response())
+        }
+    }
+}
+
+async fn sign_ssh(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<SignSshHttpReq>,
+) -> Result<Response, ApiError> {
+    let openbao = cp.openbao.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao SSH CA backend is not configured",
+        )
+    })?;
+
+    let identity = SpiffeIdentity::parse(&req.metadata.spiffe_id)?;
+    verify_header_matches_spiffe(&headers, &identity, cp.require_spiffe_auth)?;
+    let validated_ttl = openbao
+        .ttl_policy()
+        .validate_ssh_ttl(Some(req.metadata.requested_ttl_secs))?;
+
+    let (host_id, session_id) = identity_host_session(&identity);
+    let ts = now_ms();
+    let cap_req = CapabilityRequest {
+        request_id: format!("cert-ssh-{ts}"),
+        deployment: "default".to_string(),
+        host_id,
+        session_id,
+        capability: Capability::CertSign,
+        resource: format!(
+            "ssh:{}:{:?}:{}s",
+            identity.to_uri(),
+            req.metadata.key_kind,
+            validated_ttl
+        ),
+        justification: req.justification,
+        estimated_cost_units: 1,
+        timestamp_ms: ts,
+    };
+
+    let (decision, pending_notification) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let decision = guard.broker.evaluate(cap_req);
+        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+            cp.restate.register(
+                approval.awakeable_id.clone(),
+                approval.request.session_id.to_string(),
+                approval.created_at_ms,
+            );
+            Some(ApprovalNotification::from(approval.as_ref()))
+        } else {
+            None
+        };
+        cp.persist_locked(&mut guard)?;
+        (decision, notif)
+    };
+
+    if let Some(notification) = pending_notification {
+        let _ = cp.notifier.notify(notification).await;
+    }
+
+    match decision {
+        BrokerDecision::Deny { reason } => Err(ApiError::new(StatusCode::FORBIDDEN, reason)),
+        BrokerDecision::RequireApproval(approval) => {
+            Ok((StatusCode::ACCEPTED, Json(approval)).into_response())
+        }
+        BrokerDecision::Allow { .. } => {
+            let token = resolve_openbao_token(&cp, openbao, &headers).await?;
+            let signed: SignedSshCert = openbao
+                .sign_ssh_public_key(
+                    &token,
+                    &SignSshRequest {
+                        public_key: req.public_key,
+                        metadata: req.metadata,
+                        valid_principals: req.valid_principals,
+                    },
+                )
+                .await?;
+            Ok((StatusCode::OK, Json(signed)).into_response())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+const fn default_search_limit() -> usize {
+    20
+}
+
+async fn search_digests(
+    State(cp): State<Arc<ControlPlane>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<TurnDigestSearchHit>>, ApiError> {
+    if query.q.trim().is_empty() || query.limit == 0 {
+        return Ok(Json(Vec::new()));
+    }
+    let session_filter = query.session_id.as_deref().map(SessionId::new);
+
+    if let Some(ref pg) = cp.pg {
+        let hits = pg
+            .search_digests_fts(&query.q, session_filter.as_ref(), query.limit)
+            .await?;
+        return Ok(Json(hits));
+    }
+
+    // Fallback lexical search over in-memory turn digests when Postgres is not attached.
+    let needle_tokens: Vec<String> = query
+        .q
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if needle_tokens.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    let guard = cp.inner.read().expect("lock poisoned");
+    let mut hits = Vec::new();
+    for (sid, session) in &guard.sessions {
+        if let Some(ref target) = session_filter {
+            if sid != target {
+                continue;
+            }
+        }
+        for delta in &session.deltas {
+            let hay = delta.summary.to_ascii_lowercase();
+            let matched = needle_tokens
+                .iter()
+                .filter(|tok| hay.contains(tok.as_str()))
+                .count();
+            if matched > 0 {
+                let rank = (matched as f64) / (needle_tokens.len() as f64);
+                hits.push(TurnDigestSearchHit {
+                    delta: delta.clone(),
+                    rank,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.rank
+            .total_cmp(&a.rank)
+            .then_with(|| b.delta.timestamp_ms.cmp(&a.delta.timestamp_ms))
+            .then_with(|| b.delta.seq.cmp(&a.delta.seq))
+    });
+    hits.truncate(query.limit);
+    Ok(Json(hits))
 }
