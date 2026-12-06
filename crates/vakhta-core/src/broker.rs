@@ -93,6 +93,7 @@ pub enum Capability {
     NixBuild,
     LlmCompletion,
     DbQuery,
+    CertSign,
     EphemeralLeaseFallback,
 }
 
@@ -107,7 +108,7 @@ impl Capability {
     #[must_use]
     pub const fn default_lease_ttl_ms(self) -> u64 {
         match self {
-            Self::GitRead | Self::LlmCompletion | Self::DbQuery => 5 * 60 * 1000,
+            Self::GitRead | Self::LlmCompletion | Self::DbQuery | Self::CertSign => 5 * 60 * 1000,
             Self::NixBuild => 15 * 60 * 1000,
             Self::GitPush => 2 * 60 * 1000,
             Self::ProvisionCompute | Self::EphemeralLeaseFallback => 60 * 1000,
