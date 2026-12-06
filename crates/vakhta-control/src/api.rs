@@ -19,7 +19,8 @@ use vakhta_core::broker::{
     ApprovalRequest, ApprovalStatus, AuditEntry, BrokerDecision, BrokerError, Capability,
     CapabilityRequest, TrustMode, TrustScope,
 };
-use vakhta_core::classifier::{HumanOverrides, SessionClassification};
+use vakhta_core::classifier::{HumanOverrides, SessionClassification, SignalUpdate};
+use vakhta_core::compute::{ComputeError, ComputeHost, PlacementDecision, WorkloadSpec};
 use vakhta_core::identity::{HardwareCsrMetadata, IdentityError, SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::memory::{
     AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
@@ -37,6 +38,11 @@ use vakhta_storage::cas::{MultiBackendCas, StorageError};
 use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
+use crate::classifier_worker::{
+    ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
+};
+use crate::compute::ComputeFabric;
+use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{ApprovalNotification, ApprovalNotifier};
 use crate::openbao::{
     OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
@@ -53,6 +59,10 @@ pub struct ControlPlaneOptions {
     pub openbao_ephemeral_token: Option<String>,
     /// When true, capability requests must present a valid `X-SPIFFE-ID` header.
     pub require_spiffe_auth: bool,
+    /// Optional OpenAI-compatible HTTP classifier configuration.
+    pub llm_classifier: Option<LlmClassifierConfig>,
+    /// Allowlist, flag filter, and budget policy for the `nixbuild.net` capability provider.
+    pub nixbuild_policy: NixBuildPolicy,
 }
 
 /// Shared control-plane runtime holding authoritative state, CAS, notifiers, and live streams.
@@ -67,6 +77,8 @@ pub struct ControlPlane {
     openbao: Option<OpenBaoClient>,
     openbao_ephemeral_token: Option<String>,
     require_spiffe_auth: bool,
+    classifier: EventDrivenClassifier,
+    nixbuild_policy: NixBuildPolicy,
 }
 
 impl ControlPlane {
@@ -114,6 +126,11 @@ impl ControlPlane {
             streams.insert(sid.clone(), tx);
         }
 
+        let classifier = match options.llm_classifier {
+            Some(cfg) => EventDrivenClassifier::with_llm(cfg).unwrap_or_default(),
+            None => EventDrivenClassifier::new(),
+        };
+
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
             streams: RwLock::new(streams),
@@ -125,6 +142,8 @@ impl ControlPlane {
             openbao: options.openbao,
             openbao_ephemeral_token: options.openbao_ephemeral_token,
             require_spiffe_auth: options.require_spiffe_auth,
+            classifier,
+            nixbuild_policy: options.nixbuild_policy,
         }))
     }
 
@@ -179,8 +198,15 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}/events", get(stream_session_events))
         .route("/v1/sessions/{id}/override", post(override_classification))
         .route("/v1/sessions/{id}/classify", post(apply_classification))
+        .route("/v1/classifier/rules", get(list_classifier_rules))
         .route("/v1/cas/{digest}", get(get_cas_object))
         .route("/v1/capabilities/request", post(request_capability))
+        .route("/v1/providers/nixbuild/submit", post(submit_nixbuild))
+        .route(
+            "/v1/compute/hosts",
+            post(register_compute_host).get(list_compute_hosts),
+        )
+        .route("/v1/compute/schedule", post(schedule_compute_workload))
         .route("/v1/trust-mode", post(set_trust_mode))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}/resolve", post(resolve_approval))
@@ -314,6 +340,31 @@ impl From<StepUpError> for ApiError {
     }
 }
 
+impl From<ComputeError> for ApiError {
+    fn from(err: ComputeError) -> Self {
+        let status = match err {
+            ComputeError::EmptyHostId | ComputeError::InvalidHostConfig { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            ComputeError::NoEligibleHost { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<NixBuildPolicyError> for ApiError {
+    fn from(err: NixBuildPolicyError) -> Self {
+        let status = match err {
+            NixBuildPolicyError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            NixBuildPolicyError::DisallowedSystem { .. }
+            | NixBuildPolicyError::DisallowedAttr { .. }
+            | NixBuildPolicyError::ForbiddenFlag { .. }
+            | NixBuildPolicyError::ExceedsBuildCostCap { .. } => StatusCode::FORBIDDEN,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
 fn enforce_guest_stepup(
     cp: &ControlPlane,
     headers: &HeaderMap,
@@ -373,6 +424,10 @@ pub struct CreateSessionReq {
     pub embedding: Vec<f32>,
     #[serde(default)]
     pub classification: Option<SessionClassification>,
+    #[serde(default)]
+    pub repo_locator: Option<String>,
+    #[serde(default)]
+    pub initial_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,8 +450,9 @@ async fn create_session(
     let ts = now_ms();
     let sid = SessionId::new(req.session_id);
     let hid = HostId::new(req.host_id);
+    let has_explicit_cls = req.classification.is_some();
 
-    let view = {
+    let (mut view, llm_candidate) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         if guard.sessions.contains_key(&sid) {
             return Err(ApiError::new(
@@ -404,25 +460,63 @@ async fn create_session(
                 format!("session {sid} already exists"),
             ));
         }
-        let session = SessionState::new(sid.clone(), hid, ts);
+        let session = SessionState::new(sid.clone(), hid.clone(), ts);
         guard.sessions.insert(sid.clone(), session.clone());
         if !req.embedding.is_empty() {
             guard
                 .memory
                 .set_session_profile(sid.clone(), req.embedding, ts);
         }
+        let (signals, _) = guard.classifier.merge_signals(SignalUpdate {
+            session_id: sid.clone(),
+            host_id: hid,
+            repo_locator: req.repo_locator,
+            new_paths: req.initial_paths,
+            summary: None,
+            increment_turn: false,
+            timestamp_ms: ts,
+        });
+        let matched_rule = guard.classifier.match_learned_rule(&signals).is_some();
         let classification = if let Some(cls) = req.classification {
             guard.classifier.apply_automated(sid.clone(), cls)
         } else {
-            guard.classifier.effective(&sid)
+            cp.classifier.classify_deterministic(
+                &mut guard.classifier,
+                ClassifierTrigger::SessionStart,
+                &signals,
+            )
+        };
+        let llm_candidate = if !has_explicit_cls
+            && !matched_rule
+            && cp.classifier.has_llm_endpoint()
+            && !guard.classifier.human_overrides.contains_key(&sid)
+        {
+            Some((signals, guard.classifier.corrections.clone()))
+        } else {
+            None
         };
         cp.persist_locked(&mut guard)?;
-        SessionSummaryView {
-            session,
-            classification,
-            has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
-        }
+        (
+            SessionSummaryView {
+                session,
+                classification,
+                has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
+            },
+            llm_candidate,
+        )
     };
+
+    if let Some((signals, corrections)) = llm_candidate {
+        if let Some(llm_cls) = cp
+            .classifier
+            .try_llm_classify(ClassifierTrigger::SessionStart, &signals, &corrections)
+            .await
+        {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            view.classification = guard.classifier.apply_automated(sid.clone(), llm_cls);
+            cp.persist_locked(&mut guard)?;
+        }
+    }
 
     let _ = cp.channel_for(&view.session.session_id);
     if let Some(ref pg) = cp.pg {
@@ -504,22 +598,66 @@ async fn append_delta(
         None
     };
 
-    let delta = {
+    let (delta, llm_candidate) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
-        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
-            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
-        })?;
-        let delta = session.append_delta(
-            Epoch(req.epoch),
-            req.kind,
-            req.summary,
-            cas_digest,
-            req.payload,
-            now_ms(),
-        )?;
+        let (delta, host_id) = {
+            let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+            })?;
+            let delta = session.append_delta(
+                Epoch(req.epoch),
+                req.kind,
+                req.summary,
+                cas_digest,
+                req.payload,
+                now_ms(),
+            )?;
+            (delta, session.host_id.clone())
+        };
+
+        let (delta_repo, delta_paths) =
+            EventDrivenClassifier::extract_payload_signals(&delta.payload);
+        let (signals, repo_shifted) = guard.classifier.merge_signals(SignalUpdate {
+            session_id: sid.clone(),
+            host_id,
+            repo_locator: delta_repo,
+            new_paths: delta_paths,
+            summary: Some(delta.summary.clone()),
+            increment_turn: true,
+            timestamp_ms: delta.timestamp_ms,
+        });
+        let trigger = if repo_shifted {
+            ClassifierTrigger::RepoShift
+        } else {
+            ClassifierTrigger::TurnSealed
+        };
+        let matched_rule = guard.classifier.match_learned_rule(&signals).is_some();
+        let _ = cp
+            .classifier
+            .classify_deterministic(&mut guard.classifier, trigger, &signals);
+        let llm_candidate = if !matched_rule
+            && cp.classifier.has_llm_endpoint()
+            && !guard.classifier.human_overrides.contains_key(&sid)
+        {
+            Some((trigger, signals, guard.classifier.corrections.clone()))
+        } else {
+            None
+        };
         cp.persist_locked(&mut guard)?;
-        delta
+        (delta, llm_candidate)
     };
+
+    if let Some((trigger, signals, corrections)) = llm_candidate {
+        if let Some(llm_cls) = cp
+            .classifier
+            .try_llm_classify(trigger, &signals, &corrections)
+            .await
+        {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            let _ = guard.classifier.apply_automated(sid.clone(), llm_cls);
+            cp.persist_locked(&mut guard)?;
+        }
+    }
 
     cp.publish_delta(&delta);
     if let Some(ref pg) = cp.pg {
@@ -777,6 +915,124 @@ async fn apply_classification(
     let effective = guard.classifier.apply_automated(sid, classification);
     cp.persist_locked(&mut guard)?;
     Ok(Json(effective))
+}
+
+async fn list_classifier_rules(State(cp): State<Arc<ControlPlane>>) -> Json<ClassifierRulesView> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    Json(ClassifierRulesView {
+        learned_rules: guard.classifier.learned_rules.clone(),
+        corrections: guard.classifier.corrections.clone(),
+    })
+}
+
+async fn register_compute_host(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(host): Json<ComputeHost>,
+) -> Result<Json<ComputeHost>, ApiError> {
+    let mut guard = cp.inner.write().expect("lock poisoned");
+    let registered = ComputeFabric::register_host(&mut guard.compute, host)?;
+    cp.persist_locked(&mut guard)?;
+    Ok(Json(registered))
+}
+
+async fn list_compute_hosts(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<ComputeHost>> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    Json(ComputeFabric::list_hosts(&guard.compute))
+}
+
+async fn schedule_compute_workload(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(spec): Json<WorkloadSpec>,
+) -> Result<Json<PlacementDecision>, ApiError> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    let decision = ComputeFabric::schedule_workload(&guard.compute, &spec)?;
+    Ok(Json(decision))
+}
+
+async fn submit_nixbuild(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<NixBuildSubmitReq>,
+) -> Result<Response, ApiError> {
+    cp.nixbuild_policy.validate(&req)?;
+
+    let host_id = HostId::new(req.host_id.clone());
+    let session_id = SessionId::new(req.session_id.clone());
+
+    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        let identity = SpiffeIdentity::parse(raw_spiffe)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+        if !identity.authorizes_session(&host_id, &session_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "SPIFFE identity {identity} is not authorized for host={host_id} session={session_id}"
+                ),
+            ));
+        }
+    } else if cp.require_spiffe_auth {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing required X-SPIFFE-ID header",
+        ));
+    }
+
+    let cap_req = cp.nixbuild_policy.to_capability_request(&req, now_ms());
+
+    let (decision, remaining_session_budget, pending_notification) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let decision = guard.broker.evaluate(cap_req);
+        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+            cp.restate.register(
+                approval.awakeable_id.clone(),
+                approval.request.session_id.to_string(),
+                approval.created_at_ms,
+            );
+            Some(ApprovalNotification::from(approval.as_ref()))
+        } else {
+            None
+        };
+        let session_limit = guard
+            .broker
+            .budget
+            .session_limits
+            .get(&session_id)
+            .copied()
+            .unwrap_or(guard.broker.budget.default_session_limit);
+        let session_spent = guard
+            .broker
+            .budget
+            .session_spent
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0);
+        let remaining = session_limit.saturating_sub(session_spent);
+        cp.persist_locked(&mut guard)?;
+        (decision, remaining, notif)
+    };
+
+    if let Some(notification) = pending_notification {
+        let _ = cp.notifier.notify(notification).await;
+    }
+
+    match decision {
+        BrokerDecision::Allow {
+            lease_id,
+            expires_at_ms,
+        } => {
+            let grant = cp.nixbuild_policy.build_grant(
+                &req,
+                lease_id,
+                expires_at_ms,
+                remaining_session_budget,
+            );
+            Ok((StatusCode::OK, Json(grant)).into_response())
+        }
+        BrokerDecision::RequireApproval(approval) => {
+            Ok((StatusCode::ACCEPTED, Json(approval)).into_response())
+        }
+        BrokerDecision::Deny { reason } => Err(ApiError::new(StatusCode::FORBIDDEN, reason)),
+    }
 }
 
 async fn get_cas_object(
@@ -1379,43 +1635,68 @@ pub struct SearchQuery {
     pub session_id: Option<String>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub deep: Option<bool>,
+}
+
+/// Combined hit returned when `GET /v1/search?deep=true` inspects both digests and CAS transcripts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeepSearchHit {
+    pub session_id: SessionId,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_digest: Option<String>,
+    pub snippet: String,
+    pub source: String,
+    pub rank: f64,
 }
 
 const fn default_search_limit() -> usize {
     20
 }
 
-async fn search_digests(
-    State(cp): State<Arc<ControlPlane>>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<TurnDigestSearchHit>>, ApiError> {
-    if query.q.trim().is_empty() || query.limit == 0 {
-        return Ok(Json(Vec::new()));
-    }
-    let session_filter = query.session_id.as_deref().map(SessionId::new);
-
-    if let Some(ref pg) = cp.pg {
-        let hits = pg
-            .search_digests_fts(&query.q, session_filter.as_ref(), query.limit)
-            .await?;
-        return Ok(Json(hits));
-    }
-
-    // Fallback lexical search over in-memory turn digests when Postgres is not attached.
-    let needle_tokens: Vec<String> = query
-        .q
+fn tokenize_search_terms(query: &str) -> Vec<String> {
+    query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
-        .collect();
-    if needle_tokens.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
+        .collect()
+}
 
-    let guard = cp.inner.read().expect("lock poisoned");
+fn extract_context_snippet(text: &str, match_byte_offset: usize, target_chars: usize) -> String {
+    let total_bytes = text.len();
+    let clamped_offset = match_byte_offset.min(total_bytes);
+
+    // Count characters before the match so we can slice a ~160-char window safely on UTF-8 boundaries.
+    let before_chars = text[..clamped_offset].chars().count();
+    let lead = target_chars / 3;
+    let start_char = before_chars.saturating_sub(lead);
+
+    let mut char_indices = text.char_indices();
+    let start_byte = char_indices
+        .nth(start_char)
+        .map_or(total_bytes, |(idx, _)| idx);
+    let end_byte = text[start_byte..]
+        .char_indices()
+        .nth(target_chars)
+        .map_or(total_bytes, |(rel, _)| start_byte + rel);
+
+    let raw_slice = &text[start_byte..end_byte];
+    let normalized = raw_slice.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = if start_byte > 0 { "..." } else { "" };
+    let suffix = if end_byte < total_bytes { "..." } else { "" };
+    format!("{prefix}{normalized}{suffix}")
+}
+
+fn search_in_memory_digests(
+    snapshot: &ControlPlaneSnapshot,
+    needle_tokens: &[String],
+    session_filter: Option<&SessionId>,
+    limit: usize,
+) -> Vec<TurnDigestSearchHit> {
     let mut hits = Vec::new();
-    for (sid, session) in &guard.sessions {
-        if let Some(ref target) = session_filter {
+    for (sid, session) in &snapshot.sessions {
+        if let Some(target) = session_filter {
             if sid != target {
                 continue;
             }
@@ -1441,8 +1722,126 @@ async fn search_digests(
             .then_with(|| b.delta.timestamp_ms.cmp(&a.delta.timestamp_ms))
             .then_with(|| b.delta.seq.cmp(&a.delta.seq))
     });
-    hits.truncate(query.limit);
-    Ok(Json(hits))
+    hits.truncate(limit);
+    hits
+}
+
+async fn search_digests(
+    State(cp): State<Arc<ControlPlane>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Response, ApiError> {
+    let deep = query.deep.unwrap_or(false);
+    if query.q.trim().is_empty() || query.limit == 0 {
+        return if deep {
+            Ok(Json(Vec::<DeepSearchHit>::new()).into_response())
+        } else {
+            Ok(Json(Vec::<TurnDigestSearchHit>::new()).into_response())
+        };
+    }
+
+    let session_filter = query.session_id.as_deref().map(SessionId::new);
+    let needle_tokens = tokenize_search_terms(&query.q);
+    if needle_tokens.is_empty() {
+        return if deep {
+            Ok(Json(Vec::<DeepSearchHit>::new()).into_response())
+        } else {
+            Ok(Json(Vec::<TurnDigestSearchHit>::new()).into_response())
+        };
+    }
+
+    let digest_hits = if let Some(ref pg) = cp.pg {
+        pg.search_digests_fts(&query.q, session_filter.as_ref(), query.limit)
+            .await?
+    } else {
+        let guard = cp.inner.read().expect("lock poisoned");
+        search_in_memory_digests(&guard, &needle_tokens, session_filter.as_ref(), query.limit)
+    };
+
+    if !deep {
+        return Ok(Json(digest_hits).into_response());
+    }
+
+    let mut combined: Vec<(u64, DeepSearchHit)> = digest_hits
+        .into_iter()
+        .map(|hit| {
+            let ts = hit.delta.timestamp_ms;
+            (
+                ts,
+                DeepSearchHit {
+                    session_id: hit.delta.session_id,
+                    seq: hit.delta.seq,
+                    cas_digest: hit.delta.cas_digest,
+                    snippet: extract_context_snippet(&hit.delta.summary, 0, 160),
+                    source: "digest".to_string(),
+                    rank: hit.rank,
+                },
+            )
+        })
+        .collect();
+
+    // Collect CAS-backed deltas while holding a brief read lock, then read CAS objects lock-free.
+    let cas_candidates: Vec<(SessionId, u64, u64, String)> = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        let mut items = Vec::new();
+        for (sid, session) in &guard.sessions {
+            if let Some(ref target) = session_filter {
+                if sid != target {
+                    continue;
+                }
+            }
+            for delta in &session.deltas {
+                if let Some(ref digest) = delta.cas_digest {
+                    items.push((sid.clone(), delta.seq, delta.timestamp_ms, digest.clone()));
+                }
+            }
+        }
+        items
+    };
+
+    for (sid, seq, timestamp_ms, digest) in cas_candidates {
+        let Ok(bytes) = cp.cas.get(&digest) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let lower = text.to_ascii_lowercase();
+
+        let mut first_match: Option<usize> = None;
+        let mut all_matched = true;
+        for token in &needle_tokens {
+            if let Some(pos) = lower.find(token.as_str()) {
+                first_match = Some(first_match.map_or(pos, |best| best.min(pos)));
+            } else {
+                all_matched = false;
+                break;
+            }
+        }
+
+        if all_matched {
+            let snippet = extract_context_snippet(&text, first_match.unwrap_or(0), 160);
+            combined.push((
+                timestamp_ms,
+                DeepSearchHit {
+                    session_id: sid,
+                    seq,
+                    cas_digest: Some(digest),
+                    snippet,
+                    source: "cas_artifact".to_string(),
+                    rank: 1.0,
+                },
+            ));
+        }
+    }
+
+    combined.sort_by(|(ts_a, a), (ts_b, b)| {
+        b.rank
+            .total_cmp(&a.rank)
+            .then_with(|| ts_b.cmp(ts_a))
+            .then_with(|| b.seq.cmp(&a.seq))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    combined.truncate(query.limit);
+    let results: Vec<DeepSearchHit> = combined.into_iter().map(|(_, hit)| hit).collect();
+    Ok(Json(results).into_response())
 }
 
 #[derive(Debug, Deserialize)]
