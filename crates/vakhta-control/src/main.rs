@@ -1,16 +1,143 @@
 use std::env;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use tokio::net::TcpListener;
 use vakhta_control::{
-    ApprovalNotifier, ControlPlane, ControlPlaneOptions, HttpNtfyNotifier, OpenBaoClient,
-    OpenBaoConfig, RecordingNotifier, RestateClient, RestateWireConfig, build_router,
+    ApprovalNotifier, ControlPlane, ControlPlaneOptions, HttpNtfyNotifier, HttpTieredNotifier,
+    MtlsServerConfig, OpenBaoClient, OpenBaoConfig, RecordingNotifier, RestateClient,
+    RestateWireConfig, build_router, serve_mtls,
 };
-use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore};
+use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore, S3BackendConfig};
 use vakhta_storage::pg::PgProjectionStore;
+use vakhta_storage::s3::{S3Credentials, S3ObjectStore};
 use vakhta_storage::snapshot::JsonFileSnapshotStore;
+
+#[derive(Debug, Deserialize)]
+struct S3BackendEnvSpec {
+    #[serde(default)]
+    name: Option<String>,
+    endpoint: String,
+    bucket: String,
+    #[serde(default = "default_s3_region")]
+    region: String,
+    #[serde(default)]
+    key_prefix: String,
+    access_key_id: String,
+    #[serde(default)]
+    secret_access_key: Option<String>,
+    #[serde(default)]
+    secret_access_key_file: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+}
+
+fn read_secret_file(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("secret file {path} is empty").into());
+    }
+    Ok(trimmed)
+}
+
+fn parse_s3_backends_from_json(
+    raw_json: &str,
+) -> Result<Vec<(S3BackendConfig, S3Credentials)>, Box<dyn std::error::Error>> {
+    let specs: Vec<S3BackendEnvSpec> = serde_json::from_str(raw_json)?;
+    let mut resolved = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.into_iter().enumerate() {
+        let secret_access_key = match (spec.secret_access_key_file, spec.secret_access_key) {
+            (Some(path), _) if !path.trim().is_empty() => read_secret_file(path.trim())?,
+            (_, Some(secret)) if !secret.trim().is_empty() => secret.trim().to_string(),
+            _ => {
+                return Err(format!(
+                    "VAKHTA_S3_BACKENDS_JSON entry {idx} requires secret_access_key or secret_access_key_file"
+                )
+                .into());
+            }
+        };
+        let name = spec
+            .name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("s3-{idx}"));
+        let cfg = S3BackendConfig {
+            name,
+            endpoint: spec.endpoint,
+            bucket: spec.bucket,
+            region: spec.region,
+            key_prefix: spec.key_prefix,
+        };
+        let creds = S3Credentials {
+            access_key_id: spec.access_key_id,
+            secret_access_key,
+            session_token: spec.session_token,
+        };
+        resolved.push((cfg, creds));
+    }
+    Ok(resolved)
+}
+
+fn load_s3_backends_from_env() -> Result<Vec<Arc<dyn ObjectStore>>, Box<dyn std::error::Error>> {
+    let mut stores: Vec<Arc<dyn ObjectStore>> = Vec::new();
+
+    if let Some(raw_json) = non_empty_env("VAKHTA_S3_BACKENDS_JSON") {
+        for (cfg, creds) in parse_s3_backends_from_json(&raw_json)? {
+            stores.push(Arc::new(S3ObjectStore::new(cfg, creds)?) as Arc<dyn ObjectStore>);
+        }
+        return Ok(stores);
+    }
+
+    if let Some(endpoint) = non_empty_env("VAKHTA_S3_ENDPOINT") {
+        let bucket = non_empty_env("VAKHTA_S3_BUCKET")
+            .ok_or("VAKHTA_S3_BUCKET is required when VAKHTA_S3_ENDPOINT is set")?;
+        let access_key_id = non_empty_env("VAKHTA_S3_ACCESS_KEY_ID")
+            .ok_or("VAKHTA_S3_ACCESS_KEY_ID is required when VAKHTA_S3_ENDPOINT is set")?;
+        let secret_access_key = if let Some(path) =
+            non_empty_env("VAKHTA_S3_SECRET_ACCESS_KEY_FILE")
+        {
+            read_secret_file(&path)?
+        } else if let Some(secret) = non_empty_env("VAKHTA_S3_SECRET_ACCESS_KEY") {
+            secret
+        } else {
+            return Err(
+                "VAKHTA_S3_SECRET_ACCESS_KEY_FILE or VAKHTA_S3_SECRET_ACCESS_KEY is required when VAKHTA_S3_ENDPOINT is set"
+                    .into(),
+            );
+        };
+
+        let cfg = S3BackendConfig {
+            name: non_empty_env("VAKHTA_S3_NAME").unwrap_or_else(|| "s3-primary".to_string()),
+            endpoint,
+            bucket,
+            region: non_empty_env("VAKHTA_S3_REGION").unwrap_or_else(default_s3_region),
+            key_prefix: non_empty_env("VAKHTA_S3_KEY_PREFIX").unwrap_or_default(),
+        };
+        let creds = S3Credentials {
+            access_key_id,
+            secret_access_key,
+            session_token: non_empty_env("VAKHTA_S3_SESSION_TOKEN"),
+        };
+        stores.push(Arc::new(S3ObjectStore::new(cfg, creds)?) as Arc<dyn ObjectStore>);
+    }
+
+    Ok(stores)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,46 +148,141 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from(env::var("VAKHTA_DATA_DIR").unwrap_or_else(|_| ".vakhta-data".to_string()));
 
     let snapshot_store = Arc::new(JsonFileSnapshotStore::new(data_dir.join("state.json")));
-    let cas_backend =
-        Arc::new(FsObjectStore::new("local-fs", data_dir.join("cas"))?) as Arc<dyn ObjectStore>;
-    let cas = Arc::new(MultiBackendCas::new(vec![cas_backend], 1));
+    let mut cas_backends: Vec<Arc<dyn ObjectStore>> =
+        vec![
+            Arc::new(FsObjectStore::new("local-fs", data_dir.join("cas"))?) as Arc<dyn ObjectStore>,
+        ];
+    cas_backends.extend(load_s3_backends_from_env()?);
 
-    let notifier: Arc<dyn ApprovalNotifier> = match env::var("VAKHTA_NTFY_URL") {
-        Ok(url) if !url.trim().is_empty() => Arc::new(HttpNtfyNotifier::new(url)),
-        _ => Arc::new(RecordingNotifier::new()),
+    let cas_min_writes = match non_empty_env("VAKHTA_CAS_MIN_WRITES") {
+        Some(raw) => {
+            let parsed = raw.parse::<usize>()?;
+            if parsed == 0 {
+                return Err("VAKHTA_CAS_MIN_WRITES must be at least 1".into());
+            }
+            parsed
+        }
+        None => 1,
+    };
+    let cas = Arc::new(MultiBackendCas::new(cas_backends, cas_min_writes));
+
+    let ntfy_url = non_empty_env("VAKHTA_NTFY_URL");
+    let sms_email_url = non_empty_env("VAKHTA_SMS_EMAIL_WEBHOOK_URL");
+    let voice_url = non_empty_env("VAKHTA_VOICE_WEBHOOK_URL");
+
+    let notifier: Arc<dyn ApprovalNotifier> = match ntfy_url.as_ref() {
+        Some(url) => Arc::new(HttpNtfyNotifier::new(url.clone())),
+        None => Arc::new(RecordingNotifier::new()),
     };
 
     let mut options = ControlPlaneOptions::default();
 
-    if let Ok(dsn) = env::var("VAKHTA_DATABASE_URL") {
-        if !dsn.trim().is_empty() {
-            let pg = PgProjectionStore::connect(&dsn).await?;
-            pg.migrate().await?;
-            options.pg = Some(pg);
+    if ntfy_url.is_some() || sms_email_url.is_some() || voice_url.is_some() {
+        let mut tiered = HttpTieredNotifier::new();
+        if let Some(url) = ntfy_url {
+            tiered = tiered.with_ntfy_url(url);
         }
+        if let Some(url) = sms_email_url {
+            tiered = tiered.with_sms_email_webhook(url);
+        }
+        if let Some(url) = voice_url {
+            tiered = tiered.with_voice_webhook(url);
+        }
+        options.tiered_notifier = Some(Arc::new(tiered));
     }
 
-    if let Ok(ingress) = env::var("VAKHTA_RESTATE_INGRESS_URL") {
-        if !ingress.trim().is_empty() {
-            options.restate_client = Some(RestateClient::new(RestateWireConfig::new(ingress))?);
-        }
+    if let Some(dsn) = non_empty_env("VAKHTA_DATABASE_URL") {
+        let pg = PgProjectionStore::connect(&dsn).await?;
+        pg.migrate().await?;
+        options.pg = Some(pg);
     }
 
-    if let Ok(bao_addr) = env::var("VAKHTA_OPENBAO_ADDR") {
-        if !bao_addr.trim().is_empty() {
-            options.openbao = Some(OpenBaoClient::new(OpenBaoConfig::new(bao_addr))?);
-        }
+    if let Some(ingress) = non_empty_env("VAKHTA_RESTATE_INGRESS_URL") {
+        options.restate_client = Some(RestateClient::new(RestateWireConfig::new(ingress))?);
+    }
+
+    if let Some(bao_addr) = non_empty_env("VAKHTA_OPENBAO_ADDR") {
+        options.openbao = Some(OpenBaoClient::new(OpenBaoConfig::new(bao_addr))?);
+    }
+    if let Some(token_file) = non_empty_env("VAKHTA_OPENBAO_TOKEN_FILE") {
+        options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
+    }
+
+    if let Some(driver_sock) = non_empty_env("VAKHTA_DRIVER_SOCK") {
+        options.driver_sock = Some(PathBuf::from(driver_sock));
     }
 
     if let Ok(flag) = env::var("VAKHTA_REQUIRE_SPIFFE_AUTH") {
         options.require_spiffe_auth = matches!(flag.as_str(), "1" | "true" | "TRUE");
     }
 
+    let tls_cert_file = non_empty_env("VAKHTA_TLS_CERT_FILE");
+    let tls_key_file = non_empty_env("VAKHTA_TLS_KEY_FILE");
+    let client_ca_file = non_empty_env("VAKHTA_MTLS_CLIENT_CA_FILE");
+
+    let mtls_cfg = match (tls_cert_file, tls_key_file) {
+        (Some(cert), Some(key)) => {
+            if client_ca_file.is_some() {
+                options.mtls_enforced = true;
+            }
+            Some(MtlsServerConfig {
+                cert_path: PathBuf::from(cert),
+                key_path: PathBuf::from(key),
+                client_ca_path: client_ca_file.map(PathBuf::from),
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(
+                "VAKHTA_TLS_CERT_FILE and VAKHTA_TLS_KEY_FILE must both be set to enable TLS"
+                    .into(),
+            );
+        }
+    };
+
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
     let router = build_router(cp);
 
     let listener = TcpListener::bind(bind_addr).await?;
-    eprintln!("vakhtad listening on http://{bind_addr}");
-    axum::serve(listener, router).await?;
+    if let Some(cfg) = mtls_cfg {
+        let mtls_enabled = cfg.client_ca_path.is_some();
+        eprintln!("vakhtad listening on https://{bind_addr} (mtls={mtls_enabled})");
+        serve_mtls(listener, router, cfg).await?;
+    } else {
+        eprintln!("vakhtad listening on http://{bind_addr}");
+        axum::serve(listener, router).await?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_s3_backends_json_with_secret_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret_path = dir.path().join("s3-secret");
+        fs::write(&secret_path, "top-secret-key\n").expect("write secret");
+        let raw = serde_json::json!([
+            {
+                "name": "r2-hot",
+                "endpoint": "https://r2.example.internal",
+                "bucket": "vakhta-cas",
+                "region": "auto",
+                "key_prefix": "prod",
+                "access_key_id": "ak-1",
+                "secret_access_key_file": secret_path.to_str().expect("utf8 path")
+            }
+        ])
+        .to_string();
+
+        let parsed = parse_s3_backends_from_json(&raw).expect("parse s3 backends");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.name, "r2-hot");
+        assert_eq!(parsed[0].0.bucket, "vakhta-cas");
+        assert_eq!(parsed[0].0.key_prefix, "prod");
+        assert_eq!(parsed[0].1.access_key_id, "ak-1");
+        assert_eq!(parsed[0].1.secret_access_key, "top-secret-key");
+    }
 }

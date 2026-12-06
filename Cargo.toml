@@ -22,14 +22,26 @@ futures-core = "0.3"
 hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = [
+  "tokio",
+  "server",
+  "service",
+  "http1",
+  "http2",
+] }
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls-webpki-roots",
   "json",
   "http2",
 ] }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -46,6 +58,10 @@ tokio = { version = "1", features = [
   "fs",
 ] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "ring",
+  "tls12",
+] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 x509-parser = "0.16"

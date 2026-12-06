@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +54,7 @@ use crate::cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 use crate::compute::ComputeFabric;
+use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
     ApprovalNotification, ApprovalNotifier, EscalationAlert, RecordingTieredNotifier,
@@ -60,6 +63,7 @@ use crate::notifier::{
 use crate::openbao::{
     OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
 };
+use crate::pty_proxy::{PtyProxyError, send_driver_op};
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
@@ -70,8 +74,13 @@ pub struct ControlPlaneOptions {
     pub openbao: Option<OpenBaoClient>,
     /// Ephemeral in-memory OpenBao token used when a request does not supply a SPIFFE JWT-SVID.
     pub openbao_ephemeral_token: Option<String>,
-    /// When true, capability requests must present a valid `X-SPIFFE-ID` header.
+    /// When true, capability requests must present a valid SPIFFE identity.
     pub require_spiffe_auth: bool,
+    /// When true, all `/v1/*` routes require a verified mTLS client certificate SPIFFE URI SAN
+    /// and `X-SPIFFE-ID` request headers are completely ignored.
+    pub mtls_enforced: bool,
+    /// Optional Unix socket path for the headless `vakhta-driver` daemon used by PTY proxy routes.
+    pub driver_sock: Option<PathBuf>,
     /// Optional OpenAI-compatible HTTP classifier configuration.
     pub llm_classifier: Option<LlmClassifierConfig>,
     /// Allowlist, flag filter, and budget policy for the `nixbuild.net` capability provider.
@@ -95,6 +104,8 @@ impl fmt::Debug for ControlPlaneOptions {
                 &self.openbao_ephemeral_token.is_some(),
             )
             .field("require_spiffe_auth", &self.require_spiffe_auth)
+            .field("mtls_enforced", &self.mtls_enforced)
+            .field("driver_sock", &self.driver_sock)
             .field("llm_classifier", &self.llm_classifier)
             .field("nixbuild_policy", &self.nixbuild_policy)
             .field("tiered_notifier", &self.tiered_notifier.is_some())
@@ -118,6 +129,8 @@ pub struct ControlPlane {
     openbao: Option<OpenBaoClient>,
     openbao_ephemeral_token: Option<String>,
     require_spiffe_auth: bool,
+    mtls_enforced: bool,
+    driver_sock: Option<PathBuf>,
     classifier: EventDrivenClassifier,
     nixbuild_policy: NixBuildPolicy,
 }
@@ -201,9 +214,21 @@ impl ControlPlane {
             openbao: options.openbao,
             openbao_ephemeral_token: options.openbao_ephemeral_token,
             require_spiffe_auth: options.require_spiffe_auth,
+            mtls_enforced: options.mtls_enforced,
+            driver_sock: options.driver_sock,
             classifier,
             nixbuild_policy: options.nixbuild_policy,
         }))
+    }
+
+    #[must_use]
+    pub fn mtls_enforced(&self) -> bool {
+        self.mtls_enforced
+    }
+
+    #[must_use]
+    pub fn driver_sock(&self) -> Option<&std::path::Path> {
+        self.driver_sock.as_deref()
     }
 
     #[must_use]
@@ -345,8 +370,7 @@ impl ControlPlane {
 
 /// Build the HTTP/JSON + SSE `axum` router for the control plane.
 pub fn build_router(state: Arc<ControlPlane>) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
+    let v1_routes = Router::new()
         .route("/v1/sessions", post(create_session).get(list_sessions))
         .route("/v1/sessions/{id}", get(get_session))
         .route("/v1/sessions/{id}/deltas", post(append_delta))
@@ -355,6 +379,11 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}/events", get(stream_session_events))
         .route("/v1/sessions/{id}/override", post(override_classification))
         .route("/v1/sessions/{id}/classify", post(apply_classification))
+        .route("/v1/sessions/{id}/pty/open", post(pty_open))
+        .route("/v1/sessions/{id}/pty/read", post(pty_read))
+        .route("/v1/sessions/{id}/pty/write", post(pty_write))
+        .route("/v1/sessions/{id}/pty/resize", post(pty_resize))
+        .route("/v1/sessions/{id}/pty/close", post(pty_close))
         .route("/v1/classifier/rules", get(list_classifier_rules))
         .route("/v1/cas/{digest}", get(get_cas_object))
         .route("/v1/capabilities/request", post(request_capability))
@@ -396,7 +425,35 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
         .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_mtls_middleware,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(v1_routes)
         .with_state(state)
+}
+
+async fn enforce_mtls_middleware(
+    State(cp): State<Arc<ControlPlane>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if cp.mtls_enforced {
+        let verified = req
+            .extensions()
+            .get::<MtlsPeerIdentity>()
+            .and_then(|peer| peer.0.as_ref());
+        if verified.is_none() {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "mTLS client certificate with a valid SPIFFE URI SAN is required",
+            ));
+        }
+    }
+    Ok(next.run(req).await)
 }
 
 #[derive(Debug)]
@@ -562,17 +619,49 @@ impl From<PubSubError> for ApiError {
     }
 }
 
+impl From<PtyProxyError> for ApiError {
+    fn from(err: PtyProxyError) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, err.to_string())
+    }
+}
+
+fn resolve_caller_spiffe(
+    ext: Option<&MtlsPeerIdentity>,
+    headers: &HeaderMap,
+    mtls_enforced: bool,
+) -> Result<Option<SpiffeIdentity>, ApiError> {
+    if mtls_enforced {
+        let identity = ext.and_then(|peer| peer.0.clone()).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "mTLS client certificate with a valid SPIFFE URI SAN is required",
+            )
+        })?;
+        return Ok(Some(identity));
+    }
+
+    if let Some(peer_id) = ext.and_then(|peer| peer.0.clone()) {
+        return Ok(Some(peer_id));
+    }
+
+    match headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        Some(raw) => SpiffeIdentity::parse(raw)
+            .map(Some)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string())),
+        None => Ok(None),
+    }
+}
+
 fn enforce_guest_stepup(
     cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
     action: StepUpAction,
     resource: &str,
 ) -> Result<(), ApiError> {
-    let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) else {
+    let Some(identity) = resolve_caller_spiffe(peer, headers, cp.mtls_enforced)? else {
         return Ok(());
     };
-    let identity = SpiffeIdentity::parse(raw_spiffe)
-        .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
     if !matches!(identity.principal, SpiffePrincipal::Guest { .. }) {
         return Ok(());
     }
@@ -877,11 +966,18 @@ fn default_operator() -> String {
 
 async fn steer_session(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<SteerReq>,
 ) -> Result<Json<SteeringReceipt>, ApiError> {
-    enforce_guest_stepup(&cp, &headers, StepUpAction::SteerSession, &id)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
     let sid = SessionId::new(id);
     let intent = SteeringIntent {
         request_id: req.request_id,
@@ -1148,6 +1244,7 @@ async fn schedule_compute_workload(
 
 async fn submit_nixbuild(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<NixBuildSubmitReq>,
 ) -> Result<Response, ApiError> {
@@ -1156,9 +1253,7 @@ async fn submit_nixbuild(
     let host_id = HostId::new(req.host_id.clone());
     let session_id = SessionId::new(req.session_id.clone());
 
-    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        let identity = SpiffeIdentity::parse(raw_spiffe)
-            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+    if let Some(identity) = resolve_caller_spiffe(peer.as_deref(), &headers, cp.mtls_enforced)? {
         if !identity.authorizes_session(&host_id, &session_id) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -1260,6 +1355,7 @@ fn default_deployment() -> String {
 
 async fn request_capability(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<CapabilityHttpReq>,
 ) -> Result<Json<BrokerDecision>, ApiError> {
@@ -1267,9 +1363,7 @@ async fn request_capability(
     let session_id = SessionId::new(req.session_id);
 
     // Authenticate SPIFFE identity when presented or when SPIFFE auth is enforced.
-    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        let identity = SpiffeIdentity::parse(raw_spiffe)
-            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+    if let Some(identity) = resolve_caller_spiffe(peer.as_deref(), &headers, cp.mtls_enforced)? {
         if !identity.authorizes_session(&host_id, &session_id) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -1329,11 +1423,18 @@ pub struct SetTrustModeReq {
 
 async fn set_trust_mode(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<SetTrustModeReq>,
 ) -> Result<Json<Value>, ApiError> {
     let resource = trust_scope_resource(&req.scope);
-    enforce_guest_stepup(&cp, &headers, StepUpAction::SetTrustMode, &resource)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &resource,
+    )?;
     let mut guard = cp.inner.write().expect("lock poisoned");
     guard.broker.trust_policy.set(req.scope.clone(), req.mode);
     cp.persist_locked(&mut guard)?;
@@ -1359,11 +1460,18 @@ pub struct ResolveApprovalReq {
 
 async fn resolve_approval(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ResolveApprovalReq>,
 ) -> Result<Json<ApprovalRequest>, ApiError> {
-    enforce_guest_stepup(&cp, &headers, StepUpAction::ResolveApproval, &id)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::ResolveApproval,
+        &id,
+    )?;
     let ts = now_ms();
     let (resolved, restate_action, activated_cloud) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
@@ -1591,11 +1699,18 @@ pub struct ScrubReq {
 
 async fn scrub_memory_note(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ScrubReq>,
 ) -> Result<Json<ScrubResult>, ApiError> {
-    enforce_guest_stepup(&cp, &headers, StepUpAction::ScrubMemory, &id)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::ScrubMemory,
+        &id,
+    )?;
     let note_id = NoteId::parse_wire(&id)?;
     let result = {
         let mut guard = cp.inner.write().expect("lock poisoned");
@@ -1658,21 +1773,20 @@ fn identity_host_session(identity: &SpiffeIdentity) -> (HostId, SessionId) {
     }
 }
 
-fn verify_header_matches_spiffe(
+fn verify_caller_matches_spiffe(
+    cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
     identity: &SpiffeIdentity,
-    require_spiffe: bool,
 ) -> Result<(), ApiError> {
-    if let Some(raw_hdr) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        let hdr_id = SpiffeIdentity::parse(raw_hdr)
-            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
-        if hdr_id != *identity && !matches!(hdr_id.principal, SpiffePrincipal::Human { .. }) {
+    if let Some(caller_id) = resolve_caller_spiffe(peer, headers, cp.mtls_enforced)? {
+        if caller_id != *identity && !matches!(caller_id.principal, SpiffePrincipal::Human { .. }) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                format!("X-SPIFFE-ID {hdr_id} cannot mint credentials for {identity}"),
+                format!("caller {caller_id} cannot mint credentials for {identity}"),
             ));
         }
-    } else if require_spiffe {
+    } else if cp.require_spiffe_auth {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "missing required X-SPIFFE-ID header",
@@ -1701,6 +1815,7 @@ async fn resolve_openbao_token(
 
 async fn sign_csr(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<SignCsrHttpReq>,
 ) -> Result<Response, ApiError> {
@@ -1712,7 +1827,7 @@ async fn sign_csr(
     })?;
 
     let identity = SpiffeIdentity::parse(&req.metadata.spiffe_id)?;
-    verify_header_matches_spiffe(&headers, &identity, cp.require_spiffe_auth)?;
+    verify_caller_matches_spiffe(&cp, peer.as_deref(), &headers, &identity)?;
     let validated_ttl = openbao
         .ttl_policy()
         .validate_x509_ttl(Some(req.metadata.requested_ttl_secs))?;
@@ -1781,6 +1896,7 @@ async fn sign_csr(
 
 async fn sign_ssh(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<SignSshHttpReq>,
 ) -> Result<Response, ApiError> {
@@ -1792,7 +1908,7 @@ async fn sign_ssh(
     })?;
 
     let identity = SpiffeIdentity::parse(&req.metadata.spiffe_id)?;
-    verify_header_matches_spiffe(&headers, &identity, cp.require_spiffe_auth)?;
+    verify_caller_matches_spiffe(&cp, peer.as_deref(), &headers, &identity)?;
     let validated_ttl = openbao
         .ttl_policy()
         .validate_ssh_ttl(Some(req.metadata.requested_ttl_secs))?;
@@ -1959,13 +2075,20 @@ fn search_in_memory_digests(
 
 async fn search_digests(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Result<Response, ApiError> {
     let deep = query.deep.unwrap_or(false);
     if deep {
         let resource = query.session_id.as_deref().unwrap_or("*");
-        enforce_guest_stepup(&cp, &headers, StepUpAction::ReadDeepArchive, resource)?;
+        enforce_guest_stepup(
+            &cp,
+            peer.as_deref(),
+            &headers,
+            StepUpAction::ReadDeepArchive,
+            resource,
+        )?;
     }
     if query.q.trim().is_empty() || query.limit == 0 {
         return if deep {
@@ -2092,31 +2215,26 @@ pub struct CreateStepUpChallengeReq {
 
 async fn create_stepup_challenge(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<CreateStepUpChallengeReq>,
 ) -> Result<(StatusCode, Json<StepUpChallenge>), ApiError> {
-    let header_id = match headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        Some(raw) => Some(
-            SpiffeIdentity::parse(raw)
-                .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?,
-        ),
-        None => None,
-    };
+    let caller_id = resolve_caller_spiffe(peer.as_deref(), &headers, cp.mtls_enforced)?;
 
     let guest_identity = match req.guest_spiffe_id {
         Some(raw) => {
             let parsed = SpiffeIdentity::parse(&raw)?;
-            if let Some(ref hdr) = header_id {
-                if matches!(hdr.principal, SpiffePrincipal::Guest { .. }) && *hdr != parsed {
+            if let Some(ref caller) = caller_id {
+                if matches!(caller.principal, SpiffePrincipal::Guest { .. }) && *caller != parsed {
                     return Err(ApiError::new(
                         StatusCode::FORBIDDEN,
-                        format!("guest X-SPIFFE-ID {hdr} cannot request step-up for {parsed}"),
+                        format!("guest caller {caller} cannot request step-up for {parsed}"),
                     ));
                 }
             }
             parsed
         }
-        None => header_id.ok_or_else(|| {
+        None => caller_id.ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "guest_spiffe_id or X-SPIFFE-ID header is required",
@@ -2166,27 +2284,28 @@ pub struct RejectStepUpReq {
 
 fn resolve_human_approver(
     cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
     body_approver: Option<&str>,
 ) -> Result<SpiffeIdentity, ApiError> {
-    if let Some(raw_hdr) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        let hdr_id = SpiffeIdentity::parse(raw_hdr)
-            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
-        if !matches!(hdr_id.principal, SpiffePrincipal::Human { .. }) {
+    if let Some(caller_id) = resolve_caller_spiffe(peer, headers, cp.mtls_enforced)? {
+        if !matches!(caller_id.principal, SpiffePrincipal::Human { .. }) {
             return Err(ApiError::from(StepUpError::ApproverNotHuman(
-                hdr_id.to_uri(),
+                caller_id.to_uri(),
             )));
         }
         if let Some(raw_body) = body_approver {
             let body_id = SpiffeIdentity::parse(raw_body)?;
-            if body_id != hdr_id {
+            if body_id != caller_id {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
-                    format!("X-SPIFFE-ID {hdr_id} does not match approver_spiffe_id {body_id}"),
+                    format!(
+                        "caller SPIFFE identity {caller_id} does not match approver_spiffe_id {body_id}"
+                    ),
                 ));
             }
         }
-        return Ok(hdr_id);
+        return Ok(caller_id);
     }
 
     if cp.require_spiffe_auth {
@@ -2213,11 +2332,17 @@ fn resolve_human_approver(
 
 async fn verify_stepup_challenge(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<VerifyStepUpReq>,
 ) -> Result<Json<StepUpGrant>, ApiError> {
-    let approver = resolve_human_approver(&cp, &headers, req.approver_spiffe_id.as_deref())?;
+    let approver = resolve_human_approver(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        req.approver_spiffe_id.as_deref(),
+    )?;
     let grant_ttl_ms = req.grant_ttl_secs.map(|s| s.saturating_mul(1_000));
 
     let grant = {
@@ -2238,11 +2363,17 @@ async fn verify_stepup_challenge(
 
 async fn reject_stepup_challenge(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<RejectStepUpReq>,
 ) -> Result<Json<StepUpChallenge>, ApiError> {
-    let approver = resolve_human_approver(&cp, &headers, req.approver_spiffe_id.as_deref())?;
+    let approver = resolve_human_approver(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        req.approver_spiffe_id.as_deref(),
+    )?;
 
     let rejected = {
         let mut guard = cp.inner.write().expect("lock poisoned");
@@ -2260,6 +2391,7 @@ async fn reject_stepup_challenge(
 
 async fn provision_cloud(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Json(req): Json<CloudProvisionHttpReq>,
 ) -> Result<(StatusCode, Json<CloudProvisionResp>), ApiError> {
@@ -2276,11 +2408,15 @@ async fn provision_cloud(
         req.region.trim(),
         req.instance_type.trim()
     );
-    enforce_guest_stepup(&cp, &headers, StepUpAction::ProvisionCloud, &resource)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::ProvisionCloud,
+        &resource,
+    )?;
 
-    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
-        let identity = SpiffeIdentity::parse(raw_spiffe)
-            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+    if let Some(identity) = resolve_caller_spiffe(peer.as_deref(), &headers, cp.mtls_enforced)? {
         if let SpiffePrincipal::Session {
             session_id: id_session,
             ..
@@ -2383,11 +2519,18 @@ async fn attest_cloud_instance(
 
 async fn teardown_cloud_instance(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<CloudTeardownReq>>,
 ) -> Result<Json<CloudTeardownResp>, ApiError> {
-    enforce_guest_stepup(&cp, &headers, StepUpAction::TeardownCloud, &id)?;
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::TeardownCloud,
+        &id,
+    )?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let actor = if req.actor.trim().is_empty() {
         "operator".to_string()
@@ -2810,4 +2953,250 @@ async fn list_approval_escalations(
         return Err(ApiError::from(BrokerError::ApprovalNotFound(id)));
     }
     Ok(Json(guard.escalation.events_for(&id)))
+}
+
+// ---------------------------------------------------------------------------
+// Live PTY Proxy (vakhtad -> vakhta-driver Unix Socket)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct PtyOpenReq {
+    pub argv: Vec<String>,
+    #[serde(default = "default_pty_rows")]
+    pub rows: u16,
+    #[serde(default = "default_pty_cols")]
+    pub cols: u16,
+}
+
+const fn default_pty_rows() -> u16 {
+    24
+}
+
+const fn default_pty_cols() -> u16 {
+    80
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PtyReadReq {
+    #[serde(default = "default_pty_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for PtyReadReq {
+    fn default() -> Self {
+        Self {
+            timeout_ms: default_pty_timeout_ms(),
+        }
+    }
+}
+
+const fn default_pty_timeout_ms() -> u64 {
+    200
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PtyWriteReq {
+    pub data: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PtyResizeReq {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+fn require_session_and_driver<'a>(
+    cp: &'a ControlPlane,
+    session_id: &SessionId,
+) -> Result<&'a std::path::Path, ApiError> {
+    {
+        let guard = cp.inner.read().expect("lock poisoned");
+        if !guard.sessions.contains_key(session_id) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("session {session_id} not found"),
+            ));
+        }
+    }
+    cp.driver_sock.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vakhta-driver Unix socket is not configured (set VAKHTA_DRIVER_SOCK)",
+        )
+    })
+}
+
+async fn record_pty_audit_delta(
+    cp: &ControlPlane,
+    session_id: &SessionId,
+    kind: DeltaKind,
+    summary: String,
+    payload: Value,
+) -> Result<(), ApiError> {
+    let delta = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(session_id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("session {session_id} not found"),
+            )
+        })?;
+        let epoch = session.epoch;
+        let delta = session.append_delta(epoch, kind, summary, None, payload, now_ms())?;
+        cp.persist_locked(&mut guard)?;
+        delta
+    };
+
+    cp.publish_delta(&delta);
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.append_turn_digest(&delta, None).await;
+    }
+    Ok(())
+}
+
+async fn pty_open(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PtyOpenReq>,
+) -> Result<Json<Value>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
+    if req.argv.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "argv must not be empty",
+        ));
+    }
+
+    let sid = SessionId::new(id);
+    let sock = require_session_and_driver(&cp, &sid)?;
+    let resp = send_driver_op(
+        sock,
+        &serde_json::json!({
+            "op": "pty_open",
+            "argv": req.argv,
+            "rows": req.rows,
+            "cols": req.cols,
+        }),
+    )
+    .await?;
+
+    if resp["ok"] == serde_json::json!(true) {
+        let cmd_preview: String = req.argv.join(" ").chars().take(160).collect();
+        record_pty_audit_delta(
+            &cp,
+            &sid,
+            DeltaKind::ToolCall,
+            format!("pty_open {cmd_preview}"),
+            serde_json::json!({
+                "op": "pty_open",
+                "argv": req.argv,
+                "rows": req.rows,
+                "cols": req.cols,
+                "pid": resp["pid"],
+                "pty_id": resp["pty_id"],
+            }),
+        )
+        .await?;
+    }
+
+    Ok(Json(resp))
+}
+
+async fn pty_read(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    body: Option<Json<PtyReadReq>>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let sock = require_session_and_driver(&cp, &sid)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let resp = send_driver_op(
+        sock,
+        &serde_json::json!({
+            "op": "pty_read",
+            "timeout_ms": req.timeout_ms,
+        }),
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn pty_write(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PtyWriteReq>,
+) -> Result<Json<Value>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
+    let sid = SessionId::new(id);
+    let sock = require_session_and_driver(&cp, &sid)?;
+    let resp = send_driver_op(
+        sock,
+        &serde_json::json!({
+            "op": "pty_write",
+            "data": req.data,
+        }),
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn pty_resize(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    Json(req): Json<PtyResizeReq>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let sock = require_session_and_driver(&cp, &sid)?;
+    let resp = send_driver_op(
+        sock,
+        &serde_json::json!({
+            "op": "pty_resize",
+            "rows": req.rows,
+            "cols": req.cols,
+        }),
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn pty_close(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let sock = require_session_and_driver(&cp, &sid)?;
+    let resp = send_driver_op(sock, &serde_json::json!({ "op": "pty_close" })).await?;
+
+    if resp["ok"] == serde_json::json!(true) {
+        let exit_code = resp["exit_code"].as_i64().unwrap_or(0);
+        record_pty_audit_delta(
+            &cp,
+            &sid,
+            DeltaKind::ToolResult,
+            format!("pty_close exit_code={exit_code}"),
+            serde_json::json!({
+                "op": "pty_close",
+                "exit_code": exit_code,
+            }),
+        )
+        .await?;
+    }
+
+    Ok(Json(resp))
 }
