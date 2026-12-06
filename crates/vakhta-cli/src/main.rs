@@ -11,7 +11,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::cloud::{AttestationReport, AttestationTech, CloudProviderKind};
 use vakhta_core::compute::ConfidentialityLevel;
@@ -1095,17 +1095,32 @@ async fn run_attach_pty(
     let stdin_task = if read_only {
         None
     } else {
+        // Read stdin on a detached OS thread rather than tokio::io::stdin() so
+        // Tokio runtime shutdown does not block waiting for a stuck stdin read
+        // after the remote PTY exits.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let data = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if tx.blocking_send(data).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let client_owned = client.clone();
         let id_owned = id.to_string();
         let headers_owned = auth_headers.to_vec();
         Some(tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = stdin.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let data = String::from_utf8_lossy(&buf[..n]).into_owned();
+            while let Some(data) = rx.recv().await {
                 if send_json_request_with_headers(
                     &client_owned,
                     Method::POST,
@@ -1144,7 +1159,10 @@ async fn run_attach_pty(
                         }
                     }
                 }
-                if chunk["ok"] != json!(true) || chunk["exited"] == json!(true) {
+                if chunk["ok"] != json!(true)
+                    || chunk["exited"] == json!(true)
+                    || chunk["eof"] == json!(true)
+                {
                     break Ok(());
                 }
             }

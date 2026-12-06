@@ -578,26 +578,38 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
         let ca_pty = pki.ca_cert_path.clone();
         let cert_pty = pki.human_cert_path.clone();
         let key_pty = pki.human_key_path.clone();
-        let pty_cli_out = tokio::task::spawn_blocking(move || {
-            Command::new(&cli_bin)
-                .arg("--server")
-                .arg(&base_url_pty)
-                .arg("--tls-ca")
-                .arg(&ca_pty)
-                .arg("--tls-cert")
-                .arg(&cert_pty)
-                .arg("--tls-key")
-                .arg(&key_pty)
-                .arg("attach")
-                .arg("sess-mtls-pty")
-                .arg("--pty")
-                .arg("--read-only")
-                .arg("--cmd")
-                .arg("printf 'cli-mtls-pty-ok\\n'")
-                .output()
-                .expect("run vakhta attach --pty")
-        })
+        let pty_cli_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                // Keep stdin piped and open (without --read-only) to prove the
+                // CLI exits promptly on remote PTY EOF instead of hanging on stdin.
+                let mut child = Command::new(&cli_bin)
+                    .arg("--server")
+                    .arg(&base_url_pty)
+                    .arg("--tls-ca")
+                    .arg(&ca_pty)
+                    .arg("--tls-cert")
+                    .arg(&cert_pty)
+                    .arg("--tls-key")
+                    .arg(&key_pty)
+                    .arg("attach")
+                    .arg("sess-mtls-pty")
+                    .arg("--pty")
+                    .arg("--cmd")
+                    .arg("printf 'cli-mtls-pty-ok\\n'")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn vakhta attach --pty");
+                let _open_stdin = child.stdin.take();
+                child
+                    .wait_with_output()
+                    .expect("wait for vakhta attach --pty")
+            }),
+        )
         .await
+        .expect("vakhta attach --pty timed out waiting on open stdin")
         .expect("join cli attach --pty task");
         assert!(
             pty_cli_out.status.success(),

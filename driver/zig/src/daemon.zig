@@ -365,6 +365,8 @@ const DaemonState = struct {
             try out.appendSlice(self.alloc, "{\"ok\":true,\"op\":\"pty_read\",\"data\":");
             try json_util.appendJsonString(self.alloc, out, self.pty.read_buf.items);
             self.pty.read_buf.clearRetainingCapacity();
+            try out.appendSlice(self.alloc, ",\"eof\":");
+            try json_util.appendBool(self.alloc, out, self.pty.eof);
             try out.appendSlice(self.alloc, ",\"exited\":");
             try json_util.appendBool(self.alloc, out, self.pty.exited);
             try out.appendSlice(self.alloc, ",\"exit_code\":");
