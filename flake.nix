@@ -33,5 +33,7 @@
         extraInputsFlake = ./dev;
         module = import ./nix/flake/dev-partition.nix;
       };
+
+      flake.nixosModules.vakhta = import ./nix/modules/vakhta.nix;
     };
 }

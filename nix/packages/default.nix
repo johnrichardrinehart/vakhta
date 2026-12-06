@@ -1,3 +1,4 @@
+{ inputs, ... }:
 {
   perSystem =
     {
@@ -57,6 +58,23 @@
         };
 
         default = config.packages.vakhta;
+      }
+      // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        vakhta-vm = import ../vm {
+          inherit (inputs) nixpkgs;
+          inherit pkgs system;
+          vakhtaPkg = config.packages.vakhta;
+          vakhtaDriverPkg = config.packages.vakhta-driver;
+          vakhtaModule = import ../modules/vakhta.nix;
+        };
+      };
+
+      apps = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        vakhta-vm = {
+          type = "app";
+          program = pkgs.lib.getExe config.packages.vakhta-vm;
+          meta.description = "Launch the declarative NixOS QEMU/KVM vakhta control-plane VM";
+        };
       };
     };
 }

@@ -1,0 +1,501 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.vakhta;
+  pgWithVector = pkgs.postgresql_19.withPackages (ps: [ ps.pgvector ]);
+
+  bootstrapPkiScript = pkgs.writeShellApplication {
+    name = "vakhta-bootstrap-pki";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.curl
+      pkgs.jq
+      pkgs.openbao
+      pkgs.openssl
+    ];
+    text = ''
+      set -euo pipefail
+      export BAO_ADDR="${cfg.openbao.address}"
+
+      pki_dir="/run/vakhta/pki"
+      mkdir -p "$pki_dir"
+      chmod 0750 "$pki_dir"
+
+      # Wait for OpenBao health endpoint
+      for _ in $(seq 1 60); do
+        if curl -fsS "$BAO_ADDR/v1/sys/health" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.25
+      done
+
+      if [ ! -r "${cfg.openbao.tokenFile}" ]; then
+        echo "vakhta-bootstrap-pki: missing OpenBao token at ${cfg.openbao.tokenFile}" >&2
+        exit 1
+      fi
+      BAO_TOKEN="$(tr -d '\r\n' < "${cfg.openbao.tokenFile}")"
+      export BAO_TOKEN
+
+      # Idempotently enable and configure PKI + SSH CA mounts in OpenBao
+      if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
+        bao secrets enable pki
+        bao secrets tune -max-lease-ttl=8760h pki
+        bao write -field=certificate pki/root/generate/internal \
+          common_name="Vakhta Internal Root CA" \
+          ttl=8760h > "$pki_dir/ca.pem"
+        bao write pki/roles/vakhta-workload \
+          allow_any_name=true \
+          enforce_hostnames=false \
+          allow_ip_sans=true \
+          allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+          max_ttl=24h \
+          key_type=ed25519
+      else
+        curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
+      fi
+
+      if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
+        bao secrets enable ssh
+        bao write ssh/config/ca generate_signing_key=true
+        bao write ssh/roles/vakhta-ssh \
+          key_type=ca \
+          algorithm_signer=rsa-sha2-512 \
+          allow_user_certificates=true \
+          allowed_users="*" \
+          default_user="root" \
+          ttl=15m \
+          max_ttl=1h
+      fi
+
+      mint_cert() {
+        local name="$1"
+        local cn="$2"
+        local uri_san="$3"
+        local ip_sans="$4"
+        local ttl="$5"
+        local resp
+        resp="$(bao write -format=json pki/issue/vakhta-workload \
+          common_name="$cn" \
+          alt_names="localhost,vakhta.internal" \
+          ip_sans="$ip_sans" \
+          uri_sans="$uri_san" \
+          ttl="$ttl")"
+        printf '%s\n%s\n' \
+          "$(printf '%s' "$resp" | jq -r '.data.certificate')" \
+          "$(printf '%s' "$resp" | jq -r '.data.issuing_ca')" \
+          > "$pki_dir/$name.pem"
+        printf '%s\n' "$(printf '%s' "$resp" | jq -r '.data.private_key')" \
+          > "$pki_dir/$name.key"
+        chmod 0640 "$pki_dir/$name.pem" "$pki_dir/$name.key"
+      }
+
+      # Server cert + short-lived SPIFFE client certs (zero long-lived disk keys)
+      mint_cert "vakhtad" "vakhtad.${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/host/vakhta-vm/session/control-plane" \
+        "127.0.0.1,10.77.0.2" "24h"
+      mint_cert "human-john" "john@${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/human/john" \
+        "127.0.0.1" "12h"
+      mint_cert "guest-cli" "guest-cli@${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/guest/cli-ephemeral" \
+        "127.0.0.1" "1h"
+      mint_cert "uz801-0" "uz801-0.${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/host/uz801-0/session/uz801-0" \
+        "10.77.0.11" "12h"
+      mint_cert "uz801-1" "uz801-1.${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/host/uz801-1/session/uz801-1" \
+        "10.77.0.13" "12h"
+
+      chmod 0644 "$pki_dir/ca.pem"
+      chown -R vakhta:vakhta "$pki_dir"
+
+      ${lib.optionalString (cfg.clientPkiExportDir != null) ''
+        if [ -d "${cfg.clientPkiExportDir}" ]; then
+          cp -f "$pki_dir/ca.pem" \
+                "$pki_dir/human-john.pem" "$pki_dir/human-john.key" \
+                "$pki_dir/guest-cli.pem" "$pki_dir/guest-cli.key" \
+                "$pki_dir/uz801-0.pem" "$pki_dir/uz801-0.key" \
+                "$pki_dir/uz801-1.pem" "$pki_dir/uz801-1.key" \
+                "${cfg.clientPkiExportDir}/"
+          chmod 0644 "${cfg.clientPkiExportDir}/ca.pem" \
+                     "${cfg.clientPkiExportDir}/human-john.pem" \
+                     "${cfg.clientPkiExportDir}/guest-cli.pem" \
+                     "${cfg.clientPkiExportDir}/uz801-0.pem" \
+                     "${cfg.clientPkiExportDir}/uz801-1.pem"
+          chmod 0600 "${cfg.clientPkiExportDir}/human-john.key" \
+                     "${cfg.clientPkiExportDir}/guest-cli.key" \
+                     "${cfg.clientPkiExportDir}/uz801-0.key" \
+                     "${cfg.clientPkiExportDir}/uz801-1.key"
+        fi
+      ''}
+    '';
+  };
+in
+{
+  options.services.vakhta = {
+    enable = lib.mkEnableOption "vakhta control plane, relay, and edge driver stack";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "Package providing vakhtad, vakhta, and vakhta-relay binaries.";
+    };
+
+    driverPackage = lib.mkOption {
+      type = lib.types.package;
+      description = "Package providing the headless static Zig vakhta-driver binary.";
+    };
+
+    bindAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "0.0.0.0:8443";
+      description = "TCP listen address for vakhtad.";
+    };
+
+    dataDir = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/vakhta/data";
+      description = "Persistent directory for vakhtad snapshot state and local CAS fallback.";
+    };
+
+    trustDomain = lib.mkOption {
+      type = lib.types.str;
+      default = "vakhta.internal";
+      description = "SPIFFE trust domain enforced by vakhtad and OpenBao PKI.";
+    };
+
+    extraEnvironment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Additional environment variables passed to vakhtad (for example S3 or webhook URLs).";
+    };
+
+    mtls = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require native TLS 1.3 mTLS with SPIFFE URI SAN verification on vakhtad.";
+      };
+
+      certFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/vakhta/pki/vakhtad.pem";
+        description = "Server TLS certificate PEM file.";
+      };
+
+      keyFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/vakhta/pki/vakhtad.key";
+        description = "Server TLS private key PEM file.";
+      };
+
+      clientCaFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/vakhta/pki/ca.pem";
+        description = "Client CA certificate PEM file for mTLS verification.";
+      };
+    };
+
+    postgres = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Provision local PostgreSQL 19 with pgvector 0.8.7 for Hybrid RRF projection.";
+      };
+    };
+
+    openbao = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run RAM-only OpenBao PKI + SSH CA bootstrap (zero long-lived keys on disk).";
+      };
+
+      address = lib.mkOption {
+        type = lib.types.str;
+        default = "http://127.0.0.1:8200";
+        description = "OpenBao HTTP API address.";
+      };
+
+      tokenFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/vakhta/openbao.token";
+        description = "Path to ephemeral OpenBao token file (RAM tmpfs).";
+      };
+    };
+
+    ntfy = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run self-hosted ntfy-sh for Tier 1 approval and escalation alerts.";
+      };
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "0.0.0.0:8445";
+        description = "Listen address for ntfy-sh.";
+      };
+
+      topic = lib.mkOption {
+        type = lib.types.str;
+        default = "vakhta-alerts";
+        description = "ntfy topic used for vakhtad alerts.";
+      };
+    };
+
+    relay = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run vakhta-relay blind WebSocket-to-UDP edge relay and tabnet portal.";
+      };
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "0.0.0.0:8444";
+        description = "Listen address for vakhta-relay.";
+      };
+
+      allowPeers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "10.77.0.10:4242"
+          "10.77.0.12:4242"
+          "127.0.0.1:4242"
+        ];
+        description = "Allowlisted Nebula UDP peer destinations for blind relay forwarding.";
+      };
+    };
+
+    driver = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run local headless Zig vakhta-driver daemon on /run/vakhta/driver.sock.";
+      };
+
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/vakhta/driver.sock";
+        description = "Unix domain socket path exposed by vakhta-driver.";
+      };
+    };
+
+    clientPkiExportDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional directory where freshly minted ephemeral client certs are exported for host CLI use.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    users.groups.vakhta = { };
+    users.users.vakhta = {
+      isSystemUser = true;
+      group = "vakhta";
+      home = "/var/lib/vakhta";
+      createHome = true;
+    };
+
+    environment.systemPackages = [
+      cfg.package
+      cfg.driverPackage
+      pkgs.openbao
+      pgWithVector
+    ];
+
+    services.postgresql = lib.mkIf cfg.postgres.enable {
+      enable = true;
+      package = pgWithVector;
+      ensureDatabases = [ "vakhta" ];
+      ensureUsers = [
+        {
+          name = "vakhta";
+          ensureDBOwnership = true;
+        }
+      ];
+      authentication = ''
+        local all all trust
+        host vakhta vakhta 127.0.0.1/32 trust
+        host vakhta vakhta ::1/128 trust
+      '';
+    };
+
+    systemd.services.vakhta-pg-init = lib.mkIf cfg.postgres.enable {
+      description = "Install pgvector extension into vakhta PostgreSQL 19 database";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "postgresql-setup.service"
+        "postgresql.service"
+      ];
+      requires = [ "postgresql.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = "postgres";
+        ExecStart = "${pgWithVector}/bin/psql -d vakhta -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector;'";
+      };
+    };
+
+    services.ntfy-sh = lib.mkIf cfg.ntfy.enable {
+      enable = true;
+      settings = {
+        base-url = "http://127.0.0.1:8445";
+        listen-http = cfg.ntfy.listenAddress;
+      };
+    };
+
+    # RAM-only OpenBao instance for ephemeral PKI + SSH CA (zero keys on disk).
+    systemd.services.vakhta-openbao = lib.mkIf cfg.openbao.enable {
+      description = "Vakhta RAM-only OpenBao PKI and SSH CA";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        Type = "simple";
+        User = "vakhta";
+        Group = "vakhta";
+        RuntimeDirectory = "vakhta";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStart = pkgs.writeShellScript "vakhta-openbao-run" ''
+          set -euo pipefail
+          token="$(${pkgs.openssl}/bin/openssl rand -hex 24)"
+          umask 0177
+          printf '%s\n' "$token" > "${cfg.openbao.tokenFile}"
+          exec ${pkgs.openbao}/bin/bao server \
+            -dev \
+            -dev-no-store-token \
+            -dev-root-token-id="$token" \
+            -dev-listen-address="127.0.0.1:8200"
+        '';
+        Restart = "on-failure";
+        RestartSec = "2s";
+      };
+    };
+
+    systemd.services.vakhta-bootstrap-pki = lib.mkIf cfg.openbao.enable {
+      description = "Vakhta OpenBao PKI/SSH CA and short-lived SPIFFE cert bootstrap";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "vakhta-openbao.service"
+        "local-fs.target"
+        "remote-fs.target"
+      ];
+      requires = [ "vakhta-openbao.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = lib.getExe bootstrapPkiScript;
+      };
+    };
+
+    systemd.services.vakhta-driver = lib.mkIf cfg.driver.enable {
+      description = "Vakhta headless static Zig 0.16 edge driver";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        Type = "simple";
+        User = "vakhta";
+        Group = "vakhta";
+        RuntimeDirectory = "vakhta";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStart = "${cfg.driverPackage}/bin/vakhta-driver daemon --sock ${cfg.driver.socketPath} --session vm-local --epoch 1 --session-log /run/vakhta/driver-deltas.jsonl";
+        Restart = "on-failure";
+        RestartSec = "1s";
+      };
+    };
+
+    systemd.services.vakhta-relay = lib.mkIf cfg.relay.enable {
+      description = "Vakhta blind WebSocket-to-UDP edge relay and tabnet portal";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        Type = "simple";
+        User = "vakhta";
+        Group = "vakhta";
+        RuntimeDirectory = "vakhta";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStart = pkgs.writeShellScript "vakhta-relay-run" ''
+          set -euo pipefail
+          if [ ! -r /run/vakhta/relay-invite.secret ]; then
+            umask 0177
+            ${pkgs.openssl}/bin/openssl rand -hex 24 > /run/vakhta/relay-invite.secret
+          fi
+          invite="$(tr -d '\r\n' < /run/vakhta/relay-invite.secret)"
+          exec ${cfg.package}/bin/vakhta-relay serve \
+            --listen "${cfg.relay.listenAddress}" \
+            --invite-secret "$invite" \
+            ${lib.concatMapStringsSep " " (p: "--allow-peer ${lib.escapeShellArg p}") cfg.relay.allowPeers}
+        '';
+        Restart = "on-failure";
+        RestartSec = "2s";
+      };
+    };
+
+    systemd.services.vakhtad = {
+      description = "Vakhta durable agentic workload control plane";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network.target"
+      ]
+      ++ lib.optionals cfg.postgres.enable [
+        "postgresql.service"
+        "vakhta-pg-init.service"
+      ]
+      ++ lib.optionals cfg.openbao.enable [ "vakhta-bootstrap-pki.service" ]
+      ++ lib.optionals cfg.ntfy.enable [ "ntfy-sh.service" ]
+      ++ lib.optionals cfg.driver.enable [ "vakhta-driver.service" ];
+      requires =
+        lib.optionals cfg.postgres.enable [
+          "postgresql.service"
+          "vakhta-pg-init.service"
+        ]
+        ++ lib.optionals cfg.openbao.enable [ "vakhta-bootstrap-pki.service" ];
+      environment = {
+        VAKHTA_BIND_ADDR = cfg.bindAddress;
+        VAKHTA_DATA_DIR = toString cfg.dataDir;
+        VAKHTA_REQUIRE_SPIFFE_AUTH = if cfg.mtls.enable then "true" else "false";
+      }
+      // lib.optionalAttrs cfg.postgres.enable {
+        VAKHTA_DATABASE_URL = "postgres://vakhta@127.0.0.1:5432/vakhta";
+      }
+      // lib.optionalAttrs cfg.openbao.enable {
+        VAKHTA_OPENBAO_ADDR = cfg.openbao.address;
+        VAKHTA_OPENBAO_TOKEN_FILE = cfg.openbao.tokenFile;
+      }
+      // lib.optionalAttrs cfg.ntfy.enable {
+        VAKHTA_NTFY_URL = "http://127.0.0.1:8445/${cfg.ntfy.topic}";
+      }
+      // lib.optionalAttrs cfg.driver.enable {
+        VAKHTA_DRIVER_SOCK = cfg.driver.socketPath;
+      }
+      // lib.optionalAttrs cfg.mtls.enable {
+        VAKHTA_TLS_CERT_FILE = cfg.mtls.certFile;
+        VAKHTA_TLS_KEY_FILE = cfg.mtls.keyFile;
+        VAKHTA_MTLS_CLIENT_CA_FILE = cfg.mtls.clientCaFile;
+      }
+      // cfg.extraEnvironment;
+      serviceConfig = {
+        Type = "simple";
+        User = "vakhta";
+        Group = "vakhta";
+        StateDirectory = "vakhta";
+        StateDirectoryMode = "0750";
+        RuntimeDirectory = "vakhta";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStart = "${cfg.package}/bin/vakhtad";
+        Restart = "on-failure";
+        RestartSec = "2s";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+      };
+    };
+  };
+}
