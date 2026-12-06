@@ -83,6 +83,7 @@ impl RestateClient {
                 config.ingress_url
             )));
         }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
             .build()

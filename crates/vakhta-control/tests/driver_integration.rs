@@ -113,6 +113,7 @@ async fn zig_driver_end_to_end_control_plane_slice_delta_and_pty() {
     });
 
     // Create session in vakhtad before attaching the driver.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::new();
     let create_resp = http
         .post(format!("{base_url}/v1/sessions"))

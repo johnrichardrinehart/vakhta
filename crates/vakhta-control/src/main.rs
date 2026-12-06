@@ -141,6 +141,7 @@ fn load_s3_backends_from_env() -> Result<Vec<Arc<dyn ObjectStore>>, Box<dyn std:
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let bind_addr: SocketAddr = env::var("VAKHTA_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
         .parse()?;

@@ -99,6 +99,7 @@ impl EphemeralOpenBao {
     }
 
     async fn api_post(&self, path: &str, body: Value) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::new();
         let url = format!("{}{path}", self.address);
         let resp = http

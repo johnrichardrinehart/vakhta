@@ -252,6 +252,7 @@ impl S3AsyncCore {
             None => host.to_string(),
         };
         let endpoint_base = config.endpoint.trim_end_matches('/').to_string();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()

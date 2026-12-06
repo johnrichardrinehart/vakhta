@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType,
+    KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, SanType,
 };
 use reqwest::{Client, StatusCode};
 use rustls::{ClientConfig, RootCertStore};
@@ -90,7 +90,7 @@ struct GeneratedPki {
 }
 
 fn generate_test_pki(dir: &Path) -> GeneratedPki {
-    let ca_key = KeyPair::generate_for(&PKCS_ED25519).expect("ca key");
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).expect("ca key");
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params
@@ -103,7 +103,7 @@ fn generate_test_pki(dir: &Path) -> GeneratedPki {
     ];
     let ca_cert = ca_params.self_signed(&ca_key).expect("sign ca");
 
-    let server_key = KeyPair::generate_for(&PKCS_ED25519).expect("server key");
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).expect("server key");
     let mut server_params = CertificateParams::default();
     server_params
         .distinguished_name
@@ -118,7 +118,7 @@ fn generate_test_pki(dir: &Path) -> GeneratedPki {
         .expect("sign server cert");
 
     let issue_client = |cn: &str, spiffe_uri: &str| -> (Certificate, KeyPair) {
-        let key = KeyPair::generate_for(&PKCS_ED25519).expect("client key");
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).expect("client key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, cn);
         params.subject_alt_names = vec![SanType::URI(
@@ -167,8 +167,7 @@ fn build_tls_client(ca_path: &Path, client_pair: Option<(&Path, &Path)>) -> Clie
     for item in CertificateDer::pem_file_iter(ca_path).expect("read ca pem") {
         roots.add(item.expect("ca der")).expect("add root");
     }
-    #[allow(deprecated)] // ring is the locked offline crypto provider in Cargo.lock
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(vakhta_control::pq_p384_crypto_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("tls13")
@@ -272,6 +271,36 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
     assert_eq!(health.status(), StatusCode::OK);
     let health_json: Value = health.json().await.expect("decode healthz");
     assert_eq!(health_json["status"], json!("ok"));
+
+    // Proof 1b: a classical-only client restricted to P-256 / X25519 (below P-384 / PQ floor)
+    // is rejected at TLS handshake.
+    let mut weak_roots = RootCertStore::empty();
+    for item in CertificateDer::pem_file_iter(&pki.ca_cert_path).expect("read ca pem") {
+        weak_roots.add(item.expect("ca der")).expect("add root");
+    }
+    let mut weak_provider = rustls::crypto::aws_lc_rs::default_provider();
+    weak_provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+    ];
+    let weak_tls = ClientConfig::builder_with_provider(Arc::new(weak_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("weak tls13")
+        .with_root_certificates(weak_roots)
+        .with_no_client_auth();
+    let weak_client = Client::builder()
+        .use_preconfigured_tls(weak_tls)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("weak client");
+    assert!(
+        weak_client
+            .get(format!("{base_url}/healthz"))
+            .send()
+            .await
+            .is_err(),
+        "expected classical-only P-256/X25519 TLS client to be rejected"
+    );
 
     // Proof 2: /v1/sessions without a client cert returns 401 Unauthorized.
     let unauth = anon_client

@@ -76,7 +76,13 @@
           version = "0.1.0";
           src = workspaceSrc;
           cargoLock.lockFile = ../../Cargo.lock;
-          nativeBuildInputs = [ pkgs.clippy ];
+          nativeBuildInputs = [
+            pkgs.clippy
+            pkgs.pkg-config
+          ];
+          buildInputs = [
+            pkgs.aws-lc
+          ];
           buildPhase = ''
             runHook preBuild
             cargo clippy --offline --workspace --all-targets -- -D warnings

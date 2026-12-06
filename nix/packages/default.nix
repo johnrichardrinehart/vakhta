@@ -44,6 +44,12 @@
           version = "0.1.0";
           src = workspaceSrc;
           cargoLock.lockFile = ../../Cargo.lock;
+          nativeBuildInputs = [
+            pkgs.pkg-config
+          ];
+          buildInputs = [
+            pkgs.aws-lc
+          ];
           nativeCheckInputs = [
             pgWithVector
             pkgs.openbao

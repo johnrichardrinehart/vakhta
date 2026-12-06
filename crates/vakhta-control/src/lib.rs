@@ -22,7 +22,8 @@ pub use cloud::{
 pub use compute::ComputeFabric;
 pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,
-    extract_peer_spiffe_identity, extract_spiffe_from_der, serve_mtls,
+    cert_meets_min_key_strength, extract_peer_spiffe_identity, extract_spiffe_from_der,
+    pq_p384_crypto_provider, serve_mtls,
 };
 pub use nixbuild::{NixBuildGrant, NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 pub use notifier::{

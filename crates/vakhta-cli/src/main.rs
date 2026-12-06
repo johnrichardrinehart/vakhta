@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519, SanType};
+use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
 use reqwest::{Client, Identity, Method};
+use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -756,8 +757,18 @@ impl VakhtaClient {
                     CliError::InvalidArg(format!("invalid CA certificate: {err}"))
                 })?;
             }
-            #[allow(deprecated)] // ring is the locked offline crypto provider in Cargo.lock
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![
+                kx_group::X25519MLKEM768,
+                kx_group::MLKEM1024,
+                kx_group::SECP256R1MLKEM768,
+                kx_group::SECP384R1,
+            ];
+            provider.cipher_suites = vec![
+                cipher_suite::TLS13_AES_256_GCM_SHA384,
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ];
+            let provider = Arc::new(provider);
             let tls_builder = ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|err| CliError::Http(format!("configure TLS 1.3 client: {err}")))?
@@ -880,8 +891,8 @@ fn percent_encode_query(input: &str) -> String {
 }
 
 fn generate_ephemeral_csr(identity: &SpiffeIdentity) -> Result<String, CliError> {
-    let key_pair = KeyPair::generate_for(&PKCS_ED25519)
-        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral key: {err}")))?;
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral P-384 key: {err}")))?;
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -1925,6 +1936,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
 
 #[tokio::main]
 async fn main() {
+    let _ = aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     if let Err(err) = run(cli).await {
         eprintln!("error: {err}");
