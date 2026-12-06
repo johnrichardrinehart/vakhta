@@ -3,6 +3,9 @@
 /result-*
 /.direnv
 /.pre-commit-config.yaml
+.zig-cache/
+zig-out/
+zig-out-*/
 *.swp
 *.swo
 .DS_Store
