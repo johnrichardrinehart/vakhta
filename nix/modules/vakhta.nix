@@ -40,37 +40,64 @@ let
       BAO_TOKEN="$(tr -d '\r\n' < "${cfg.openbao.tokenFile}")"
       export BAO_TOKEN
 
-      # Idempotently enable and configure PKI + SSH CA mounts in OpenBao
-      if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
-        bao secrets enable pki
-        bao secrets tune -max-lease-ttl=8760h pki
-        bao write -field=certificate pki/root/generate/internal \
-          common_name="Vakhta Internal Root CA" \
-          ttl=8760h > "$pki_dir/ca.pem"
-        bao write pki/roles/vakhta-workload \
-          allow_any_name=true \
-          enforce_hostnames=false \
-          allow_ip_sans=true \
-          allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
-          max_ttl=24h \
-          key_type=ec \
-          key_bits=256
-      else
-        curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
-      fi
+        # Idempotently enable and configure PKI (RSA-4096 Root CA + ECDSA P-384 leaf certs),
+        # PQ ML-DSA-87 CA (pki-pq/), and RSA-4096 SSH CA mounts in OpenBao.
+        if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
+          bao secrets enable pki
+          bao secrets tune -max-lease-ttl=8760h pki
+          bao write -field=certificate pki/root/generate/internal \
+            common_name="Vakhta Internal Root CA" \
+            key_type=rsa \
+            key_bits=4096 \
+            ttl=8760h > "$pki_dir/ca.pem"
+          bao write pki/roles/vakhta-workload \
+            allow_any_name=true \
+            enforce_hostnames=false \
+            allow_ip_sans=true \
+            allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+            max_ttl=24h \
+            key_type=ec \
+            key_bits=384 \
+            signature_bits=384
+        else
+          curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
+        fi
 
-      if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
-        bao secrets enable ssh
-        bao write ssh/config/ca generate_signing_key=true
-        bao write ssh/roles/vakhta-ssh \
-          key_type=ca \
-          algorithm_signer=rsa-sha2-512 \
-          allow_user_certificates=true \
-          allowed_users="*" \
-          default_user="root" \
-          ttl=15m \
-          max_ttl=1h
-      fi
+        if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
+          bao secrets enable -path=pki-pq pki
+          bao secrets tune -max-lease-ttl=8760h pki-pq
+          bao write -field=certificate pki-pq/root/generate/internal \
+            common_name="Vakhta Post-Quantum Root CA (ML-DSA-87)" \
+            key_type=mldsa \
+            key_bits=87 \
+            ttl=8760h > "$pki_dir/ca-pq.pem"
+          bao write pki-pq/roles/vakhta-pq \
+            allow_any_name=true \
+            enforce_hostnames=false \
+            allow_ip_sans=true \
+            allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+            max_ttl=24h \
+            key_type=mldsa \
+            key_bits=87
+        else
+          curl -fsS "$BAO_ADDR/v1/pki-pq/ca/pem" > "$pki_dir/ca-pq.pem"
+        fi
+
+        if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
+          bao secrets enable ssh
+          bao write ssh/config/ca \
+            generate_signing_key=true \
+            key_type=rsa \
+            key_bits=4096
+          bao write ssh/roles/vakhta-ssh \
+            key_type=ca \
+            algorithm_signer=rsa-sha2-512 \
+            allow_user_certificates=true \
+            allowed_users="*" \
+            default_user="root" \
+            ttl=15m \
+            max_ttl=1h
+        fi
 
       mint_cert() {
         local name="$1"
@@ -111,18 +138,19 @@ let
         "spiffe://${cfg.trustDomain}/host/uz801-1/session/uz801-1" \
         "10.77.0.13" "12h"
 
-      chmod 0644 "$pki_dir/ca.pem"
+      chmod 0644 "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem"
       chown -R vakhta:vakhta "$pki_dir"
 
       ${lib.optionalString (cfg.clientPkiExportDir != null) ''
         if [ -d "${cfg.clientPkiExportDir}" ]; then
-          cp -f "$pki_dir/ca.pem" \
+          cp -f "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem" \
                 "$pki_dir/human-john.pem" "$pki_dir/human-john.key" \
                 "$pki_dir/guest-cli.pem" "$pki_dir/guest-cli.key" \
                 "$pki_dir/uz801-0.pem" "$pki_dir/uz801-0.key" \
                 "$pki_dir/uz801-1.pem" "$pki_dir/uz801-1.key" \
                 "${cfg.clientPkiExportDir}/"
           chmod 0644 "${cfg.clientPkiExportDir}/ca.pem" \
+                     "${cfg.clientPkiExportDir}/ca-pq.pem" \
                      "${cfg.clientPkiExportDir}/human-john.pem" \
                      "${cfg.clientPkiExportDir}/guest-cli.pem" \
                      "${cfg.clientPkiExportDir}/uz801-0.pem" \
