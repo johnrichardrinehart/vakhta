@@ -601,3 +601,103 @@ async fn heartbeat_reaps_expired_runner_releases_session_and_poll_times_out_clea
     assert_eq!(idle_status, StatusCode::OK);
     assert!(idle_body["work"].is_null());
 }
+
+#[tokio::test]
+async fn delete_session_removes_state_and_claim_refreshes_placeholder_description() {
+    let (_tmp, _cp, router) = build_test_router();
+
+    // Hostless creation uses the pool placeholder rather than "Active ... on unassigned".
+    let (create_status, created) =
+        send_json(&router, Method::POST, "/v1/sessions", Some(json!({}))).await;
+    assert_eq!(create_status, StatusCode::CREATED);
+    let sid = created["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    assert_eq!(
+        created["classification"]["description"],
+        "Queued in pool — waiting for runner"
+    );
+
+    // Register runner and trigger a claim via steer + poll.
+    let (reg_status, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-x",
+            "capabilities": ["pty", "psi"],
+            "lease_ttl_ms": 15000,
+            "max_concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::OK);
+
+    // Claim on demand via PTY open (no turn summary yet -> placeholder refreshes to runner-x).
+    let router_pty = router.clone();
+    let sid_pty = sid.clone();
+    let pty_task = tokio::spawn(async move {
+        send_json(
+            &router_pty,
+            Method::POST,
+            &format!("/v1/sessions/{sid_pty}/pty/open"),
+            Some(json!({ "argv": ["/bin/sh"], "rows": 24, "cols": 80 })),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (poll_status, poll_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "runner-x", "timeout_ms": 1000 })),
+    )
+    .await;
+    assert_eq!(poll_status, StatusCode::OK);
+    let op_id = poll_body["work"]["op_id"].as_str().expect("op_id");
+    let (res_status, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/v1/runners/pty-result/{op_id}"),
+        Some(json!({ "ok": true, "op": "pty_open", "pid": 42 })),
+    )
+    .await;
+    assert_eq!(res_status, StatusCode::OK);
+    let (pty_status, _) = pty_task.await.expect("pty join");
+    assert_eq!(pty_status, StatusCode::OK);
+
+    let (_, fetched) = send_json(&router, Method::GET, &format!("/v1/sessions/{sid}"), None).await;
+    let desc = fetched["classification"]["description"]
+        .as_str()
+        .expect("description");
+    assert!(
+        desc.contains("runner-x") && !desc.contains("unassigned"),
+        "expected placeholder to refresh to runner-x, got: {desc}"
+    );
+
+    // DELETE /v1/sessions/{id} removes the session and returns 404 on repeat.
+    let (del_status, del_body) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/v1/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK, "delete failed: {del_body}");
+    assert_eq!(del_body["deleted"], true);
+    assert_eq!(del_body["session_id"], sid);
+
+    let (missing_status, _) =
+        send_json(&router, Method::GET, &format!("/v1/sessions/{sid}"), None).await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    let (del_again, _) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/v1/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(del_again, StatusCode::NOT_FOUND);
+}

@@ -174,6 +174,43 @@ impl RunnerPool {
         true
     }
 
+    /// Remove all queued work, active session references, and inflight PTY waiters for `session_id`.
+    pub fn remove_session(&self, session_id: &SessionId) {
+        let mut guard = self.state.lock().expect("runner pool lock poisoned");
+        guard
+            .pending_steers
+            .retain(|steer| &steer.session_id != session_id);
+        for runner in guard.runners.values_mut() {
+            runner.active_sessions.remove(session_id);
+        }
+        let mut dead_op_ids = Vec::new();
+        guard.unassigned_pty_ops.retain(|op| {
+            if &op.session_id == session_id {
+                dead_op_ids.push(op.op_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for queue in guard.pending_pty_ops.values_mut() {
+            queue.retain(|op| {
+                if &op.session_id == session_id {
+                    dead_op_ids.push(op.op_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for op_id in dead_op_ids {
+            if let Some(waiter) = guard.pty_waiters.remove(&op_id) {
+                let _ = waiter
+                    .tx
+                    .send(Err(format!("session {session_id} was deleted")));
+            }
+        }
+    }
+
     /// Return all registered runners with computed liveness at `now_ms`.
     #[must_use]
     pub fn list(&self, now_ms: u64) -> Vec<RunnerView> {

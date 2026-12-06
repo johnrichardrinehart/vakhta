@@ -627,7 +627,13 @@ impl ClassifierRegistry {
             .rev()
             .find(|s| !s.trim().is_empty())
             .map_or_else(
-                || format!("Active in {group}/{facet} on {}", signals.host_id),
+                || {
+                    if signals.host_id.is_unassigned() {
+                        "Queued in pool — waiting for runner".to_string()
+                    } else {
+                        format!("Ready on {} ({group}/{facet})", signals.host_id)
+                    }
+                },
                 |latest| truncate_chars(latest, 120),
             );
 
@@ -648,6 +654,38 @@ impl ClassifierRegistry {
                 updated_at_ms: signals.timestamp_ms,
             },
         )
+    }
+
+    /// Refresh a session's host signal after runner claim or pool release while preserving overrides.
+    pub fn update_host(
+        &mut self,
+        session_id: &SessionId,
+        host_id: HostId,
+        timestamp_ms: u64,
+    ) -> SessionClassification {
+        let mut signals = self
+            .session_signals
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| ClassificationSignals {
+                session_id: session_id.clone(),
+                host_id: host_id.clone(),
+                repo_locator: None,
+                touched_paths: Vec::new(),
+                recent_summaries: Vec::new(),
+                turn_count: 0,
+                timestamp_ms,
+            });
+        signals.host_id = host_id;
+        signals.timestamp_ms = timestamp_ms;
+        self.classify_from_signals(&signals)
+    }
+
+    /// Remove all per-session classifier state when a session is deleted.
+    pub fn remove_session(&mut self, session_id: &SessionId) {
+        self.classifications.remove(session_id);
+        self.human_overrides.remove(session_id);
+        self.session_signals.remove(session_id);
     }
 
     /// Return the effective classification for `session_id`, or default tags.

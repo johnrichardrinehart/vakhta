@@ -658,6 +658,21 @@ impl PgProjectionStore {
         Ok(())
     }
 
+    /// Delete a session row and cascade-delete its turn digests, steering intents, and tags.
+    pub async fn delete_session(&self, session_id: &SessionId) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM sessions WHERE session_id = $1",
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
     /// Fetch a session with its ordered turn digests and applied steering IDs.
     pub async fn get_session(
         &self,

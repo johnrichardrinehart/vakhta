@@ -85,6 +85,16 @@ enum Commands {
     /// Create a new host-agnostic or pinned session on the control plane.
     New(NewSessionArgs),
 
+    /// Remove one or more sessions from the control plane and PostgreSQL projection.
+    Rm {
+        /// Session identifiers to delete.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Output raw JSON responses instead of plain confirmation lines.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List sessions grouped by classification group and facet.
     Sessions {
         /// Output raw JSON instead of grouped human-readable text.
@@ -1687,6 +1697,27 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 run_attach(&client, created_id, false, 0, "operator", &auth_headers).await?;
             }
         }
+        Commands::Rm { ids, json: as_json } => {
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::DELETE,
+                    &format!("/v1/sessions/{id}"),
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    results.push(val);
+                } else {
+                    println!("Removed {id}");
+                }
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+        }
         Commands::Sessions { json: as_json } => {
             let val = send_json_request_with_headers(
                 &client,
@@ -2464,6 +2495,16 @@ mod tests {
                 ..
             }
         ));
+
+        let cli = Cli::try_parse_from(["vakhta", "rm", "sess-a", "sess-b", "--json"])
+            .expect("rm multiple");
+        match cli.command {
+            Commands::Rm { ids, json } => {
+                assert_eq!(ids, vec!["sess-a".to_string(), "sess-b".to_string()]);
+                assert!(json);
+            }
+            other => panic!("expected Rm, got {other:?}"),
+        }
 
         let cli = Cli::try_parse_from(["vakhta", "new"]).expect("new bare");
         assert!(matches!(

@@ -333,6 +333,11 @@ impl ControlPlane {
                 if let Some(session) = guard.sessions.get_mut(&sid) {
                     if let Ok(delta) = session.release_to_pool("runner_lease_expired", now) {
                         let snapshot_session = session.clone();
+                        let updated_cls = guard.classifier.update_host(
+                            &sid,
+                            snapshot_session.host_id.clone(),
+                            now,
+                        );
                         let embedding = guard
                             .memory
                             .session_profiles
@@ -340,11 +345,14 @@ impl ControlPlane {
                             .map(|p| p.embedding.clone())
                             .unwrap_or_default();
                         ids.push(sid);
-                        updates.push(ReleasedSessionUpdate {
-                            delta,
-                            session: snapshot_session,
-                            embedding,
-                        });
+                        updates.push((
+                            ReleasedSessionUpdate {
+                                delta,
+                                session: snapshot_session,
+                                embedding,
+                            },
+                            updated_cls,
+                        ));
                     }
                 }
             }
@@ -354,11 +362,14 @@ impl ControlPlane {
             (ids, updates)
         };
 
-        for update in &released_updates {
+        for (update, updated_cls) in &released_updates {
             self.publish_delta(&update.delta);
             if let Some(ref pg) = self.pg {
                 let _ = pg.upsert_session(&update.session, &update.embedding).await;
                 let _ = pg.append_turn_digest(&update.delta, None).await;
+                let _ = pg
+                    .upsert_classifier_tags(&update.session.session_id, updated_cls)
+                    .await;
             }
         }
         if !released_updates.is_empty() {
@@ -382,26 +393,34 @@ impl ControlPlane {
             let Some(claimed) = claimed else {
                 return Ok(None);
             };
-            let emb = if let Some(ref session) = claimed.claimed_session {
+            let (emb, updated_cls) = if let Some(ref session) = claimed.claimed_session {
+                let cls =
+                    guard
+                        .classifier
+                        .update_host(&session.session_id, session.host_id.clone(), now);
                 self.persist_locked(&mut guard)?;
-                guard
+                let emb = guard
                     .memory
                     .session_profiles
                     .get(&session.session_id)
                     .map(|p| p.embedding.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (emb, Some(cls))
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
-            (claimed, emb)
+            (claimed, emb, updated_cls)
         };
 
-        let (claimed, emb) = claimed;
+        let (claimed, emb, updated_cls) = claimed;
         if let Some(ref delta) = claimed.claim_delta {
             self.publish_delta(delta);
             if let Some(ref pg) = self.pg {
                 if let Some(ref session) = claimed.claimed_session {
                     let _ = pg.upsert_session(session, &emb).await;
+                    if let Some(ref cls) = updated_cls {
+                        let _ = pg.upsert_classifier_tags(&session.session_id, cls).await;
+                    }
                 }
                 let _ = pg.append_turn_digest(delta, None).await;
             }
@@ -496,7 +515,7 @@ impl ControlPlane {
 pub fn build_router(state: Arc<ControlPlane>) -> Router {
     let v1_routes = Router::new()
         .route("/v1/sessions", post(create_session).get(list_sessions))
-        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/deltas", post(append_delta))
         .route("/v1/sessions/{id}/steer", post(steer_session))
         .route("/v1/sessions/{id}/migrate", post(migrate_session))
@@ -1037,6 +1056,49 @@ async fn get_session(
         session,
         classification,
         has_human_overrides,
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DeleteSessionResp {
+    deleted: bool,
+    session_id: String,
+}
+
+async fn delete_session(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteSessionResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
+    let sid = SessionId::new(id.clone());
+    {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        if guard.sessions.remove(&sid).is_none() {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("session {sid} not found"),
+            ));
+        }
+        guard.classifier.remove_session(&sid);
+        guard.memory.session_profiles.remove(&sid);
+        cp.persist_locked(&mut guard)?;
+    }
+    cp.streams.write().expect("lock poisoned").remove(&sid);
+    cp.runner_pool.remove_session(&sid);
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.delete_session(&sid).await;
+    }
+    Ok(Json(DeleteSessionResp {
+        deleted: true,
+        session_id: id,
     }))
 }
 
