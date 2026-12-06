@@ -7,10 +7,15 @@ publish.workspace = true
 
 [dependencies]
 vakhta-core = { path = "../vakhta-core" }
+hmac.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true

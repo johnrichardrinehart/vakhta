@@ -23,6 +23,14 @@ pub enum StorageError {
     BackendUnavailable { backend: String, message: String },
     #[error("invalid digest format: {0}")]
     InvalidDigest(String),
+    #[error("invalid embedding dimension {len}; maximum supported is {max}")]
+    InvalidEmbeddingDimension { len: usize, max: usize },
+    #[error("storage conflict: {0}")]
+    Conflict(String),
+    #[error("database error: {0}")]
+    Database(String),
+    #[error("HTTP storage error: {0}")]
+    Http(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
@@ -54,7 +62,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn validate_digest(digest: &str) -> Result<(), StorageError> {
+pub(crate) fn validate_digest(digest: &str) -> Result<(), StorageError> {
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(StorageError::InvalidDigest(digest.to_string()));
     }
@@ -74,6 +82,9 @@ pub trait ObjectStore: Send + Sync {
 
     /// Delete `digest` from this backend. Missing objects succeed idempotently.
     fn delete_object(&self, digest: &str) -> Result<bool, StorageError>;
+
+    /// Return true if `digest` exists in this backend.
+    fn exists(&self, digest: &str) -> Result<bool, StorageError>;
 }
 
 /// Deterministic in-memory `ObjectStore` with toggleable outage simulation.
@@ -139,6 +150,13 @@ impl ObjectStore for MemoryObjectStore {
         let mut guard = self.objects.write().expect("lock poisoned");
         Ok(guard.remove(digest).is_some())
     }
+
+    fn exists(&self, digest: &str) -> Result<bool, StorageError> {
+        self.ensure_available()?;
+        validate_digest(digest)?;
+        let guard = self.objects.read().expect("lock poisoned");
+        Ok(guard.contains_key(digest))
+    }
 }
 
 /// Content-addressed local filesystem `ObjectStore` using atomic temp-file writes.
@@ -198,6 +216,11 @@ impl ObjectStore for FsObjectStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(StorageError::Io(err)),
         }
+    }
+
+    fn exists(&self, digest: &str) -> Result<bool, StorageError> {
+        let path = self.object_path(digest)?;
+        Ok(path.is_file())
     }
 }
 

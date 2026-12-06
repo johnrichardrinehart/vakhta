@@ -1,0 +1,2260 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::{Client, Config, NoTls, Row};
+use vakhta_core::broker::{
+    ApprovalRequest, ApprovalStatus, AuditEntry, Capability, TrustMode, TrustPolicy, TrustScope,
+};
+use vakhta_core::classifier::{CorrectionExample, HumanOverrides, SessionClassification};
+use vakhta_core::memory::{
+    EvidenceEntry, EvidenceKey, FeedbackDimension, FeedbackKind, MemoryNote, MemoryQuery, NoteId,
+    Opinion, Provenance, QuarantineStatus, RankedMemory, ReputationEvent, ReputationEventKey,
+    Scope, Tombstone, TombstoneReason, cosine_similarity_unit, decay_evidence,
+};
+use vakhta_core::session::{
+    DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SessionStatus, SteeringIntent,
+};
+
+use crate::cas::StorageError;
+use crate::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF};
+
+/// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
+pub const EMBEDDING_DIM: usize = 384;
+
+/// Default half-life (7 days) for Subjective Logic evidence decay in Postgres queries.
+pub const DEFAULT_HALF_LIFE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Tunable parameters for two-branch Hybrid Weighted Reciprocal Rank Fusion (RRF).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HybridRrfConfig {
+    /// RRF smoothing constant (`60.0` by default).
+    pub k: f64,
+    /// Weight applied to the full-text `tsvector` branch (`1.2` by default).
+    pub w_fts: f64,
+    /// Weight applied to the `pgvector` HNSW branch (`1.0` by default).
+    pub w_vec: f64,
+    /// Per-branch candidate cap before `FULL OUTER JOIN` fusion (`100` by default).
+    pub candidate_limit: i64,
+    /// Evidence decay half-life in milliseconds for Subjective Logic scoring.
+    pub half_life_ms: u64,
+}
+
+impl Default for HybridRrfConfig {
+    fn default() -> Self {
+        Self {
+            k: 60.0,
+            w_fts: 1.2,
+            w_vec: 1.0,
+            candidate_limit: 100,
+            half_life_ms: DEFAULT_HALF_LIFE_MS,
+        }
+    }
+}
+
+/// Ranked turn digest hit returned by PostgreSQL full-text search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnDigestSearchHit {
+    pub delta: SemanticDelta,
+    pub rank: f64,
+}
+
+/// Encode a dense `f32` embedding as a pgvector `halfvec(384)` text literal.
+///
+/// Vectors shorter than 384 dimensions are right-padded with zeros, which preserves exact cosine
+/// distance while supporting compact test vectors alongside full 384-dimensional embeddings.
+pub fn encode_halfvec(embedding: &[f32]) -> Result<Option<String>, StorageError> {
+    if embedding.is_empty() {
+        return Ok(None);
+    }
+    if embedding.len() > EMBEDDING_DIM {
+        return Err(StorageError::InvalidEmbeddingDimension {
+            len: embedding.len(),
+            max: EMBEDDING_DIM,
+        });
+    }
+    let mut out = String::with_capacity(EMBEDDING_DIM * 6);
+    out.push('[');
+    for idx in 0..EMBEDDING_DIM {
+        if idx > 0 {
+            out.push(',');
+        }
+        let val = embedding.get(idx).copied().unwrap_or(0.0);
+        if !val.is_finite() {
+            return Err(StorageError::Database(format!(
+                "non-finite embedding value at index {idx}"
+            )));
+        }
+        let _ = write!(out, "{val}");
+    }
+    out.push(']');
+    Ok(Some(out))
+}
+
+fn pg_err(err: tokio_postgres::Error) -> StorageError {
+    StorageError::Database(err.to_string())
+}
+
+fn to_i64(val: u64) -> Result<i64, StorageError> {
+    i64::try_from(val).map_err(|_| StorageError::Database(format!("integer overflow: {val}")))
+}
+
+fn to_u64(val: i64) -> Result<u64, StorageError> {
+    u64::try_from(val)
+        .map_err(|_| StorageError::Database(format!("negative unsigned value: {val}")))
+}
+
+fn session_status_str(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Active => "active",
+        SessionStatus::Idle => "idle",
+        SessionStatus::Migrating => "migrating",
+        SessionStatus::Suspended => "suspended",
+        SessionStatus::Terminated => "terminated",
+        SessionStatus::Failed => "failed",
+    }
+}
+
+fn parse_session_status(raw: &str) -> Result<SessionStatus, StorageError> {
+    match raw {
+        "active" => Ok(SessionStatus::Active),
+        "idle" => Ok(SessionStatus::Idle),
+        "migrating" => Ok(SessionStatus::Migrating),
+        "suspended" => Ok(SessionStatus::Suspended),
+        "terminated" => Ok(SessionStatus::Terminated),
+        "failed" => Ok(SessionStatus::Failed),
+        other => Err(StorageError::Database(format!(
+            "unknown session status: {other}"
+        ))),
+    }
+}
+
+fn delta_kind_str(kind: DeltaKind) -> &'static str {
+    match kind {
+        DeltaKind::TurnDigest => "turn_digest",
+        DeltaKind::ToolCall => "tool_call",
+        DeltaKind::ToolResult => "tool_result",
+        DeltaKind::SteeringApplied => "steering_applied",
+        DeltaKind::StatusChanged => "status_changed",
+        DeltaKind::Migrated => "migrated",
+        DeltaKind::ArtifactStored => "artifact_stored",
+    }
+}
+
+fn parse_delta_kind(raw: &str) -> Result<DeltaKind, StorageError> {
+    match raw {
+        "turn_digest" => Ok(DeltaKind::TurnDigest),
+        "tool_call" => Ok(DeltaKind::ToolCall),
+        "tool_result" => Ok(DeltaKind::ToolResult),
+        "steering_applied" => Ok(DeltaKind::SteeringApplied),
+        "status_changed" => Ok(DeltaKind::StatusChanged),
+        "migrated" => Ok(DeltaKind::Migrated),
+        "artifact_stored" => Ok(DeltaKind::ArtifactStored),
+        other => Err(StorageError::Database(format!(
+            "unknown delta kind: {other}"
+        ))),
+    }
+}
+
+fn scope_parts(scope: &Scope) -> (&'static str, Option<&str>) {
+    match scope {
+        Scope::Global => ("global", None),
+        Scope::Project(target) => ("project", Some(target.as_str())),
+        Scope::TaskGroup(target) => ("task_group", Some(target.as_str())),
+    }
+}
+
+fn parse_scope(kind: &str, target: Option<String>) -> Result<Scope, StorageError> {
+    match kind {
+        "global" => Ok(Scope::Global),
+        "project" => Ok(Scope::Project(target.unwrap_or_default())),
+        "task_group" => Ok(Scope::TaskGroup(target.unwrap_or_default())),
+        other => Err(StorageError::Database(format!(
+            "unknown memory scope kind: {other}"
+        ))),
+    }
+}
+
+fn provenance_str(prov: Provenance) -> &'static str {
+    match prov {
+        Provenance::HumanAuthored => "human_authored",
+        Provenance::VerifiedTool => "verified_tool",
+        Provenance::TrustedAgent => "trusted_agent",
+        Provenance::UntrustedSource => "untrusted_source",
+    }
+}
+
+fn parse_provenance(raw: &str) -> Result<Provenance, StorageError> {
+    match raw {
+        "human_authored" => Ok(Provenance::HumanAuthored),
+        "verified_tool" => Ok(Provenance::VerifiedTool),
+        "trusted_agent" => Ok(Provenance::TrustedAgent),
+        "untrusted_source" => Ok(Provenance::UntrustedSource),
+        other => Err(StorageError::Database(format!(
+            "unknown memory provenance: {other}"
+        ))),
+    }
+}
+
+fn quarantine_str(status: QuarantineStatus) -> &'static str {
+    match status {
+        QuarantineStatus::Clear => "clear",
+        QuarantineStatus::Quarantined => "quarantined",
+        QuarantineStatus::Tombstoned => "tombstoned",
+    }
+}
+
+fn parse_quarantine(raw: &str) -> Result<QuarantineStatus, StorageError> {
+    match raw {
+        "clear" => Ok(QuarantineStatus::Clear),
+        "quarantined" => Ok(QuarantineStatus::Quarantined),
+        "tombstoned" => Ok(QuarantineStatus::Tombstoned),
+        other => Err(StorageError::Database(format!(
+            "unknown quarantine status: {other}"
+        ))),
+    }
+}
+
+fn tombstone_reason_str(reason: TombstoneReason) -> &'static str {
+    match reason {
+        TombstoneReason::Retracted => "retracted",
+        TombstoneReason::AdminDangerous => "admin_dangerous",
+    }
+}
+
+fn feedback_kind_str(kind: FeedbackKind) -> &'static str {
+    match kind {
+        FeedbackKind::Useful => "useful",
+        FeedbackKind::Unhelpful => "unhelpful",
+        FeedbackKind::VerifiedSafe => "verified_safe",
+        FeedbackKind::Dangerous => "dangerous",
+    }
+}
+
+fn parse_feedback_kind(raw: &str) -> Result<FeedbackKind, StorageError> {
+    match raw {
+        "useful" => Ok(FeedbackKind::Useful),
+        "unhelpful" => Ok(FeedbackKind::Unhelpful),
+        "verified_safe" => Ok(FeedbackKind::VerifiedSafe),
+        "dangerous" => Ok(FeedbackKind::Dangerous),
+        other => Err(StorageError::Database(format!(
+            "unknown feedback kind: {other}"
+        ))),
+    }
+}
+
+fn trust_mode_str(mode: TrustMode) -> &'static str {
+    match mode {
+        TrustMode::Trusted => "trusted",
+        TrustMode::Untrusted => "untrusted",
+    }
+}
+
+fn parse_trust_mode(raw: &str) -> Result<TrustMode, StorageError> {
+    match raw {
+        "trusted" => Ok(TrustMode::Trusted),
+        "untrusted" => Ok(TrustMode::Untrusted),
+        other => Err(StorageError::Database(format!(
+            "unknown trust mode: {other}"
+        ))),
+    }
+}
+
+fn trust_scope_parts(scope: &TrustScope) -> (&'static str, String) {
+    match scope {
+        TrustScope::Global => ("global", String::new()),
+        TrustScope::Host(host) => ("host", host.as_str().to_string()),
+        TrustScope::Session(sess) => ("session", sess.as_str().to_string()),
+    }
+}
+
+fn capability_str(cap: Capability) -> &'static str {
+    match cap {
+        Capability::GitRead => "git_read",
+        Capability::GitPush => "git_push",
+        Capability::ProvisionCompute => "provision_compute",
+        Capability::NixBuild => "nix_build",
+        Capability::LlmCompletion => "llm_completion",
+        Capability::DbQuery => "db_query",
+        Capability::CertSign => "cert_sign",
+        Capability::EphemeralLeaseFallback => "ephemeral_lease_fallback",
+    }
+}
+
+fn parse_capability(raw: &str) -> Result<Capability, StorageError> {
+    match raw {
+        "git_read" => Ok(Capability::GitRead),
+        "git_push" => Ok(Capability::GitPush),
+        "provision_compute" => Ok(Capability::ProvisionCompute),
+        "nix_build" => Ok(Capability::NixBuild),
+        "llm_completion" => Ok(Capability::LlmCompletion),
+        "db_query" => Ok(Capability::DbQuery),
+        "cert_sign" => Ok(Capability::CertSign),
+        "ephemeral_lease_fallback" => Ok(Capability::EphemeralLeaseFallback),
+        other => Err(StorageError::Database(format!(
+            "unknown capability: {other}"
+        ))),
+    }
+}
+
+const HYBRID_RRF_CLEAR_SQL: &str = r#"
+WITH
+  fts_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      ts_rank_cd(
+        m.search_tsv,
+        websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1)
+      ) AS fts_rank
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status = 'clear'
+      AND m.valid_from_ms <= $3
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $3)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $4 AND m.scope_target = $5))
+      AND m.search_tsv @@ (websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1))
+    ORDER BY fts_rank DESC, m.hlc_ms DESC, m.seq DESC
+    LIMIT $6
+  ),
+  fts AS (
+    SELECT hlc_ms, session_id, seq, ROW_NUMBER() OVER () AS r
+    FROM fts_raw
+  ),
+  vec_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      (1.0 - (m.embedding_vec <=> $2::text::halfvec(384)))::double precision AS vec_sim
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status = 'clear'
+      AND m.embedding_vec IS NOT NULL
+      AND m.valid_from_ms <= $3
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $3)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $4 AND m.scope_target = $5))
+    ORDER BY m.embedding_vec <=> $2::text::halfvec(384) ASC
+    LIMIT $6
+  ),
+  vec AS (
+    SELECT hlc_ms, session_id, seq, vec_sim, ROW_NUMBER() OVER () AS r
+    FROM vec_raw
+  ),
+  fused AS (
+    SELECT
+      COALESCE(fts.hlc_ms, vec.hlc_ms) AS hlc_ms,
+      COALESCE(fts.session_id, vec.session_id) AS session_id,
+      COALESCE(fts.seq, vec.seq) AS seq,
+      (COALESCE($7::double precision / ($9::double precision + fts.r::double precision), 0.0)
+       + COALESCE($8::double precision / ($9::double precision + vec.r::double precision), 0.0)) AS rrf_score,
+      vec.vec_sim
+    FROM fts
+    FULL OUTER JOIN vec
+      ON fts.hlc_ms = vec.hlc_ms
+     AND fts.session_id = vec.session_id
+     AND fts.seq = vec.seq
+  )
+SELECT
+  m.hlc_ms, m.session_id, m.seq, m.author_session,
+  m.scope_kind, m.scope_target, m.provenance, m.content,
+  m.embedding, m.valid_from_ms, m.valid_until_ms,
+  m.supersedes_hlc_ms, m.supersedes_session_id, m.supersedes_seq,
+  m.summary_block_id, m.cas_digest, m.quarantine_status,
+  fused.rrf_score,
+  fused.vec_sim
+FROM fused
+JOIN memory_notes m
+  ON m.hlc_ms = fused.hlc_ms
+ AND m.session_id = fused.session_id
+ AND m.seq = fused.seq
+WHERE NOT EXISTS (
+  SELECT 1 FROM memory_notes s
+  WHERE s.tombstone_reason IS NULL
+    AND s.quarantine_status = 'clear'
+    AND s.supersedes_hlc_ms = m.hlc_ms
+    AND s.supersedes_session_id = m.session_id
+    AND s.supersedes_seq = m.seq
+)
+ORDER BY fused.rrf_score DESC
+"#;
+
+const HYBRID_RRF_INCLUDE_QUARANTINED_SQL: &str = r#"
+WITH
+  fts_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      ts_rank_cd(
+        m.search_tsv,
+        websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1)
+      ) AS fts_rank
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status <> 'tombstoned'
+      AND m.valid_from_ms <= $3
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $3)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $4 AND m.scope_target = $5))
+      AND m.search_tsv @@ (websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1))
+    ORDER BY fts_rank DESC, m.hlc_ms DESC, m.seq DESC
+    LIMIT $6
+  ),
+  fts AS (
+    SELECT hlc_ms, session_id, seq, ROW_NUMBER() OVER () AS r
+    FROM fts_raw
+  ),
+  vec_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      (1.0 - (m.embedding_vec <=> $2::text::halfvec(384)))::double precision AS vec_sim
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status <> 'tombstoned'
+      AND m.embedding_vec IS NOT NULL
+      AND m.valid_from_ms <= $3
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $3)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $4 AND m.scope_target = $5))
+    ORDER BY m.embedding_vec <=> $2::text::halfvec(384) ASC
+    LIMIT $6
+  ),
+  vec AS (
+    SELECT hlc_ms, session_id, seq, vec_sim, ROW_NUMBER() OVER () AS r
+    FROM vec_raw
+  ),
+  fused AS (
+    SELECT
+      COALESCE(fts.hlc_ms, vec.hlc_ms) AS hlc_ms,
+      COALESCE(fts.session_id, vec.session_id) AS session_id,
+      COALESCE(fts.seq, vec.seq) AS seq,
+      (COALESCE($7::double precision / ($9::double precision + fts.r::double precision), 0.0)
+       + COALESCE($8::double precision / ($9::double precision + vec.r::double precision), 0.0)) AS rrf_score,
+      vec.vec_sim
+    FROM fts
+    FULL OUTER JOIN vec
+      ON fts.hlc_ms = vec.hlc_ms
+     AND fts.session_id = vec.session_id
+     AND fts.seq = vec.seq
+  )
+SELECT
+  m.hlc_ms, m.session_id, m.seq, m.author_session,
+  m.scope_kind, m.scope_target, m.provenance, m.content,
+  m.embedding, m.valid_from_ms, m.valid_until_ms,
+  m.supersedes_hlc_ms, m.supersedes_session_id, m.supersedes_seq,
+  m.summary_block_id, m.cas_digest, m.quarantine_status,
+  fused.rrf_score,
+  fused.vec_sim
+FROM fused
+JOIN memory_notes m
+  ON m.hlc_ms = fused.hlc_ms
+ AND m.session_id = fused.session_id
+ AND m.seq = fused.seq
+WHERE NOT EXISTS (
+  SELECT 1 FROM memory_notes s
+  WHERE s.tombstone_reason IS NULL
+    AND s.quarantine_status = 'clear'
+    AND s.supersedes_hlc_ms = m.hlc_ms
+    AND s.supersedes_session_id = m.session_id
+    AND s.supersedes_seq = m.seq
+)
+ORDER BY fused.rrf_score DESC
+"#;
+
+const FTS_ONLY_CLEAR_SQL: &str = r#"
+WITH
+  fts_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      ts_rank_cd(
+        m.search_tsv,
+        websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1)
+      ) AS fts_rank
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status = 'clear'
+      AND m.valid_from_ms <= $2
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $2)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $3 AND m.scope_target = $4))
+      AND m.search_tsv @@ (websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1))
+    ORDER BY fts_rank DESC, m.hlc_ms DESC, m.seq DESC
+    LIMIT $5
+  ),
+  fts AS (
+    SELECT hlc_ms, session_id, seq, ROW_NUMBER() OVER () AS r
+    FROM fts_raw
+  )
+SELECT
+  m.hlc_ms, m.session_id, m.seq, m.author_session,
+  m.scope_kind, m.scope_target, m.provenance, m.content,
+  m.embedding, m.valid_from_ms, m.valid_until_ms,
+  m.supersedes_hlc_ms, m.supersedes_session_id, m.supersedes_seq,
+  m.summary_block_id, m.cas_digest, m.quarantine_status,
+  ($6::double precision / ($7::double precision + fts.r::double precision)) AS rrf_score,
+  NULL::double precision AS vec_sim
+FROM fts
+JOIN memory_notes m
+  ON m.hlc_ms = fts.hlc_ms
+ AND m.session_id = fts.session_id
+ AND m.seq = fts.seq
+WHERE NOT EXISTS (
+  SELECT 1 FROM memory_notes s
+  WHERE s.tombstone_reason IS NULL
+    AND s.quarantine_status = 'clear'
+    AND s.supersedes_hlc_ms = m.hlc_ms
+    AND s.supersedes_session_id = m.session_id
+    AND s.supersedes_seq = m.seq
+)
+ORDER BY rrf_score DESC
+"#;
+
+const VEC_ONLY_CLEAR_SQL: &str = r#"
+WITH
+  vec_raw AS (
+    SELECT
+      m.hlc_ms,
+      m.session_id,
+      m.seq,
+      (1.0 - (m.embedding_vec <=> $1::text::halfvec(384)))::double precision AS vec_sim
+    FROM memory_notes m
+    WHERE m.tombstone_reason IS NULL
+      AND m.quarantine_status = 'clear'
+      AND m.embedding_vec IS NOT NULL
+      AND m.valid_from_ms <= $2
+      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $2)
+      AND (m.scope_kind = 'global' OR (m.scope_kind = $3 AND m.scope_target = $4))
+    ORDER BY m.embedding_vec <=> $1::text::halfvec(384) ASC
+    LIMIT $5
+  ),
+  vec AS (
+    SELECT hlc_ms, session_id, seq, vec_sim, ROW_NUMBER() OVER () AS r
+    FROM vec_raw
+  )
+SELECT
+  m.hlc_ms, m.session_id, m.seq, m.author_session,
+  m.scope_kind, m.scope_target, m.provenance, m.content,
+  m.embedding, m.valid_from_ms, m.valid_until_ms,
+  m.supersedes_hlc_ms, m.supersedes_session_id, m.supersedes_seq,
+  m.summary_block_id, m.cas_digest, m.quarantine_status,
+  ($6::double precision / ($7::double precision + vec.r::double precision)) AS rrf_score,
+  vec.vec_sim
+FROM vec
+JOIN memory_notes m
+  ON m.hlc_ms = vec.hlc_ms
+ AND m.session_id = vec.session_id
+ AND m.seq = vec.seq
+WHERE NOT EXISTS (
+  SELECT 1 FROM memory_notes s
+  WHERE s.tombstone_reason IS NULL
+    AND s.quarantine_status = 'clear'
+    AND s.supersedes_hlc_ms = m.hlc_ms
+    AND s.supersedes_session_id = m.session_id
+    AND s.supersedes_seq = m.seq
+)
+ORDER BY rrf_score DESC
+"#;
+
+/// Authoritative PostgreSQL projection store supporting sessions, FTS turn digests, CRDT memory
+/// with Hybrid Weighted RRF (`tsvector` + `pgvector` `halfvec(384)` HNSW), classifier records,
+/// and capability broker persistence.
+#[derive(Clone)]
+pub struct PgProjectionStore {
+    client: Arc<Mutex<Client>>,
+}
+
+impl std::fmt::Debug for PgProjectionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgProjectionStore").finish_non_exhaustive()
+    }
+}
+
+impl PgProjectionStore {
+    /// Connect to PostgreSQL using a libpq DSN (`postgres://...` or `host=/tmp/... user=...`).
+    pub async fn connect(dsn: &str) -> Result<Self, StorageError> {
+        let cfg = Config::from_str(dsn).map_err(pg_err)?;
+        let (client, connection) = cfg.connect(NoTls).await.map_err(pg_err)?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(Self {
+            client: Arc::new(Mutex::new(client)),
+        })
+    }
+
+    /// Lock the underlying `tokio_postgres::Client` for advanced diagnostics.
+    pub async fn client(&self) -> MutexGuard<'_, Client> {
+        self.client.lock().await
+    }
+
+    /// Run idempotent initial schema and hybrid RRF (`pgvector`) migrations.
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        let client = self.client.lock().await;
+        client
+            .batch_execute(MIGRATION_001_INIT)
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_002_HYBRID_RRF)
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Insert or update a session row and its semantic affinity embedding.
+    pub async fn upsert_session(
+        &self,
+        session: &SessionState,
+        embedding: &[f32],
+    ) -> Result<(), StorageError> {
+        let emb_json = serde_json::to_value(embedding)?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO sessions (
+                    session_id, host_id, epoch, status, next_seq,
+                    checkpoint_cas_digest, embedding, created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    host_id = EXCLUDED.host_id,
+                    epoch = EXCLUDED.epoch,
+                    status = EXCLUDED.status,
+                    next_seq = EXCLUDED.next_seq,
+                    checkpoint_cas_digest = EXCLUDED.checkpoint_cas_digest,
+                    embedding = CASE
+                        WHEN jsonb_array_length(EXCLUDED.embedding) > 0 THEN EXCLUDED.embedding
+                        ELSE sessions.embedding
+                    END,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &session.session_id.as_str(),
+                    &session.host_id.as_str(),
+                    &to_i64(session.epoch.value())?,
+                    &session_status_str(session.status),
+                    &to_i64(session.next_seq)?,
+                    &session.checkpoint_cas_digest,
+                    &emb_json,
+                    &to_i64(session.created_at_ms)?,
+                    &to_i64(session.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Fetch a session with its ordered turn digests and applied steering IDs.
+    pub async fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionState>, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                SELECT session_id, host_id, epoch, status, next_seq,
+                       checkpoint_cas_digest, created_at_ms, updated_at_ms
+                FROM sessions
+                WHERE session_id = $1
+                "#,
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut state = row_to_session(&row)?;
+
+        let delta_rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT session_id, epoch, seq, timestamp_ms, kind, summary, cas_digest, payload
+                FROM session_turn_digests
+                WHERE session_id = $1
+                ORDER BY seq ASC
+                "#,
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        for drow in &delta_rows {
+            state.deltas.push(row_to_delta(drow)?);
+        }
+
+        let steer_rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                "SELECT request_id FROM steering_intents WHERE session_id = $1",
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        for srow in steer_rows {
+            let req_id: String = srow.get(0);
+            state.applied_steering_ids.insert(req_id);
+        }
+
+        Ok(Some(state))
+    }
+
+    /// List all sessions ordered by session identifier.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionState>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT session_id, host_id, epoch, status, next_seq,
+                       checkpoint_cas_digest, created_at_ms, updated_at_ms
+                FROM sessions
+                ORDER BY session_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            sessions.push(row_to_session(row)?);
+        }
+        Ok(sessions)
+    }
+
+    /// Atomically advance a session's fencing epoch and transfer host ownership.
+    ///
+    /// Fails with `StorageError::Conflict` if `expected_epoch` does not match the current row.
+    pub async fn update_epoch_and_host(
+        &self,
+        session_id: &SessionId,
+        expected_epoch: Epoch,
+        new_host: &HostId,
+        checkpoint_cas_digest: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<Epoch, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                UPDATE sessions
+                SET epoch = epoch + 1,
+                    host_id = $3,
+                    status = 'active',
+                    checkpoint_cas_digest = COALESCE($4, checkpoint_cas_digest),
+                    updated_at_ms = $5
+                WHERE session_id = $1 AND epoch = $2
+                RETURNING epoch
+                "#,
+                &[
+                    &session_id.as_str(),
+                    &to_i64(expected_epoch.value())?,
+                    &new_host.as_str(),
+                    &checkpoint_cas_digest,
+                    &to_i64(updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        match row {
+            Some(r) => {
+                let next_epoch: i64 = r.get(0);
+                Ok(Epoch(to_u64(next_epoch)?))
+            }
+            None => Err(StorageError::Conflict(format!(
+                "session {} not found or stale epoch {}",
+                session_id,
+                expected_epoch.value()
+            ))),
+        }
+    }
+
+    /// Persist an idempotent steering intent record.
+    pub async fn record_steering_intent(
+        &self,
+        intent: &SteeringIntent,
+        applied_seq: Option<u64>,
+    ) -> Result<(), StorageError> {
+        let seq_i64 = applied_seq.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO steering_intents (
+                    request_id, session_id, prompt, requested_by, applied_seq, timestamp_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (request_id) DO NOTHING
+                "#,
+                &[
+                    &intent.request_id,
+                    &intent.session_id.as_str(),
+                    &intent.prompt,
+                    &intent.requested_by,
+                    &seq_i64,
+                    &to_i64(intent.timestamp_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Append a compact turn digest with optional `halfvec(384)` embedding.
+    pub async fn append_turn_digest(
+        &self,
+        delta: &SemanticDelta,
+        embedding: Option<&[f32]>,
+    ) -> Result<(), StorageError> {
+        let emb_json = embedding.map(serde_json::to_value).transpose()?;
+        let halfvec_lit = match embedding {
+            Some(vec) => encode_halfvec(vec)?,
+            None => None,
+        };
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO session_turn_digests (
+                    session_id, seq, epoch, kind, summary, cas_digest,
+                    payload, embedding, embedding_vec, timestamp_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::halfvec(384), $10)
+                ON CONFLICT (session_id, seq) DO UPDATE SET
+                    epoch = EXCLUDED.epoch,
+                    kind = EXCLUDED.kind,
+                    summary = EXCLUDED.summary,
+                    cas_digest = EXCLUDED.cas_digest,
+                    payload = EXCLUDED.payload,
+                    embedding = EXCLUDED.embedding,
+                    embedding_vec = EXCLUDED.embedding_vec,
+                    timestamp_ms = EXCLUDED.timestamp_ms
+                "#,
+                &[
+                    &delta.session_id.as_str(),
+                    &to_i64(delta.seq)?,
+                    &to_i64(delta.epoch.value())?,
+                    &delta_kind_str(delta.kind),
+                    &delta.summary,
+                    &delta.cas_digest,
+                    &delta.payload,
+                    &emb_json,
+                    &halfvec_lit,
+                    &to_i64(delta.timestamp_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Search turn digests using dual-config (`'simple'` weight A + `'english'` weight B) FTS.
+    pub async fn search_digests_fts(
+        &self,
+        query_text: &str,
+        session_id: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<TurnDigestSearchHit>, StorageError> {
+        if query_text.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sid = session_id.map(SessionId::as_str);
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT
+                    session_id, epoch, seq, timestamp_ms, kind, summary, cas_digest, payload,
+                    ts_rank_cd(
+                        search_tsv,
+                        websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1)
+                    )::double precision AS rank
+                FROM session_turn_digests
+                WHERE search_tsv @@ (
+                    websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1)
+                )
+                  AND ($2::text IS NULL OR session_id = $2)
+                ORDER BY rank DESC, timestamp_ms DESC, seq DESC
+                LIMIT $3
+                "#,
+                &[&query_text, &sid, &limit_i64],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut hits = Vec::with_capacity(rows.len());
+        for row in &rows {
+            hits.push(TurnDigestSearchHit {
+                delta: row_to_delta(row)?,
+                rank: row.get(8),
+            });
+        }
+        Ok(hits)
+    }
+
+    /// Insert or merge a CRDT shared-memory note, keeping `halfvec(384)` synced with scrub rules.
+    pub async fn upsert_memory_note(&self, note: &MemoryNote) -> Result<(), StorageError> {
+        let (scope_kind, scope_target) = scope_parts(&note.scope);
+        let scrubbed = note.tombstone.is_some() || note.quarantine == QuarantineStatus::Tombstoned;
+        let content = if scrubbed { "" } else { note.content.as_str() };
+        let emb_json = if scrubbed {
+            serde_json::json!([])
+        } else {
+            serde_json::to_value(&note.embedding)?
+        };
+        let halfvec_lit = if scrubbed {
+            None
+        } else {
+            encode_halfvec(&note.embedding)?
+        };
+        let cas_digest = if scrubbed {
+            None
+        } else {
+            note.cas_digest.as_deref()
+        };
+
+        let (sup_hlc, sup_sid, sup_seq) = match &note.supersedes {
+            Some(s) => (
+                Some(to_i64(s.hlc_ms)?),
+                Some(s.session_id.as_str()),
+                Some(to_i64(s.seq)?),
+            ),
+            None => (None, None, None),
+        };
+        let (tomb_reason, tomb_actor, tomb_at, tomb_note) = match &note.tombstone {
+            Some(t) => (
+                Some(tombstone_reason_str(t.reason)),
+                Some(t.actor.as_str()),
+                Some(to_i64(t.timestamp_ms)?),
+                t.note.as_deref(),
+            ),
+            None => (None, None, None, None),
+        };
+        let quarantine = if scrubbed {
+            QuarantineStatus::Tombstoned
+        } else {
+            note.quarantine
+        };
+
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO memory_notes (
+                    hlc_ms, session_id, seq, author_session, scope_kind, scope_target,
+                    provenance, content, embedding, embedding_vec, valid_from_ms, valid_until_ms,
+                    supersedes_hlc_ms, supersedes_session_id, supersedes_seq,
+                    summary_block_id, cas_digest, quarantine_status,
+                    tombstone_reason, tombstone_actor, tombstone_at_ms, tombstone_note
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10::text::halfvec(384), $11, $12,
+                    $13, $14, $15,
+                    $16, $17, $18,
+                    $19, $20, $21, $22
+                )
+                ON CONFLICT (hlc_ms, session_id, seq) DO UPDATE SET
+                    content = CASE
+                        WHEN memory_notes.tombstone_reason IS NOT NULL OR EXCLUDED.tombstone_reason IS NOT NULL THEN ''
+                        ELSE EXCLUDED.content
+                    END,
+                    embedding = CASE
+                        WHEN memory_notes.tombstone_reason IS NOT NULL OR EXCLUDED.tombstone_reason IS NOT NULL THEN '[]'::jsonb
+                        ELSE EXCLUDED.embedding
+                    END,
+                    embedding_vec = CASE
+                        WHEN memory_notes.tombstone_reason IS NOT NULL OR EXCLUDED.tombstone_reason IS NOT NULL THEN NULL
+                        ELSE EXCLUDED.embedding_vec
+                    END,
+                    cas_digest = CASE
+                        WHEN memory_notes.tombstone_reason IS NOT NULL OR EXCLUDED.tombstone_reason IS NOT NULL THEN NULL
+                        ELSE EXCLUDED.cas_digest
+                    END,
+                    valid_until_ms = LEAST(memory_notes.valid_until_ms, EXCLUDED.valid_until_ms),
+                    quarantine_status = CASE
+                        WHEN memory_notes.quarantine_status = 'tombstoned' OR EXCLUDED.quarantine_status = 'tombstoned' THEN 'tombstoned'
+                        WHEN memory_notes.quarantine_status = 'quarantined' OR EXCLUDED.quarantine_status = 'quarantined' THEN 'quarantined'
+                        ELSE 'clear'
+                    END,
+                    tombstone_reason = COALESCE(memory_notes.tombstone_reason, EXCLUDED.tombstone_reason),
+                    tombstone_actor = COALESCE(memory_notes.tombstone_actor, EXCLUDED.tombstone_actor),
+                    tombstone_at_ms = COALESCE(memory_notes.tombstone_at_ms, EXCLUDED.tombstone_at_ms),
+                    tombstone_note = COALESCE(memory_notes.tombstone_note, EXCLUDED.tombstone_note)
+                "#,
+                &[
+                    &to_i64(note.id.hlc_ms)?,
+                    &note.id.session_id.as_str(),
+                    &to_i64(note.id.seq)?,
+                    &note.author_session.as_str(),
+                    &scope_kind,
+                    &scope_target,
+                    &provenance_str(note.provenance),
+                    &content,
+                    &emb_json,
+                    &halfvec_lit,
+                    &to_i64(note.valid_from_ms)?,
+                    &note.valid_until_ms.map(to_i64).transpose()?,
+                    &sup_hlc,
+                    &sup_sid,
+                    &sup_seq,
+                    &note.summary_block_id.as_deref(),
+                    &cas_digest,
+                    &quarantine_str(quarantine),
+                    &tomb_reason,
+                    &tomb_actor,
+                    &tomb_at,
+                    &tomb_note,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Record immutable CRDT feedback evidence; a `Dangerous` report immediately quarantines the note.
+    pub async fn upsert_evidence(
+        &self,
+        key: &EvidenceKey,
+        entry: &EvidenceEntry,
+    ) -> Result<(), StorageError> {
+        let weight_i32 = i32::try_from(entry.weight_milli).map_err(|_| {
+            StorageError::Database(format!("weight overflow: {}", entry.weight_milli))
+        })?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO memory_evidence (
+                    note_hlc_ms, note_session_id, note_seq,
+                    rater_session, timestamp_ms, seq,
+                    kind, weight_milli, reason
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (note_hlc_ms, note_session_id, note_seq, rater_session, timestamp_ms, seq)
+                DO NOTHING
+                "#,
+                &[
+                    &to_i64(key.note_id.hlc_ms)?,
+                    &key.note_id.session_id.as_str(),
+                    &to_i64(key.note_id.seq)?,
+                    &key.rater_session.as_str(),
+                    &to_i64(key.timestamp_ms)?,
+                    &to_i64(key.seq)?,
+                    &feedback_kind_str(entry.kind),
+                    &weight_i32,
+                    &entry.reason.as_deref(),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        if entry.kind == FeedbackKind::Dangerous {
+            self.client
+                .lock()
+                .await
+                .execute(
+                    r#"
+                    UPDATE memory_notes
+                    SET quarantine_status = 'quarantined'
+                    WHERE hlc_ms = $1 AND session_id = $2 AND seq = $3
+                      AND quarantine_status = 'clear'
+                    "#,
+                    &[
+                        &to_i64(key.note_id.hlc_ms)?,
+                        &key.note_id.session_id.as_str(),
+                        &to_i64(key.note_id.seq)?,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    /// Record a session reputation adjustment event for Subjective Logic trust discounting.
+    pub async fn record_reputation_event(
+        &self,
+        key: &ReputationEventKey,
+        event: &ReputationEvent,
+    ) -> Result<(), StorageError> {
+        let pos_i32 = i32::try_from(event.positive_milli)
+            .map_err(|_| StorageError::Database("positive_milli overflow".to_string()))?;
+        let neg_i32 = i32::try_from(event.negative_milli)
+            .map_err(|_| StorageError::Database("negative_milli overflow".to_string()))?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO memory_reputation_events (
+                    session_id, timestamp_ms, seq, positive_milli, negative_milli, reason
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (session_id, timestamp_ms, seq) DO NOTHING
+                "#,
+                &[
+                    &key.session_id.as_str(),
+                    &to_i64(key.timestamp_ms)?,
+                    &to_i64(key.seq)?,
+                    &pos_i32,
+                    &neg_i32,
+                    &event.reason,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Hard-tombstone and scrub a memory note across text, JSONB, and `halfvec(384)` columns.
+    pub async fn tombstone_note(
+        &self,
+        note_id: &NoteId,
+        tombstone: &Tombstone,
+    ) -> Result<(), StorageError> {
+        let updated = self
+            .client
+            .lock()
+            .await
+            .execute(
+                r#"
+                UPDATE memory_notes
+                SET content = '',
+                    embedding = '[]'::jsonb,
+                    embedding_vec = NULL,
+                    cas_digest = NULL,
+                    quarantine_status = 'tombstoned',
+                    tombstone_reason = $4,
+                    tombstone_actor = $5,
+                    tombstone_at_ms = $6,
+                    tombstone_note = $7
+                WHERE hlc_ms = $1 AND session_id = $2 AND seq = $3
+                "#,
+                &[
+                    &to_i64(note_id.hlc_ms)?,
+                    &note_id.session_id.as_str(),
+                    &to_i64(note_id.seq)?,
+                    &tombstone_reason_str(tombstone.reason),
+                    &tombstone.actor,
+                    &to_i64(tombstone.timestamp_ms)?,
+                    &tombstone.note.as_deref(),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        if updated == 0 {
+            return Err(StorageError::NotFound(note_id.to_wire()));
+        }
+        Ok(())
+    }
+
+    /// Return the PostgreSQL `EXPLAIN` plan lines for the two-branch Hybrid Weighted RRF query.
+    ///
+    /// When `disable_seqscan` is true, sets `LOCAL enable_seqscan = off` inside the explain
+    /// transaction to verify index eligibility on small test tables.
+    pub async fn explain_hybrid_memory_query(
+        &self,
+        query: &MemoryQuery,
+        now_ms: u64,
+        rrf: &HybridRrfConfig,
+        disable_seqscan: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        let halfvec_lit = encode_halfvec(&query.query_embedding)?.ok_or_else(|| {
+            StorageError::Database("hybrid explain requires query_embedding".to_string())
+        })?;
+        let (scope_kind, scope_target) = scope_parts(&query.scope);
+        let now_i64 = to_i64(now_ms)?;
+        let base_sql = if query.include_quarantined {
+            HYBRID_RRF_INCLUDE_QUARANTINED_SQL
+        } else {
+            HYBRID_RRF_CLEAR_SQL
+        };
+        let explain_sql = format!("EXPLAIN {base_sql}");
+
+        let mut client = self.client.lock().await;
+        let tx = client.build_transaction().start().await.map_err(pg_err)?;
+        tx.batch_execute("SET LOCAL hnsw.iterative_scan = relaxed_order;")
+            .await
+            .map_err(pg_err)?;
+        if disable_seqscan {
+            tx.batch_execute("SET LOCAL enable_seqscan = off;")
+                .await
+                .map_err(pg_err)?;
+        }
+        let rows = tx
+            .query(
+                &explain_sql,
+                &[
+                    &query.query_text,
+                    &halfvec_lit,
+                    &now_i64,
+                    &scope_kind,
+                    &scope_target,
+                    &rrf.candidate_limit,
+                    &rrf.w_fts,
+                    &rrf.w_vec,
+                    &rrf.k,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
+        drop(client);
+
+        Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
+    /// Execute Hybrid Weighted RRF (`tsvector` + `pgvector` `halfvec(384)` partial HNSW) followed
+    /// by hard Subjective Logic safety gating and utility/affinity modulation.
+    pub async fn query_ranked_memory(
+        &self,
+        query: &MemoryQuery,
+        now_ms: u64,
+        rrf: &HybridRrfConfig,
+    ) -> Result<Vec<RankedMemory>, StorageError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let has_text = !query.query_text.trim().is_empty();
+        let halfvec_lit = encode_halfvec(&query.query_embedding)?;
+        let (scope_kind, scope_target) = scope_parts(&query.scope);
+        let now_i64 = to_i64(now_ms)?;
+
+        let rows = {
+            let mut client = self.client.lock().await;
+            let tx = client.build_transaction().start().await.map_err(pg_err)?;
+            tx.batch_execute("SET LOCAL hnsw.iterative_scan = relaxed_order;")
+                .await
+                .map_err(pg_err)?;
+
+            let rows = match (has_text, halfvec_lit) {
+                (true, Some(vec_lit)) => {
+                    let sql = if query.include_quarantined {
+                        HYBRID_RRF_INCLUDE_QUARANTINED_SQL
+                    } else {
+                        HYBRID_RRF_CLEAR_SQL
+                    };
+                    tx.query(
+                        sql,
+                        &[
+                            &query.query_text,
+                            &vec_lit,
+                            &now_i64,
+                            &scope_kind,
+                            &scope_target,
+                            &rrf.candidate_limit,
+                            &rrf.w_fts,
+                            &rrf.w_vec,
+                            &rrf.k,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                }
+                (true, None) => {
+                    let sql = if query.include_quarantined {
+                        FTS_ONLY_CLEAR_SQL.replace(
+                            "m.quarantine_status = 'clear'",
+                            "m.quarantine_status <> 'tombstoned'",
+                        )
+                    } else {
+                        FTS_ONLY_CLEAR_SQL.to_string()
+                    };
+                    tx.query(
+                        &sql,
+                        &[
+                            &query.query_text,
+                            &now_i64,
+                            &scope_kind,
+                            &scope_target,
+                            &rrf.candidate_limit,
+                            &rrf.w_fts,
+                            &rrf.k,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                }
+                (false, Some(vec_lit)) => {
+                    let sql = if query.include_quarantined {
+                        VEC_ONLY_CLEAR_SQL.replace(
+                            "m.quarantine_status = 'clear'",
+                            "m.quarantine_status <> 'tombstoned'",
+                        )
+                    } else {
+                        VEC_ONLY_CLEAR_SQL.to_string()
+                    };
+                    tx.query(
+                        &sql,
+                        &[
+                            &vec_lit,
+                            &now_i64,
+                            &scope_kind,
+                            &scope_target,
+                            &rrf.candidate_limit,
+                            &rrf.w_vec,
+                            &rrf.k,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                }
+                (false, None) => {
+                    let quarantine_clause = if query.include_quarantined {
+                        "m.quarantine_status <> 'tombstoned'"
+                    } else {
+                        "m.quarantine_status = 'clear'"
+                    };
+                    let sql = format!(
+                        r#"
+                    SELECT
+                      m.hlc_ms, m.session_id, m.seq, m.author_session,
+                      m.scope_kind, m.scope_target, m.provenance, m.content,
+                      m.embedding, m.valid_from_ms, m.valid_until_ms,
+                      m.supersedes_hlc_ms, m.supersedes_session_id, m.supersedes_seq,
+                      m.summary_block_id, m.cas_digest, m.quarantine_status,
+                      (1.0::double precision / ($5::double precision + 1.0)) AS rrf_score,
+                      NULL::double precision AS vec_sim
+                    FROM memory_notes m
+                    WHERE m.tombstone_reason IS NULL
+                      AND {quarantine_clause}
+                      AND m.valid_from_ms <= $1
+                      AND (m.valid_until_ms IS NULL OR m.valid_until_ms > $1)
+                      AND (m.scope_kind = 'global' OR (m.scope_kind = $2 AND m.scope_target = $3))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM memory_notes s
+                        WHERE s.tombstone_reason IS NULL
+                          AND s.quarantine_status = 'clear'
+                          AND s.supersedes_hlc_ms = m.hlc_ms
+                          AND s.supersedes_session_id = m.session_id
+                          AND s.supersedes_seq = m.seq
+                      )
+                    ORDER BY m.hlc_ms DESC, m.seq DESC
+                    LIMIT $4
+                    "#
+                    );
+                    tx.query(
+                        &sql,
+                        &[
+                            &now_i64,
+                            &scope_kind,
+                            &scope_target,
+                            &rrf.candidate_limit,
+                            &rrf.k,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                }
+            };
+
+            tx.commit().await.map_err(pg_err)?;
+            rows
+        };
+
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates = Vec::with_capacity(rows.len());
+        let mut session_ids: BTreeSet<String> = BTreeSet::new();
+        session_ids.insert(query.requesting_session.as_str().to_string());
+
+        for row in &rows {
+            let note = row_to_memory_note(row)?;
+            let rrf_score: f64 = row.get(17);
+            let vec_sim: Option<f64> = row.get(18);
+            session_ids.insert(note.author_session.as_str().to_string());
+            candidates.push((note, rrf_score, vec_sim));
+        }
+
+        // Load evidence for candidate notes and collect rater sessions.
+        let mut evidence_by_note: BTreeMap<NoteId, Vec<(SessionId, u64, FeedbackKind, u32)>> =
+            BTreeMap::new();
+        for (note, _, _) in &candidates {
+            let ev_rows = self
+                .client
+                .lock()
+                .await
+                .query(
+                    r#"
+                    SELECT rater_session, timestamp_ms, kind, weight_milli
+                    FROM memory_evidence
+                    WHERE note_hlc_ms = $1 AND note_session_id = $2 AND note_seq = $3
+                    "#,
+                    &[
+                        &to_i64(note.id.hlc_ms)?,
+                        &note.id.session_id.as_str(),
+                        &to_i64(note.id.seq)?,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut entries = Vec::with_capacity(ev_rows.len());
+            for erow in ev_rows {
+                let rater: String = erow.get(0);
+                let ts: i64 = erow.get(1);
+                let kind_str: String = erow.get(2);
+                let weight_i32: i32 = erow.get(3);
+                session_ids.insert(rater.clone());
+                entries.push((
+                    SessionId::new(rater),
+                    to_u64(ts)?,
+                    parse_feedback_kind(&kind_str)?,
+                    u32::try_from(weight_i32).unwrap_or(0),
+                ));
+            }
+            evidence_by_note.insert(note.id.clone(), entries);
+        }
+
+        // Load session embeddings and reputation events for all involved sessions.
+        let sid_list: Vec<String> = session_ids.into_iter().collect();
+        let session_embeddings = self.load_session_embeddings(&sid_list).await?;
+        let reputation_map = self
+            .load_session_reputations(&sid_list, now_ms, rrf.half_life_ms)
+            .await?;
+
+        let requester_vec = session_embeddings
+            .get(query.requesting_session.as_str())
+            .map(Vec::as_slice);
+
+        let mut ranked = Vec::new();
+        for (note, rrf_score, vec_sim) in candidates {
+            let author_rep = reputation_map
+                .get(note.author_session.as_str())
+                .copied()
+                .unwrap_or_else(|| Opinion::from_evidence(2.0, 0.0, Opinion::PRIOR_WEIGHT, 0.70));
+
+            let mut utility = Opinion::trust_discount(
+                author_rep,
+                Opinion::vacuous(note.provenance.utility_base_rate()),
+            );
+            let mut safety = Opinion::trust_discount(
+                author_rep,
+                Opinion::vacuous(note.provenance.safety_base_rate()),
+            );
+
+            let mut per_rater: BTreeMap<(&SessionId, FeedbackDimension), (f64, f64)> =
+                BTreeMap::new();
+            if let Some(ev_list) = evidence_by_note.get(&note.id) {
+                for (rater, ts, kind, weight_milli) in ev_list {
+                    let age_ms = now_ms.saturating_sub(*ts);
+                    let decayed =
+                        decay_evidence(f64::from(*weight_milli) / 1000.0, age_ms, rrf.half_life_ms);
+                    let bucket = per_rater
+                        .entry((rater, kind.dimension()))
+                        .or_insert((0.0, 0.0));
+                    if kind.is_positive() {
+                        bucket.0 += decayed;
+                    } else {
+                        bucket.1 += decayed;
+                    }
+                }
+            }
+
+            for ((rater, dim), (pos, neg)) in per_rater {
+                let rater_trust =
+                    reputation_map
+                        .get(rater.as_str())
+                        .copied()
+                        .unwrap_or_else(|| {
+                            Opinion::from_evidence(2.0, 0.0, Opinion::PRIOR_WEIGHT, 0.70)
+                        });
+                match dim {
+                    FeedbackDimension::Utility => {
+                        let raw = Opinion::from_evidence(
+                            pos,
+                            neg,
+                            Opinion::PRIOR_WEIGHT,
+                            note.provenance.utility_base_rate(),
+                        );
+                        utility = Opinion::cumulative_fuse(
+                            utility,
+                            Opinion::trust_discount(rater_trust, raw),
+                        );
+                    }
+                    FeedbackDimension::Safety => {
+                        let raw = Opinion::from_evidence(
+                            pos,
+                            neg,
+                            Opinion::PRIOR_WEIGHT,
+                            note.provenance.safety_base_rate(),
+                        );
+                        safety = Opinion::cumulative_fuse(
+                            safety,
+                            Opinion::trust_discount(rater_trust, raw),
+                        );
+                    }
+                }
+            }
+
+            // Safety is strictly a hard pre-filter, never a soft rank term.
+            if safety.expected_probability() < query.min_safety {
+                continue;
+            }
+
+            let author_vec = session_embeddings
+                .get(note.author_session.as_str())
+                .map(Vec::as_slice);
+            let author_affinity = match (requester_vec, author_vec) {
+                (Some(a), Some(b)) if !a.is_empty() && a.len() == b.len() => {
+                    cosine_similarity_unit(a, b)
+                }
+                _ if query.requesting_session == note.author_session => 1.0,
+                _ => 0.5,
+            };
+
+            let query_similarity = match vec_sim {
+                Some(sim) => ((sim.clamp(-1.0, 1.0)) + 1.0) * 0.5,
+                None if !query.query_embedding.is_empty()
+                    && query.query_embedding.len() == note.embedding.len() =>
+                {
+                    cosine_similarity_unit(&query.query_embedding, &note.embedding)
+                }
+                None => 0.5,
+            };
+
+            let expected_utility = utility.expected_probability();
+            // Modulate RRF score by session-to-author semantic affinity and Subjective Logic utility.
+            let score = rrf_score * (0.50 + 0.20 * author_affinity + 0.30 * expected_utility);
+
+            ranked.push(RankedMemory {
+                note,
+                utility,
+                safety,
+                query_similarity,
+                author_affinity,
+                score,
+            });
+        }
+
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.note.id.cmp(&a.note.id))
+        });
+        ranked.truncate(query.limit);
+        Ok(ranked)
+    }
+
+    async fn load_session_embeddings(
+        &self,
+        session_ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<f32>>, StorageError> {
+        let mut out = BTreeMap::new();
+        if session_ids.is_empty() {
+            return Ok(out);
+        }
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                "SELECT session_id, embedding FROM sessions WHERE session_id = ANY($1)",
+                &[&session_ids],
+            )
+            .await
+            .map_err(pg_err)?;
+        for row in rows {
+            let sid: String = row.get(0);
+            let val: Value = row.get(1);
+            let vec: Vec<f32> = serde_json::from_value(val).unwrap_or_default();
+            if !vec.is_empty() {
+                out.insert(sid, vec);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn load_session_reputations(
+        &self,
+        session_ids: &[String],
+        now_ms: u64,
+        half_life_ms: u64,
+    ) -> Result<BTreeMap<String, Opinion>, StorageError> {
+        let mut accum: BTreeMap<String, (f64, f64)> = session_ids
+            .iter()
+            .map(|sid| (sid.clone(), (2.0_f64, 0.0_f64)))
+            .collect();
+
+        if !session_ids.is_empty() {
+            let rows = self
+                .client
+                .lock()
+                .await
+                .query(
+                    r#"
+                    SELECT session_id, timestamp_ms, positive_milli, negative_milli
+                    FROM memory_reputation_events
+                    WHERE session_id = ANY($1)
+                    "#,
+                    &[&session_ids],
+                )
+                .await
+                .map_err(pg_err)?;
+
+            for row in rows {
+                let sid: String = row.get(0);
+                let ts = to_u64(row.get(1))?;
+                let pos_milli: i32 = row.get(2);
+                let neg_milli: i32 = row.get(3);
+                let age_ms = now_ms.saturating_sub(ts);
+                let entry = accum.entry(sid).or_insert((2.0, 0.0));
+                entry.0 += decay_evidence(f64::from(pos_milli) / 1000.0, age_ms, half_life_ms);
+                entry.1 += decay_evidence(f64::from(neg_milli) / 1000.0, age_ms, half_life_ms);
+            }
+        }
+
+        Ok(accum
+            .into_iter()
+            .map(|(sid, (pos, neg))| {
+                (
+                    sid,
+                    Opinion::from_evidence(pos, neg, Opinion::PRIOR_WEIGHT, 0.70),
+                )
+            })
+            .collect())
+    }
+
+    /// Upsert automated classifier tags for a session.
+    pub async fn upsert_classifier_tags(
+        &self,
+        session_id: &SessionId,
+        cls: &SessionClassification,
+    ) -> Result<(), StorageError> {
+        let related_json = serde_json::to_value(&cls.related_sessions)?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO classifier_tags (
+                    session_id, group_name, facet, description, progress,
+                    related_sessions, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    group_name = EXCLUDED.group_name,
+                    facet = EXCLUDED.facet,
+                    description = EXCLUDED.description,
+                    progress = EXCLUDED.progress,
+                    related_sessions = EXCLUDED.related_sessions,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &session_id.as_str(),
+                    &cls.group,
+                    &cls.facet,
+                    &cls.description,
+                    &cls.progress.clamp(0.0, 1.0),
+                    &related_json,
+                    &to_i64(cls.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Fetch classifier tags for a session.
+    pub async fn get_classifier_tags(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionClassification>, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                SELECT group_name, facet, description, progress, related_sessions, updated_at_ms
+                FROM classifier_tags
+                WHERE session_id = $1
+                "#,
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let related_val: Value = row.get(4);
+        let related_sessions: Vec<SessionId> = serde_json::from_value(related_val)?;
+        Ok(Some(SessionClassification {
+            group: row.get(0),
+            facet: row.get(1),
+            description: row.get(2),
+            progress: row.get(3),
+            related_sessions,
+            updated_at_ms: to_u64(row.get(5))?,
+        }))
+    }
+
+    /// Upsert sticky human overrides for a session.
+    pub async fn upsert_human_overrides(
+        &self,
+        session_id: &SessionId,
+        overrides: &HumanOverrides,
+    ) -> Result<(), StorageError> {
+        let related_json = overrides
+            .related_sessions
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
+        let progress = overrides.progress.map(|p| p.clamp(0.0, 1.0));
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO classifier_human_overrides (
+                    session_id, group_name, facet, description, progress,
+                    related_sessions, overridden_by, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    group_name = COALESCE(EXCLUDED.group_name, classifier_human_overrides.group_name),
+                    facet = COALESCE(EXCLUDED.facet, classifier_human_overrides.facet),
+                    description = COALESCE(EXCLUDED.description, classifier_human_overrides.description),
+                    progress = COALESCE(EXCLUDED.progress, classifier_human_overrides.progress),
+                    related_sessions = COALESCE(EXCLUDED.related_sessions, classifier_human_overrides.related_sessions),
+                    overridden_by = EXCLUDED.overridden_by,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &session_id.as_str(),
+                    &overrides.group,
+                    &overrides.facet,
+                    &overrides.description,
+                    &progress,
+                    &related_json,
+                    &overrides.overridden_by,
+                    &to_i64(overrides.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Fetch sticky human overrides for a session.
+    pub async fn get_human_overrides(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<HumanOverrides>, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                SELECT group_name, facet, description, progress, related_sessions,
+                       overridden_by, updated_at_ms
+                FROM classifier_human_overrides
+                WHERE session_id = $1
+                "#,
+                &[&session_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let related_val: Option<Value> = row.get(4);
+        let related_sessions = related_val.map(serde_json::from_value).transpose()?;
+        Ok(Some(HumanOverrides {
+            group: row.get(0),
+            facet: row.get(1),
+            description: row.get(2),
+            progress: row.get(3),
+            related_sessions,
+            overridden_by: row.get(5),
+            updated_at_ms: to_u64(row.get(6))?,
+        }))
+    }
+
+    /// Record a human classifier correction example and return its assigned `correction_id`.
+    pub async fn append_correction(
+        &self,
+        correction: &CorrectionExample,
+    ) -> Result<i64, StorageError> {
+        let before_json = serde_json::to_value(&correction.automated_before)?;
+        let after_json = serde_json::to_value(&correction.human_after)?;
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_one(
+                r#"
+                INSERT INTO classifier_corrections (
+                    session_id, automated_before, human_after, context_snippet, timestamp_ms
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING correction_id
+                "#,
+                &[
+                    &correction.session_id.as_str(),
+                    &before_json,
+                    &after_json,
+                    &correction.context_snippet,
+                    &to_i64(correction.timestamp_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.get(0))
+    }
+
+    /// List recorded classifier corrections, optionally filtered by session ID.
+    pub async fn list_corrections(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<Vec<CorrectionExample>, StorageError> {
+        let sid = session_id.map(SessionId::as_str);
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT session_id, automated_before, human_after, context_snippet, timestamp_ms
+                FROM classifier_corrections
+                WHERE ($1::text IS NULL OR session_id = $1)
+                ORDER BY correction_id ASC
+                "#,
+                &[&sid],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let sid_str: String = row.get(0);
+            let before: Value = row.get(1);
+            let after: Value = row.get(2);
+            out.push(CorrectionExample {
+                session_id: SessionId::new(sid_str),
+                automated_before: serde_json::from_value(before)?,
+                human_after: serde_json::from_value(after)?,
+                context_snippet: row.get(3),
+                timestamp_ms: to_u64(row.get(4))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert a capability trust mode override at global, host, or session scope.
+    pub async fn set_trust_mode(
+        &self,
+        scope: &TrustScope,
+        mode: TrustMode,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        let (kind, target) = trust_scope_parts(scope);
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO capability_trust_modes (scope_kind, scope_target, trust_mode, updated_at_ms)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (scope_kind, scope_target) DO UPDATE SET
+                    trust_mode = EXCLUDED.trust_mode,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[&kind, &target, &trust_mode_str(mode), &to_i64(updated_at_ms)?],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Load the full scoped capability trust policy from PostgreSQL.
+    pub async fn load_trust_policy(&self) -> Result<TrustPolicy, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                "SELECT scope_kind, scope_target, trust_mode FROM capability_trust_modes",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut policy = TrustPolicy::default();
+        for row in rows {
+            let kind: String = row.get(0);
+            let target: String = row.get(1);
+            let mode = parse_trust_mode(row.get::<_, &str>(2))?;
+            match kind.as_str() {
+                "global" => policy.set(TrustScope::Global, mode),
+                "host" => policy.set(TrustScope::Host(HostId::new(target)), mode),
+                "session" => policy.set(TrustScope::Session(SessionId::new(target)), mode),
+                other => {
+                    return Err(StorageError::Database(format!(
+                        "unknown trust scope kind: {other}"
+                    )));
+                }
+            }
+        }
+        Ok(policy)
+    }
+
+    /// Upsert a capability cost-unit budget record.
+    pub async fn upsert_budget(
+        &self,
+        scope: &TrustScope,
+        limit_units: u64,
+        spent_units: u64,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        let (kind, target) = trust_scope_parts(scope);
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO capability_budgets (
+                    scope_kind, scope_target, limit_units, spent_units, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (scope_kind, scope_target) DO UPDATE SET
+                    limit_units = EXCLUDED.limit_units,
+                    spent_units = EXCLUDED.spent_units,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &kind,
+                    &target,
+                    &to_i64(limit_units)?,
+                    &to_i64(spent_units)?,
+                    &to_i64(updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Fetch `(limit_units, spent_units)` for a capability budget scope.
+    pub async fn get_budget(&self, scope: &TrustScope) -> Result<Option<(u64, u64)>, StorageError> {
+        let (kind, target) = trust_scope_parts(scope);
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                SELECT limit_units, spent_units
+                FROM capability_budgets
+                WHERE scope_kind = $1 AND scope_target = $2
+                "#,
+                &[&kind, &target],
+            )
+            .await
+            .map_err(pg_err)?;
+        match row {
+            Some(r) => Ok(Some((to_u64(r.get(0))?, to_u64(r.get(1))?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert or update a pending or resolved capability approval request.
+    pub async fn upsert_approval(&self, approval: &ApprovalRequest) -> Result<(), StorageError> {
+        let request_json = serde_json::to_value(&approval.request)?;
+        let (status_str, actor, reason, lease_id, expires_at_ms, resolved_at_ms) =
+            match &approval.status {
+                ApprovalStatus::Pending => ("pending", None, None, None, None, None),
+                ApprovalStatus::Approved {
+                    actor,
+                    timestamp_ms,
+                    lease_id,
+                    expires_at_ms,
+                } => (
+                    "approved",
+                    Some(actor.as_str()),
+                    None,
+                    Some(lease_id.as_str()),
+                    Some(to_i64(*expires_at_ms)?),
+                    Some(to_i64(*timestamp_ms)?),
+                ),
+                ApprovalStatus::Rejected {
+                    actor,
+                    reason,
+                    timestamp_ms,
+                } => (
+                    "rejected",
+                    Some(actor.as_str()),
+                    Some(reason.as_str()),
+                    None,
+                    None,
+                    Some(to_i64(*timestamp_ms)?),
+                ),
+            };
+
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO capability_approvals (
+                    approval_id, awakeable_id, request_json, effective_trust_mode, status,
+                    actor, reason, lease_id, expires_at_ms, created_at_ms, resolved_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (approval_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    actor = EXCLUDED.actor,
+                    reason = EXCLUDED.reason,
+                    lease_id = EXCLUDED.lease_id,
+                    expires_at_ms = EXCLUDED.expires_at_ms,
+                    resolved_at_ms = EXCLUDED.resolved_at_ms
+                "#,
+                &[
+                    &approval.approval_id,
+                    &approval.awakeable_id,
+                    &request_json,
+                    &trust_mode_str(approval.effective_trust_mode),
+                    &status_str,
+                    &actor,
+                    &reason,
+                    &lease_id,
+                    &expires_at_ms,
+                    &to_i64(approval.created_at_ms)?,
+                    &resolved_at_ms,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all capability approval records ordered by creation timestamp.
+    pub async fn list_approvals(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT approval_id, awakeable_id, request_json, effective_trust_mode, status,
+                       actor, reason, lease_id, expires_at_ms, created_at_ms, resolved_at_ms
+                FROM capability_approvals
+                ORDER BY created_at_ms ASC, approval_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_raw: String = row.get(4);
+            let status = match status_raw.as_str() {
+                "pending" => ApprovalStatus::Pending,
+                "approved" => ApprovalStatus::Approved {
+                    actor: row.get::<_, Option<String>>(5).unwrap_or_default(),
+                    lease_id: row.get::<_, Option<String>>(7).unwrap_or_default(),
+                    expires_at_ms: to_u64(row.get::<_, Option<i64>>(8).unwrap_or(0))?,
+                    timestamp_ms: to_u64(row.get::<_, Option<i64>>(10).unwrap_or(0))?,
+                },
+                "rejected" => ApprovalStatus::Rejected {
+                    actor: row.get::<_, Option<String>>(5).unwrap_or_default(),
+                    reason: row.get::<_, Option<String>>(6).unwrap_or_default(),
+                    timestamp_ms: to_u64(row.get::<_, Option<i64>>(10).unwrap_or(0))?,
+                },
+                other => {
+                    return Err(StorageError::Database(format!(
+                        "unknown approval status: {other}"
+                    )));
+                }
+            };
+            let req_val: Value = row.get(2);
+            out.push(ApprovalRequest {
+                approval_id: row.get(0),
+                awakeable_id: row.get(1),
+                request: serde_json::from_value(req_val)?,
+                effective_trust_mode: parse_trust_mode(row.get::<_, &str>(3))?,
+                status,
+                created_at_ms: to_u64(row.get(9))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Append an immutable capability broker audit log entry.
+    pub async fn append_audit_entry(&self, entry: &AuditEntry) -> Result<(), StorageError> {
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO capability_audit_log (
+                    seq, deployment, host_id, session_id, capability,
+                    resource, justification, trust_mode, decision, timestamp_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (seq) DO NOTHING
+                "#,
+                &[
+                    &to_i64(entry.seq)?,
+                    &entry.deployment,
+                    &entry.host.as_str(),
+                    &entry.session.as_str(),
+                    &capability_str(entry.capability),
+                    &entry.resource,
+                    &entry.justification,
+                    &trust_mode_str(entry.trust_mode),
+                    &entry.decision,
+                    &to_i64(entry.timestamp_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List immutable audit log entries ordered by monotonic sequence number.
+    pub async fn list_audit_entries(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<Vec<AuditEntry>, StorageError> {
+        let sid = session_id.map(SessionId::as_str);
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT seq, deployment, host_id, session_id, capability,
+                       resource, justification, trust_mode, decision, timestamp_ms
+                FROM capability_audit_log
+                WHERE ($1::text IS NULL OR session_id = $1)
+                ORDER BY seq ASC
+                "#,
+                &[&sid],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(AuditEntry {
+                seq: to_u64(row.get(0))?,
+                deployment: row.get(1),
+                host: HostId::new(row.get::<_, String>(2)),
+                session: SessionId::new(row.get::<_, String>(3)),
+                capability: parse_capability(row.get::<_, &str>(4))?,
+                resource: row.get(5),
+                justification: row.get(6),
+                trust_mode: parse_trust_mode(row.get::<_, &str>(7))?,
+                decision: row.get(8),
+                timestamp_ms: to_u64(row.get(9))?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
+    Ok(SessionState {
+        session_id: SessionId::new(row.get::<_, String>(0)),
+        host_id: HostId::new(row.get::<_, String>(1)),
+        epoch: Epoch(to_u64(row.get(2))?),
+        status: parse_session_status(row.get::<_, &str>(3))?,
+        next_seq: to_u64(row.get(4))?,
+        checkpoint_cas_digest: row.get(5),
+        created_at_ms: to_u64(row.get(6))?,
+        updated_at_ms: to_u64(row.get(7))?,
+        applied_steering_ids: BTreeSet::new(),
+        deltas: Vec::new(),
+    })
+}
+
+fn row_to_delta(row: &Row) -> Result<SemanticDelta, StorageError> {
+    Ok(SemanticDelta {
+        session_id: SessionId::new(row.get::<_, String>(0)),
+        epoch: Epoch(to_u64(row.get(1))?),
+        seq: to_u64(row.get(2))?,
+        timestamp_ms: to_u64(row.get(3))?,
+        kind: parse_delta_kind(row.get::<_, &str>(4))?,
+        summary: row.get(5),
+        cas_digest: row.get(6),
+        payload: row.get(7),
+    })
+}
+
+fn row_to_memory_note(row: &Row) -> Result<MemoryNote, StorageError> {
+    let hlc_ms = to_u64(row.get(0))?;
+    let session_id = SessionId::new(row.get::<_, String>(1));
+    let seq = to_u64(row.get(2))?;
+    let author_session = SessionId::new(row.get::<_, String>(3));
+    let scope = parse_scope(row.get::<_, &str>(4), row.get(5))?;
+    let provenance = parse_provenance(row.get::<_, &str>(6))?;
+    let content: String = row.get(7);
+    let emb_val: Value = row.get(8);
+    let embedding: Vec<f32> = serde_json::from_value(emb_val).unwrap_or_default();
+    let valid_from_ms = to_u64(row.get(9))?;
+    let valid_until_ms = row.get::<_, Option<i64>>(10).map(to_u64).transpose()?;
+
+    let supersedes = match (
+        row.get::<_, Option<i64>>(11),
+        row.get::<_, Option<String>>(12),
+        row.get::<_, Option<i64>>(13),
+    ) {
+        (Some(sh), Some(ss), Some(sq)) => {
+            Some(NoteId::new(to_u64(sh)?, SessionId::new(ss), to_u64(sq)?))
+        }
+        _ => None,
+    };
+
+    Ok(MemoryNote {
+        id: NoteId::new(hlc_ms, session_id, seq),
+        author_session,
+        scope,
+        provenance,
+        content,
+        embedding,
+        valid_from_ms,
+        valid_until_ms,
+        supersedes,
+        summary_block_id: row.get(14),
+        cas_digest: row.get(15),
+        quarantine: parse_quarantine(row.get::<_, &str>(16))?,
+        tombstone: None,
+    })
+}

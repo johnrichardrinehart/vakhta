@@ -25,7 +25,10 @@ CREATE TABLE IF NOT EXISTS session_turn_digests (
     cas_digest TEXT,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
     embedding JSONB,
-    search_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', summary)) STORED,
+    search_tsv TSVECTOR GENERATED ALWAYS AS (
+        setweight(to_tsvector('simple', coalesce(summary, '')), 'A')
+        || setweight(to_tsvector('english', coalesce(summary, '')), 'B')
+    ) STORED,
     timestamp_ms BIGINT NOT NULL,
     PRIMARY KEY (session_id, seq)
 );

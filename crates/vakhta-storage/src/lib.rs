@@ -1,12 +1,17 @@
 pub mod cas;
+pub mod pg;
+pub mod s3;
 pub mod snapshot;
 
 /// Authoritative Tiny Postgres initial schema migration.
 pub const MIGRATION_001_INIT: &str = include_str!("../migrations/001_init.sql");
 
+/// Hybrid weighted RRF migration adding pgvector `halfvec(384)` and dual-config `tsvector` indexes.
+pub const MIGRATION_002_HYBRID_RRF: &str = include_str!("../migrations/002_hybrid_rrf.sql");
+
 #[cfg(test)]
 mod tests {
-    use super::MIGRATION_001_INIT;
+    use super::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF};
 
     #[test]
     fn migration_contains_all_authoritative_tables() {
@@ -36,5 +41,8 @@ mod tests {
         }
         assert!(MIGRATION_001_INIT.contains("search_tsv TSVECTOR"));
         assert!(MIGRATION_001_INIT.contains("USING GIN (search_tsv)"));
+        assert!(MIGRATION_002_HYBRID_RRF.contains("CREATE EXTENSION IF NOT EXISTS vector"));
+        assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec(384)"));
+        assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec_cosine_ops"));
     }
 }

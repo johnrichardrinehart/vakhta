@@ -1,0 +1,709 @@
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use serde_json::json;
+use tempfile::TempDir;
+use vakhta_core::broker::{
+    ApprovalRequest, ApprovalStatus, AuditEntry, Capability, CapabilityRequest, TrustMode,
+    TrustScope,
+};
+use vakhta_core::classifier::{CorrectionExample, HumanOverrides, SessionClassification};
+use vakhta_core::memory::{
+    EvidenceEntry, EvidenceKey, FeedbackKind, MemoryNote, MemoryQuery, NoteId, Provenance,
+    QuarantineStatus, Scope, Tombstone, TombstoneReason,
+};
+use vakhta_core::session::{
+    DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SteeringIntent,
+};
+use vakhta_storage::cas::StorageError;
+use vakhta_storage::pg::{EMBEDDING_DIM, HybridRrfConfig, PgProjectionStore};
+
+struct EphemeralPostgres {
+    child: Child,
+    _data_dir: TempDir,
+    socket_dir: TempDir,
+}
+
+impl EphemeralPostgres {
+    fn binary_available(name: &str) -> bool {
+        Command::new(name)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn start() -> Option<Self> {
+        if !Self::binary_available("initdb") || !Self::binary_available("postgres") {
+            eprintln!("skipping pg_integration: initdb/postgres not found on PATH");
+            return None;
+        }
+
+        let data_dir = tempfile::Builder::new()
+            .prefix("vpg-data-")
+            .tempdir()
+            .expect("create pg data tempdir");
+        // Keep Unix socket path short (< 107 bytes sun_path limit even inside Nix build sandboxes).
+        let socket_dir = tempfile::Builder::new()
+            .prefix("vpg")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .expect("create pg socket tempdir");
+
+        let init = Command::new("initdb")
+            .arg("-D")
+            .arg(data_dir.path())
+            .arg("-U")
+            .arg("postgres")
+            .arg("--auth=trust")
+            .arg("--encoding=UTF8")
+            .arg("--locale=C")
+            .arg("--no-sync")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run initdb");
+        assert!(
+            init.status.success(),
+            "initdb failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let child = Command::new("postgres")
+            .arg("-D")
+            .arg(data_dir.path())
+            .arg("-k")
+            .arg(socket_dir.path())
+            .arg("-h")
+            .arg("")
+            .arg("-c")
+            .arg("listen_addresses=")
+            .arg("-c")
+            .arg("fsync=off")
+            .arg("-c")
+            .arg("synchronous_commit=off")
+            .arg("-c")
+            .arg("full_page_writes=off")
+            .arg("-c")
+            .arg("max_connections=32")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn postgres");
+
+        let instance = Self {
+            child,
+            _data_dir: data_dir,
+            socket_dir,
+        };
+
+        let dsn = instance.dsn();
+        for _ in 0..80 {
+            if PgProjectionStore::connect(&dsn).await.is_ok() {
+                return Some(instance);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for temporary postgres on {dsn}");
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        self.socket_dir.path().to_path_buf()
+    }
+
+    fn dsn(&self) -> String {
+        format!(
+            "host={} user=postgres dbname=postgres",
+            self.socket_path().display()
+        )
+    }
+}
+
+impl Drop for EphemeralPostgres {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn unit_vec(dim_weights: &[(usize, f32)]) -> Vec<f32> {
+    let mut v = vec![0.0_f32; EMBEDDING_DIM];
+    for &(idx, w) in dim_weights {
+        v[idx % EMBEDDING_DIM] = w;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+#[tokio::test]
+async fn pg_projection_store_crud_and_hybrid_rrf_with_pgvector() {
+    let Some(pg) = EphemeralPostgres::start().await else {
+        return;
+    };
+
+    let store = PgProjectionStore::connect(&pg.dsn())
+        .await
+        .expect("connect to ephemeral postgres");
+
+    // Verify migrations are idempotent.
+    store.migrate().await.expect("first migrate");
+    store.migrate().await.expect("second idempotent migrate");
+
+    // Verify pgvector version and PG major version are live.
+    let ext_ver: String = store
+        .client()
+        .await
+        .query_one(
+            "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+            &[],
+        )
+        .await
+        .expect("vector extension installed")
+        .get(0);
+    assert!(!ext_ver.is_empty(), "pgvector extension must be active");
+
+    // 1. Sessions CRUD + atomic epoch CAS fencing.
+    let sid = SessionId::new("sess-pg-1");
+    let mut session = SessionState::new(sid.clone(), HostId::new("host-alpha"), 1_000);
+    let requester_emb = unit_vec(&[(0, 1.0), (1, 0.2)]);
+    store
+        .upsert_session(&session, &requester_emb)
+        .await
+        .expect("upsert session");
+
+    let fetched = store
+        .get_session(&sid)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(fetched.host_id, HostId::new("host-alpha"));
+    assert_eq!(fetched.epoch, Epoch(1));
+    assert_eq!(store.list_sessions().await.expect("list sessions").len(), 1);
+
+    let new_epoch = store
+        .update_epoch_and_host(
+            &sid,
+            Epoch(1),
+            &HostId::new("host-beta"),
+            Some("a".repeat(64).as_str()),
+            2_000,
+        )
+        .await
+        .expect("epoch CAS succeeds");
+    assert_eq!(new_epoch, Epoch(2));
+
+    let stale_err = store
+        .update_epoch_and_host(&sid, Epoch(1), &HostId::new("host-gamma"), None, 2_500)
+        .await
+        .expect_err("stale epoch must fail");
+    assert!(matches!(stale_err, StorageError::Conflict(_)));
+
+    // 2. Steering + turn digests + dual-config FTS search.
+    let intent = SteeringIntent {
+        request_id: "steer-pg-1".to_string(),
+        session_id: sid.clone(),
+        prompt: "inspect E_EPOCH_STALE_409 failover".to_string(),
+        requested_by: "john".to_string(),
+        timestamp_ms: 2_100,
+    };
+    store
+        .record_steering_intent(&intent, Some(1))
+        .await
+        .expect("record steering");
+
+    let delta1 = SemanticDelta {
+        session_id: sid.clone(),
+        epoch: Epoch(2),
+        seq: 1,
+        timestamp_ms: 2_200,
+        kind: DeltaKind::TurnDigest,
+        summary: "Resolved E_EPOCH_STALE_409 inside vakhta_storage::cas::MultiBackendCas"
+            .to_string(),
+        cas_digest: Some("b".repeat(64)),
+        payload: json!({"step": 1}),
+    };
+    let delta2 = SemanticDelta {
+        session_id: sid.clone(),
+        epoch: Epoch(2),
+        seq: 2,
+        timestamp_ms: 2_300,
+        kind: DeltaKind::TurnDigest,
+        summary: "Migrating background workers cleanly across regional clusters".to_string(),
+        cas_digest: None,
+        payload: json!({"step": 2}),
+    };
+    session.epoch = Epoch(2);
+    session.host_id = HostId::new("host-beta");
+    session.next_seq = 3;
+    store
+        .upsert_session(&session, &requester_emb)
+        .await
+        .expect("update session");
+    store
+        .append_turn_digest(&delta1, Some(&unit_vec(&[(0, 1.0)])))
+        .await
+        .expect("append delta1");
+    store
+        .append_turn_digest(&delta2, Some(&unit_vec(&[(1, 1.0)])))
+        .await
+        .expect("append delta2");
+
+    // Exact code symbol match via 'simple' weight A.
+    let code_hits = store
+        .search_digests_fts("E_EPOCH_STALE_409", Some(&sid), 5)
+        .await
+        .expect("fts exact symbol");
+    assert_eq!(code_hits.len(), 1);
+    assert_eq!(code_hits[0].delta.seq, 1);
+
+    // Stemmed English prose match via 'english' weight B ('migration' matches 'Migrating').
+    let prose_hits = store
+        .search_digests_fts("migration cluster", None, 5)
+        .await
+        .expect("fts stemmed prose");
+    assert_eq!(prose_hits.len(), 1);
+    assert_eq!(prose_hits[0].delta.seq, 2);
+
+    let reloaded = store
+        .get_session(&sid)
+        .await
+        .expect("reload session")
+        .expect("exists");
+    assert_eq!(reloaded.deltas.len(), 2);
+    assert!(reloaded.applied_steering_ids.contains("steer-pg-1"));
+
+    // 3. Classifier tags, sticky human overrides, and corrections.
+    let auto_cls = SessionClassification {
+        group: "infra".to_string(),
+        facet: "storage".to_string(),
+        description: "postgres integration".to_string(),
+        progress: 0.4,
+        related_sessions: vec![SessionId::new("sess-ally")],
+        updated_at_ms: 3_000,
+    };
+    store
+        .upsert_classifier_tags(&sid, &auto_cls)
+        .await
+        .expect("upsert classifier tags");
+    assert_eq!(
+        store
+            .get_classifier_tags(&sid)
+            .await
+            .expect("get classifier tags"),
+        Some(auto_cls.clone())
+    );
+
+    let overrides = HumanOverrides {
+        group: Some("control-plane".to_string()),
+        facet: None,
+        description: None,
+        progress: Some(0.9),
+        related_sessions: None,
+        overridden_by: "john".to_string(),
+        updated_at_ms: 3_100,
+    };
+    store
+        .upsert_human_overrides(&sid, &overrides)
+        .await
+        .expect("upsert overrides");
+    // Second override only changes facet -> existing sticky group is preserved via COALESCE.
+    store
+        .upsert_human_overrides(
+            &sid,
+            &HumanOverrides {
+                group: None,
+                facet: Some("data-plane".to_string()),
+                description: None,
+                progress: None,
+                related_sessions: None,
+                overridden_by: "john".to_string(),
+                updated_at_ms: 3_200,
+            },
+        )
+        .await
+        .expect("merge overrides");
+    let loaded_ovr = store
+        .get_human_overrides(&sid)
+        .await
+        .expect("get overrides")
+        .expect("overrides exist");
+    assert_eq!(loaded_ovr.group.as_deref(), Some("control-plane"));
+    assert_eq!(loaded_ovr.facet.as_deref(), Some("data-plane"));
+
+    let mut after_cls = auto_cls.clone();
+    after_cls.group = "control-plane".to_string();
+    after_cls.facet = "data-plane".to_string();
+    let corr_id = store
+        .append_correction(&CorrectionExample {
+            session_id: sid.clone(),
+            automated_before: auto_cls,
+            human_after: after_cls,
+            context_snippet: "human corrected storage group".to_string(),
+            timestamp_ms: 3_300,
+        })
+        .await
+        .expect("append correction");
+    assert!(corr_id >= 1);
+    assert_eq!(
+        store
+            .list_corrections(Some(&sid))
+            .await
+            .expect("list corrections")
+            .len(),
+        1
+    );
+
+    // 4. Capability trust modes, budgets, approvals, and immutable audit log.
+    store
+        .set_trust_mode(
+            &TrustScope::Host(HostId::new("host-beta")),
+            TrustMode::Untrusted,
+            4_000,
+        )
+        .await
+        .expect("set trust mode");
+    let policy = store.load_trust_policy().await.expect("load trust policy");
+    assert_eq!(
+        policy.effective_mode(&HostId::new("host-beta"), &sid),
+        TrustMode::Untrusted
+    );
+
+    store
+        .upsert_budget(&TrustScope::Session(sid.clone()), 5_000, 350, 4_100)
+        .await
+        .expect("upsert budget");
+    assert_eq!(
+        store
+            .get_budget(&TrustScope::Session(sid.clone()))
+            .await
+            .expect("get budget"),
+        Some((5_000, 350))
+    );
+
+    let approval = ApprovalRequest {
+        approval_id: "apr-000001".to_string(),
+        awakeable_id: "restate-awk-000001".to_string(),
+        request: CapabilityRequest {
+            request_id: "cap-req-1".to_string(),
+            deployment: "prod".to_string(),
+            host_id: HostId::new("host-beta"),
+            session_id: sid.clone(),
+            capability: Capability::GitPush,
+            resource: "origin/main".to_string(),
+            justification: "verified patch".to_string(),
+            estimated_cost_units: 100,
+            timestamp_ms: 4_200,
+        },
+        effective_trust_mode: TrustMode::Untrusted,
+        status: ApprovalStatus::Pending,
+        created_at_ms: 4_200,
+    };
+    store
+        .upsert_approval(&approval)
+        .await
+        .expect("upsert approval");
+    assert_eq!(
+        store.list_approvals().await.expect("list approvals").len(),
+        1
+    );
+
+    store
+        .append_audit_entry(&AuditEntry {
+            seq: 1,
+            deployment: "prod".to_string(),
+            host: HostId::new("host-beta"),
+            session: sid.clone(),
+            capability: Capability::GitPush,
+            resource: "origin/main".to_string(),
+            justification: "verified patch".to_string(),
+            trust_mode: TrustMode::Untrusted,
+            decision: "require_approval:apr-000001".to_string(),
+            timestamp_ms: 4_200,
+        })
+        .await
+        .expect("append audit");
+    let audit = store
+        .list_audit_entries(Some(&sid))
+        .await
+        .expect("list audit");
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].seq, 1);
+
+    // 5. Hybrid Weighted RRF (tsvector + pgvector halfvec(384) partial HNSW + iterative_scan).
+    let ally_sid = SessionId::new("sess-ally");
+    let ally_session = SessionState::new(ally_sid.clone(), HostId::new("host-beta"), 1_000);
+    store
+        .upsert_session(&ally_session, &requester_emb)
+        .await
+        .expect("upsert ally session");
+
+    let query_vec = unit_vec(&[(0, 0.95), (1, 0.30), (2, 0.10)]);
+
+    // Bulk-seed 1200 background notes with diverse 384-dim halfvec embeddings in a single SQL
+    // statement so PostgreSQL's real cost-based planner chooses GIN and partial HNSW index scans
+    // organically without planner overrides.
+    store
+        .client()
+        .await
+        .batch_execute(
+            r#"
+            INSERT INTO memory_notes (
+                hlc_ms, session_id, seq, author_session, scope_kind, scope_target,
+                provenance, content, embedding, embedding_vec, valid_from_ms, quarantine_status
+            )
+            SELECT
+                10000 + g,
+                'sess-bg',
+                g,
+                'sess-bg',
+                'project',
+                'vakhta',
+                'trusted_agent',
+                'background diagnostic telemetry item ' || g || ' for routine cluster health check',
+                '[]'::jsonb,
+                (
+                    '[' || (
+                        SELECT string_agg(
+                            CASE
+                                WHEN d = ((g % 370) + 11) THEN '0.95'
+                                WHEN d = (((g * 7) % 370) + 11) THEN '0.30'
+                                WHEN d = 1 THEN '0.02'
+                                ELSE '0'
+                            END,
+                            ','
+                        )
+                        FROM generate_series(1, 384) AS d
+                    ) || ']'
+                )::halfvec(384),
+                5000,
+                'clear'
+            FROM generate_series(1, 1200) AS g;
+            "#,
+        )
+        .await
+        .expect("bulk seed background corpus");
+
+    // Target 1: matches BOTH exact lexical code symbol AND conceptual vector embedding.
+    let hybrid_note = MemoryNote {
+        id: NoteId::new(20_001, ally_sid.clone(), 1),
+        author_session: ally_sid.clone(),
+        scope: Scope::Project("vakhta".to_string()),
+        provenance: Provenance::HumanAuthored,
+        content: "Use MultiBackendCas::tombstone_and_scrub to purge leaked blobs across failover S3 replicas".to_string(),
+        embedding: unit_vec(&[(0, 0.94), (1, 0.31), (2, 0.11)]),
+        valid_from_ms: 5_000,
+        valid_until_ms: None,
+        supersedes: None,
+        summary_block_id: Some("sum-cas".to_string()),
+        cas_digest: None,
+        quarantine: QuarantineStatus::Clear,
+        tombstone: None,
+    };
+    store
+        .upsert_memory_note(&hybrid_note)
+        .await
+        .expect("insert hybrid note");
+    store
+        .upsert_evidence(
+            &EvidenceKey {
+                note_id: hybrid_note.id.clone(),
+                rater_session: sid.clone(),
+                timestamp_ms: 20_500,
+                seq: 1,
+            },
+            &EvidenceEntry {
+                kind: FeedbackKind::Useful,
+                weight_milli: 3_000,
+                reason: Some("verified fix".to_string()),
+            },
+        )
+        .await
+        .expect("add useful evidence");
+
+    // Target 2: exact lexical code symbol match ('simple' weight A), orthogonal embedding.
+    let lexical_only_note = MemoryNote {
+        id: NoteId::new(20_002, SessionId::new("sess-lex"), 1),
+        author_session: SessionId::new("sess-lex"),
+        scope: Scope::Project("vakhta".to_string()),
+        provenance: Provenance::VerifiedTool,
+        content: "Code path MultiBackendCas::tombstone_and_scrub returns ScrubReport".to_string(),
+        embedding: unit_vec(&[(250, 1.0)]),
+        valid_from_ms: 5_000,
+        valid_until_ms: None,
+        supersedes: None,
+        summary_block_id: None,
+        cas_digest: None,
+        quarantine: QuarantineStatus::Clear,
+        tombstone: None,
+    };
+    store
+        .upsert_memory_note(&lexical_only_note)
+        .await
+        .expect("insert lexical note");
+
+    // Target 3: conceptual vector match (no exact code symbol), very close embedding.
+    let semantic_only_note = MemoryNote {
+        id: NoteId::new(20_003, ally_sid.clone(), 2),
+        author_session: ally_sid.clone(),
+        scope: Scope::Project("vakhta".to_string()),
+        provenance: Provenance::TrustedAgent,
+        content:
+            "Hard deletion workflow eliminates revoked artifacts from replicated object stores"
+                .to_string(),
+        embedding: unit_vec(&[(0, 0.96), (1, 0.28), (2, 0.08)]),
+        valid_from_ms: 5_000,
+        valid_until_ms: None,
+        supersedes: None,
+        summary_block_id: None,
+        cas_digest: None,
+        quarantine: QuarantineStatus::Clear,
+        tombstone: None,
+    };
+    store
+        .upsert_memory_note(&semantic_only_note)
+        .await
+        .expect("insert semantic note");
+
+    // Insert 12 QUARANTINED and 12 TOMBSTONED notes with exact distance 0.0 to query_vec AND exact text match!
+    let mut forbidden_ids = Vec::new();
+    for i in 0..12_u64 {
+        let q_note = MemoryNote {
+            id: NoteId::new(21_000 + i, SessionId::new("sess-bad"), i + 1),
+            author_session: SessionId::new("sess-bad"),
+            scope: Scope::Project("vakhta".to_string()),
+            provenance: Provenance::TrustedAgent,
+            content: format!("DANGEROUS MultiBackendCas::tombstone_and_scrub credential leak {i}"),
+            embedding: query_vec.clone(),
+            valid_from_ms: 5_000,
+            valid_until_ms: None,
+            supersedes: None,
+            summary_block_id: None,
+            cas_digest: None,
+            quarantine: QuarantineStatus::Clear,
+            tombstone: None,
+        };
+        forbidden_ids.push(q_note.id.clone());
+        store
+            .upsert_memory_note(&q_note)
+            .await
+            .expect("insert q_note");
+        store
+            .upsert_evidence(
+                &EvidenceKey {
+                    note_id: q_note.id.clone(),
+                    rater_session: sid.clone(),
+                    timestamp_ms: 21_500 + i,
+                    seq: 1,
+                },
+                &EvidenceEntry {
+                    kind: FeedbackKind::Dangerous,
+                    weight_milli: 1_000,
+                    reason: Some("secret exposure".to_string()),
+                },
+            )
+            .await
+            .expect("flag dangerous");
+
+        let t_note = MemoryNote {
+            id: NoteId::new(22_000 + i, SessionId::new("sess-bad"), i + 1),
+            author_session: SessionId::new("sess-bad"),
+            scope: Scope::Project("vakhta".to_string()),
+            provenance: Provenance::TrustedAgent,
+            content: format!("TOMBSTONED MultiBackendCas::tombstone_and_scrub leaked token {i}"),
+            embedding: query_vec.clone(),
+            valid_from_ms: 5_000,
+            valid_until_ms: None,
+            supersedes: None,
+            summary_block_id: None,
+            cas_digest: None,
+            quarantine: QuarantineStatus::Clear,
+            tombstone: None,
+        };
+        forbidden_ids.push(t_note.id.clone());
+        store
+            .upsert_memory_note(&t_note)
+            .await
+            .expect("insert t_note");
+        store
+            .tombstone_note(
+                &t_note.id,
+                &Tombstone {
+                    reason: TombstoneReason::AdminDangerous,
+                    actor: "admin-john".to_string(),
+                    timestamp_ms: 22_500 + i,
+                    note: Some("scrubbed".to_string()),
+                },
+            )
+            .await
+            .expect("tombstone note");
+    }
+
+    // Refresh planner statistics so EXPLAIN chooses GIN and HNSW indexes.
+    store
+        .client()
+        .await
+        .batch_execute("ANALYZE memory_notes;")
+        .await
+        .expect("analyze memory_notes");
+
+    let query = MemoryQuery {
+        requesting_session: sid.clone(),
+        scope: Scope::Project("vakhta".to_string()),
+        query_text: "MultiBackendCas::tombstone_and_scrub".to_string(),
+        query_embedding: query_vec.clone(),
+        limit: 10,
+        min_safety: 0.5,
+        include_quarantined: false,
+    };
+    let rrf = HybridRrfConfig::default();
+
+    let results = store
+        .query_ranked_memory(&query, 30_000, &rrf)
+        .await
+        .expect("hybrid rrf query");
+
+    // Iterative scan refills all 10 top-K slots with safe rows despite 24 distance-0.0 unsafe rows.
+    assert_eq!(results.len(), 10, "iterative_scan must refill full top-K");
+
+    // Rank #1 must be the hybrid note matching both exact lexical code symbol and vector semantics.
+    assert_eq!(results[0].note.id, hybrid_note.id);
+
+    let returned_ids: Vec<&NoteId> = results.iter().map(|r| &r.note.id).collect();
+    assert!(
+        returned_ids.contains(&&lexical_only_note.id),
+        "exact lexical 'simple' match must surface in hybrid RRF results"
+    );
+    assert!(
+        returned_ids.contains(&&semantic_only_note.id),
+        "conceptual pgvector HNSW match must surface in hybrid RRF results"
+    );
+    for forbidden in &forbidden_ids {
+        assert!(
+            !returned_ids.contains(&forbidden),
+            "quarantined/tombstoned note {forbidden} must never be returned"
+        );
+    }
+
+    // Verify EXPLAIN plan uses both the GIN index (idx_memory_notes_tsv) and partial HNSW index
+    // (idx_memory_notes_hnsw) under PostgreSQL's default cost-based planner.
+    let plan = store
+        .explain_hybrid_memory_query(&query, 30_000, &rrf, false)
+        .await
+        .expect("explain hybrid rrf");
+    let plan_text = plan.join("\n");
+    assert!(
+        plan_text.contains("idx_memory_notes_tsv"),
+        "expected GIN index scan on idx_memory_notes_tsv in EXPLAIN:\n{plan_text}"
+    );
+    assert!(
+        plan_text.contains("idx_memory_notes_hnsw"),
+        "expected partial HNSW index scan on idx_memory_notes_hnsw in EXPLAIN:\n{plan_text}"
+    );
+}

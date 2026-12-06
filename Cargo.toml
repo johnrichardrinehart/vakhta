@@ -15,12 +15,20 @@ publish = false
 
 [workspace.dependencies]
 axum = { version = "0.8", features = ["json", "tokio", "http1"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-core = "0.3"
+hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls-webpki-roots",
+  "json",
+  "http2",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -36,5 +44,7 @@ tokio = { version = "1", features = [
   "io-std",
   "fs",
 ] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
+x509-parser = "0.16"
