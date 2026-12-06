@@ -438,6 +438,21 @@ in
       description = "Vakhta headless static Zig 0.16 edge driver";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
+      path = [
+        pkgs.coreutils
+        pkgs.bashInteractive
+        pkgs.gnugrep
+        pkgs.findutils
+        pkgs.curl
+        pkgs.jq
+        pkgs.inetutils
+        cfg.package
+        pgWithVector
+        "/run/current-system/sw"
+      ];
+      environment = {
+        SHELL = "${pkgs.bashInteractive}/bin/bash";
+      };
       serviceConfig = {
         Type = "simple";
         User = "vakhta";
