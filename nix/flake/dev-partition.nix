@@ -69,6 +69,8 @@
 
       checks = {
         vakhta = config.packages.vakhta;
+        vakhta-driver = config.packages.vakhta-driver;
+        vakhta-driver-uz801 = config.packages.vakhta-driver-uz801;
         clippy = pkgs.rustPlatform.buildRustPackage {
           pname = "vakhta-clippy";
           version = "0.1.0";
@@ -97,6 +99,7 @@
           pkgs.rust-analyzer
           pkgs.rustc
           pkgs.rustfmt
+          pkgs.zig_0_16
         ];
         shellHook = config.pre-commit.installationScript;
       };
