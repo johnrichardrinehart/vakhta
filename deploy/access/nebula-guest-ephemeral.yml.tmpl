@@ -1,0 +1,57 @@
+# Nebula configuration template for untrusted guest devices (`guest-ephemeral` group).
+# Enforces zero lateral movement: guests can reach only the vakhta C2 gateway HTTPS port.
+# Use with Nebula-WASM (`tabnet`) or `vakhta-relay guest-tunnel` (zero root privileges).
+
+pki:
+  ca: ${VAKHTA_NEBULA_CA_CRT:-/tmp/vakhta-guest/nebula-ca.crt}
+  # Short-lived guest certificate minted per onboarding session (default TTL: 10-15 minutes).
+  cert: ${VAKHTA_NEBULA_GUEST_CERT:-/tmp/vakhta-guest/guest-ephemeral.crt}
+  key: ${VAKHTA_NEBULA_GUEST_KEY:-/tmp/vakhta-guest/guest-ephemeral.key}
+
+static_host_map:
+  # Point directly at the local zero-root `vakhta-relay guest-tunnel` UDP port when
+  # outbound UDP 4242 is blocked by corporate firewalls.
+  "${VAKHTA_LIGHTHOUSE_OVERLAY_IP:-10.77.0.1}":
+    - "${VAKHTA_GUEST_RELAY_UDP_ADDR:-127.0.0.1:42420}"
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "${VAKHTA_LIGHTHOUSE_OVERLAY_IP:-10.77.0.1}"
+
+listen:
+  host: 127.0.0.1
+  port: 0
+
+punchy:
+  # Disable direct peer hole-punching; guests communicate strictly through the allowlisted gateway.
+  punch: false
+  respond: false
+
+tun:
+  # Keep tun disabled for Nebula-WASM / userspace gvisor netstack portals.
+  disabled: true
+  drop_local_broadcast: true
+  drop_multicast: true
+  mtu: 1280
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+
+  conntrack:
+    tcp_timeout: 5m
+    udp_timeout: 1m
+    default_timeout: 5m
+
+  # Strictly allow HTTPS to the C2 gateway group only.
+  # All SSH, control-plane admin ports, and peer-to-peer Mycelium traffic are dropped.
+  outbound:
+    - port: 443
+      proto: tcp
+      groups:
+        - c2-gateway
+
+  # Deny all inbound connections to untrusted guest endpoints.
+  inbound: []

@@ -1,0 +1,64 @@
+# Nebula configuration template for owned vakhta peers (`peer` group).
+# OpenBao Nebula CA issues short-lived peer certificates (maximum TTL: 60 minutes).
+
+pki:
+  ca: ${VAKHTA_NEBULA_CA_CRT:-/run/vakhta/certs/nebula-ca.crt}
+  cert: ${VAKHTA_NEBULA_CERT:-/run/vakhta/certs/nebula-owned.crt}
+  key: ${VAKHTA_NEBULA_KEY:-/run/vakhta/certs/nebula-owned.key}
+
+static_host_map:
+  "${VAKHTA_LIGHTHOUSE_OVERLAY_IP:-10.77.0.1}":
+    - "${VAKHTA_LIGHTHOUSE_PUBLIC_ADDR}"
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "${VAKHTA_LIGHTHOUSE_OVERLAY_IP:-10.77.0.1}"
+
+listen:
+  host: 0.0.0.0
+  port: 0
+
+punchy:
+  punch: true
+  respond: true
+  delay: 1s
+
+tun:
+  disabled: false
+  dev: nebula-vakhta
+  drop_local_broadcast: true
+  drop_multicast: true
+  mtu: 1300
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+
+  conntrack:
+    tcp_timeout: 12m
+    udp_timeout: 3m
+    default_timeout: 10m
+
+  outbound:
+    - port: any
+      proto: any
+      host: any
+
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: 22
+      proto: tcp
+      groups:
+        - peer
+    - port: 443
+      proto: tcp
+      groups:
+        - peer
+    - port: 8080
+      proto: tcp
+      groups:
+        - peer

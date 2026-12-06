@@ -1,0 +1,58 @@
+# StrongSwan swanctl.conf template for owned vakhta devices.
+# Uses short-lived X.509 certificates from OpenBao PKI backed by TPM 2.0 or PIV hardware keys.
+# Do not configure static pre-shared keys (PSKs) or long-lived disk private keys.
+
+connections {
+  vakhta-owned-ikev2 {
+    version = 2
+    remote_addrs = ${VAKHTA_VPN_GATEWAY_HOST}
+    proposals = aes256gcm16-prfsha384-ecp384,chacha20poly1305-prfsha256-x25519
+    rekey_time = 10m
+    reauth_time = 15m
+    dpd_delay = 30s
+    mobike = yes
+
+    local {
+      auth = pubkey
+      # Short-lived X.509 certificate renewed before expiry from OpenBao PKI.
+      certs = ${VAKHTA_SHORTLIVED_CERT_PATH:-/run/vakhta/certs/ikev2-owned.crt}
+      id = ${VAKHTA_SPIFFE_URI}
+    }
+
+    remote {
+      auth = pubkey
+      id = ${VAKHTA_VPN_GATEWAY_SPIFFE_URI}
+      cacerts = ${VAKHTA_PKI_CA_BUNDLE:-/run/vakhta/certs/openbao-ca.crt}
+    }
+
+    children {
+      vakhta-c2 {
+        local_ts = dynamic
+        remote_ts = ${VAKHTA_C2_CIDR:-10.77.0.0/16}
+        esp_proposals = aes256gcm16-ecp384,chacha20poly1305-x25519
+        rekey_time = 10m
+        start_action = trap
+        dpd_action = restart
+      }
+    }
+  }
+}
+
+secrets {
+  # Hardware-backed key reference via PKCS#11 (YubiKey PIV or tpm2-pkcs11).
+  # Private key material never leaves the hardware module.
+  token-hw {
+    handle = ${VAKHTA_PKCS11_KEY_HANDLE}
+    module = ${VAKHTA_PKCS11_MODULE:-p11-kit-proxy}
+    slot = ${VAKHTA_PKCS11_SLOT:-0}
+  }
+}
+
+# Renewal hook example (run from systemd timer every 8 minutes for 15-minute TTL):
+#   vakhta cert-sign \
+#     --spiffe-id "${VAKHTA_SPIFFE_URI}" \
+#     --csr-file /run/vakhta/certs/ikev2-owned.csr \
+#     --key-kind tpm2 \
+#     --ttl-secs 900 \
+#     | jq -r '.certificate_pem' > /run/vakhta/certs/ikev2-owned.crt
+#   swanctl --load-all --noprompt
