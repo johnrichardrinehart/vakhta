@@ -39,6 +39,7 @@ let
             bindAddress = "0.0.0.0:8443";
             # NixOS qemu-vm.nix mounts host $SHARED_DIR via virtiofs at /tmp/shared.
             clientPkiExportDir = "/tmp/shared";
+            environmentFile = "/run/vakhta/vakhtad.env";
           };
 
           # Allow operator SSH key injection via /tmp/shared/authorized_keys at boot.
@@ -95,6 +96,7 @@ pkgs.writeShellApplication {
     set -euo pipefail
 
     state_dir="''${VAKHTA_VM_STATE_DIR:-$HOME/.local/share/vakhta-vm}"
+    extra_env_file="''${VAKHTA_VM_EXTRA_ENV:-$HOME/.config/vakhta/extra.env}"
     bind_host="''${VAKHTA_VM_BIND_HOST:-127.0.0.1}"
     https_port="''${VAKHTA_VM_HTTPS_PORT:-8443}"
     relay_port="''${VAKHTA_VM_RELAY_PORT:-8444}"
@@ -124,14 +126,19 @@ pkgs.writeShellApplication {
           state_dir="$2"
           shift 2
           ;;
+        --extra-env)
+          extra_env_file="$2"
+          shift 2
+          ;;
         -h|--help)
           cat <<'EOF'
-    Usage: vakhta-vm [--daemon|--status|--stop] [--bind-host 127.0.0.1|0.0.0.0] [--state-dir PATH]
+    Usage: vakhta-vm [--daemon|--status|--stop] [--bind-host 127.0.0.1|0.0.0.0] [--state-dir PATH] [--extra-env PATH]
 
     Launches or manages the declarative NixOS QEMU/KVM vakhta control-plane VM with:
       - PostgreSQL 19 + pgvector 0.8.7 (persistent qcow2 disk)
       - RAM-only OpenBao PKI + SSH CA (short-lived SPIFFE mTLS certs)
       - vakhtad (mTLS HTTPS on :8443), vakhta-relay (:8444), ntfy-sh (:8445), vakhta-driver
+      - Optional runtime secrets from ~/.config/vakhta/extra.env (or --extra-env) for S3 CAS and webhooks
     EOF
           exit 0
           ;;
@@ -187,8 +194,40 @@ pkgs.writeShellApplication {
       exit 0
     fi
 
-    # Clear stale ephemeral certs from any prior boot before OpenBao mints fresh ones.
-    rm -f "$pki_dir"/*.pem "$pki_dir"/*.key
+    # Clear stale ephemeral certs and optional secret env before boot.
+    rm -f "$pki_dir"/*.pem "$pki_dir"/*.key "$pki_dir/vakhtad.env"
+
+    if [ ! -e "$state_dir/extra.env.example" ]; then
+      cat > "$state_dir/extra.env.example" <<'EOF'
+    # Copy to ~/.config/vakhta/extra.env (chmod 0600) and restart vakhta-vm to enable
+    # off-box S3 CAS replication or external Tier-2/Tier-3 escalation webhooks.
+    #
+    # Single S3-compatible CAS backend (Cloudflare R2, Backblaze B2, MinIO, AWS S3):
+    # VAKHTA_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+    # VAKHTA_S3_REGION=auto
+    # VAKHTA_S3_BUCKET=vakhta-cas
+    # VAKHTA_S3_PREFIX=mycelium-v1
+    # VAKHTA_S3_ACCESS_KEY_ID=...
+    # VAKHTA_S3_SECRET_ACCESS_KEY=...
+    # VAKHTA_CAS_MIN_WRITES=1
+    #
+    # Multi-backend S3 replication (JSON array of S3BackendConfig):
+    # VAKHTA_S3_BACKENDS_JSON=[...]
+    #
+    # Tier-2 (SMS/email) and Tier-3 (voice) escalation webhooks:
+    # VAKHTA_SMS_EMAIL_WEBHOOK_URL=https://...
+    # VAKHTA_VOICE_WEBHOOK_URL=https://...
+    #
+    # Optional durable workflow Restate ingress:
+    # VAKHTA_RESTATE_INGRESS_URL=http://127.0.0.1:8080
+    EOF
+      chmod 0600 "$state_dir/extra.env.example"
+    fi
+
+    if [ -r "$extra_env_file" ]; then
+      cp -f "$extra_env_file" "$pki_dir/vakhtad.env"
+      chmod 0600 "$pki_dir/vakhtad.env"
+    fi
 
     if [ -r "$HOME/.ssh/id_ed25519.pub" ]; then
       cp -f "$HOME/.ssh/id_ed25519.pub" "$pki_dir/authorized_keys"

@@ -80,7 +80,7 @@ let
         local resp
         resp="$(bao write -format=json pki/issue/vakhta-workload \
           common_name="$cn" \
-          alt_names="localhost,vakhta.internal" \
+          alt_names="localhost,vakhta.internal,framework.mycelium.internal,vakhta-vm.mycelium.internal" \
           ip_sans="$ip_sans" \
           uri_sans="$uri_san" \
           ttl="$ttl")"
@@ -130,6 +130,12 @@ let
                      "${cfg.clientPkiExportDir}/guest-cli.key" \
                      "${cfg.clientPkiExportDir}/uz801-0.key" \
                      "${cfg.clientPkiExportDir}/uz801-1.key"
+          if [ -r "${cfg.clientPkiExportDir}/vakhtad.env" ]; then
+            install -o vakhta -g vakhta -m 0600 \
+              "${cfg.clientPkiExportDir}/vakhtad.env" /run/vakhta/vakhtad.env
+          else
+            rm -f /run/vakhta/vakhtad.env
+          fi
         fi
       ''}
     '';
@@ -171,6 +177,12 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = "Additional environment variables passed to vakhtad (for example S3 or webhook URLs).";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional runtime environment file loaded by vakhtad (for out-of-store S3 or webhook secrets).";
     };
 
     mtls = {
@@ -495,6 +507,9 @@ in
         RestartSec = "2s";
         NoNewPrivileges = true;
         PrivateTmp = true;
+      }
+      // lib.optionalAttrs (cfg.environmentFile != null) {
+        EnvironmentFile = [ "-${cfg.environmentFile}" ];
       };
     };
   };
