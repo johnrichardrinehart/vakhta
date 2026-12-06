@@ -34,9 +34,22 @@ impl fmt::Display for SessionId {
 pub struct HostId(pub String);
 
 impl HostId {
+    pub const UNASSIGNED: &'static str = "unassigned";
+
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
+    }
+
+    #[must_use]
+    pub fn unassigned() -> Self {
+        Self(Self::UNASSIGNED.to_string())
+    }
+
+    #[must_use]
+    pub fn is_unassigned(&self) -> bool {
+        let trimmed = self.0.trim();
+        trimmed.is_empty() || trimmed == Self::UNASSIGNED
     }
 
     #[must_use]
@@ -74,6 +87,7 @@ impl Epoch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
+    Pending,
     Active,
     Idle,
     Migrating,
@@ -181,6 +195,124 @@ impl SessionState {
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }
+    }
+
+    /// Create a new unassigned session waiting for a live runner to claim it.
+    #[must_use]
+    pub fn new_pending(session_id: SessionId, now_ms: u64) -> Self {
+        Self {
+            session_id,
+            host_id: HostId::unassigned(),
+            epoch: Epoch::INITIAL,
+            status: SessionStatus::Pending,
+            next_seq: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            checkpoint_cas_digest: None,
+            applied_steering_ids: BTreeSet::new(),
+            deltas: Vec::new(),
+        }
+    }
+
+    /// Assign or transfer this session to `new_host`, advancing the fencing epoch on re-claims.
+    pub fn claim_by_host(
+        &mut self,
+        new_host: HostId,
+        now_ms: u64,
+    ) -> Result<SemanticDelta, SessionError> {
+        if self.status == SessionStatus::Terminated {
+            return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+        if self.host_id == new_host && self.status == SessionStatus::Active {
+            if let Some(last) = self.deltas.last() {
+                return Ok(last.clone());
+            }
+            return Ok(SemanticDelta {
+                session_id: self.session_id.clone(),
+                epoch: self.epoch,
+                seq: self.next_seq.saturating_sub(1),
+                timestamp_ms: now_ms,
+                kind: DeltaKind::Migrated,
+                summary: format!(
+                    "session already claimed by {} at epoch {}",
+                    self.host_id,
+                    self.epoch.value()
+                ),
+                cas_digest: None,
+                payload: serde_json::json!({
+                    "from_host": self.host_id,
+                    "to_host": self.host_id,
+                    "new_epoch": self.epoch.value(),
+                    "reason": "runner_claim",
+                }),
+            });
+        }
+
+        let from_host = self.host_id.clone();
+        // Keep Epoch::INITIAL only for the first host claim of an unassigned session.
+        let is_first_claim = from_host.is_unassigned() && self.epoch == Epoch::INITIAL;
+        if !is_first_claim {
+            self.epoch = self.epoch.next();
+        }
+        self.host_id = new_host;
+        self.status = SessionStatus::Active;
+
+        let summary = format!(
+            "claimed by {} from {} at epoch {}",
+            self.host_id,
+            from_host,
+            self.epoch.value()
+        );
+        let payload = serde_json::json!({
+            "from_host": from_host,
+            "to_host": self.host_id,
+            "new_epoch": self.epoch.value(),
+            "reason": "runner_claim",
+        });
+        self.append_delta(
+            self.epoch,
+            DeltaKind::Migrated,
+            summary,
+            None,
+            payload,
+            now_ms,
+        )
+    }
+
+    /// Release this session back to the runner pool and advance the fencing epoch immediately.
+    pub fn release_to_pool(
+        &mut self,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<SemanticDelta, SessionError> {
+        if self.status == SessionStatus::Terminated {
+            return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+
+        let prev_host = self.host_id.clone();
+        self.host_id = HostId::unassigned();
+        self.status = SessionStatus::Pending;
+        self.epoch = self.epoch.next();
+
+        let summary = format!(
+            "released from {} to runner pool at epoch {} ({reason})",
+            prev_host,
+            self.epoch.value()
+        );
+        let payload = serde_json::json!({
+            "from_host": prev_host,
+            "status": "pending",
+            "reason": reason,
+            "new_epoch": self.epoch.value(),
+        });
+        self.append_delta(
+            self.epoch,
+            DeltaKind::StatusChanged,
+            summary,
+            None,
+            payload,
+            now_ms,
+        )
     }
 
     /// Verify that a writer holds the current fencing epoch.
@@ -400,5 +532,123 @@ mod tests {
         assert!(second.deduplicated);
         assert!(second.delta.is_none());
         assert_eq!(session.deltas.len(), 1);
+    }
+
+    #[test]
+    fn pending_claim_release_fences_dead_host_and_reclaims() {
+        let mut session = SessionState::new_pending(SessionId::new("sess-pool"), 100);
+        assert_eq!(session.status, SessionStatus::Pending);
+        assert!(session.host_id.is_unassigned());
+        assert_eq!(session.host_id.as_str(), HostId::UNASSIGNED);
+        assert_eq!(session.epoch, Epoch::INITIAL);
+        assert_eq!(
+            serde_json::to_value(session.status).expect("serialize status"),
+            serde_json::json!("pending")
+        );
+
+        // Steering works on a Pending session before any runner claims it.
+        let steer = SteeringIntent {
+            request_id: "init-100".to_string(),
+            session_id: SessionId::new("sess-pool"),
+            prompt: "boot task".to_string(),
+            requested_by: "operator".to_string(),
+            timestamp_ms: 101,
+        };
+        let steer_receipt = session
+            .apply_steering(&steer)
+            .expect("steering on pending session succeeds");
+        assert!(!steer_receipt.deduplicated);
+        assert_eq!(session.status, SessionStatus::Pending);
+
+        // First claim keeps Epoch::INITIAL and activates the session.
+        let claim_a = session
+            .claim_by_host(HostId::new("runner-a"), 110)
+            .expect("first claim succeeds");
+        assert_eq!(claim_a.kind, DeltaKind::Migrated);
+        assert_eq!(claim_a.epoch, Epoch::INITIAL);
+        assert_eq!(session.epoch, Epoch::INITIAL);
+        assert_eq!(session.host_id, HostId::new("runner-a"));
+        assert_eq!(session.status, SessionStatus::Active);
+        assert_eq!(claim_a.payload["from_host"], HostId::UNASSIGNED);
+        assert_eq!(claim_a.payload["to_host"], "runner-a");
+        assert_eq!(claim_a.payload["new_epoch"], 1);
+        assert_eq!(claim_a.payload["reason"], "runner_claim");
+
+        // Re-claiming by the same active host is a no-op.
+        let seq_before_noop = session.next_seq;
+        let noop = session
+            .claim_by_host(HostId::new("runner-a"), 115)
+            .expect("idempotent claim succeeds");
+        assert_eq!(noop.seq, claim_a.seq);
+        assert_eq!(session.next_seq, seq_before_noop);
+
+        // Releasing to the pool fences out runner-a immediately by bumping epoch.
+        let released = session
+            .release_to_pool("runner_lease_expired", 200)
+            .expect("release succeeds");
+        assert_eq!(released.kind, DeltaKind::StatusChanged);
+        assert_eq!(session.status, SessionStatus::Pending);
+        assert!(session.host_id.is_unassigned());
+        assert_eq!(session.epoch, Epoch(2));
+        assert_eq!(released.payload["from_host"], "runner-a");
+        assert_eq!(released.payload["status"], "pending");
+        assert_eq!(released.payload["reason"], "runner_lease_expired");
+        assert_eq!(released.payload["new_epoch"], 2);
+
+        // Stale delta from dead runner-a at epoch 1 must be rejected.
+        let stale_err = session
+            .append_delta(
+                Epoch::INITIAL,
+                DeltaKind::TurnDigest,
+                "stale turn from runner-a",
+                None,
+                Value::Null,
+                205,
+            )
+            .expect_err("dead host epoch must be fenced");
+        assert_eq!(
+            stale_err,
+            SessionError::StaleEpoch {
+                session_id: SessionId::new("sess-pool"),
+                provided: 1,
+                current: 2,
+            }
+        );
+
+        // Runner B claims the released session at a strictly higher epoch.
+        let claim_b = session
+            .claim_by_host(HostId::new("runner-b"), 210)
+            .expect("re-claim by runner-b succeeds");
+        assert_eq!(claim_b.kind, DeltaKind::Migrated);
+        assert_eq!(session.host_id, HostId::new("runner-b"));
+        assert_eq!(session.status, SessionStatus::Active);
+        assert!(session.epoch.value() > 1);
+        assert_eq!(claim_b.epoch, session.epoch);
+        assert_eq!(claim_b.payload["to_host"], "runner-b");
+        assert_eq!(claim_b.payload["new_epoch"], session.epoch.value());
+
+        // Runner B can write at its current epoch; runner A remains fenced.
+        let b_delta = session
+            .append_delta(
+                session.epoch,
+                DeltaKind::TurnDigest,
+                "runner-b resumed",
+                None,
+                Value::Null,
+                220,
+            )
+            .expect("runner-b write succeeds");
+        assert_eq!(b_delta.epoch, session.epoch);
+
+        // Terminated sessions reject claim and release.
+        session.status = SessionStatus::Terminated;
+        assert_eq!(
+            session.claim_by_host(HostId::new("runner-c"), 230),
+            Err(SessionError::Terminated(SessionId::new("sess-pool")))
+        );
+        assert_eq!(
+            session.release_to_pool("cleanup", 231),
+            Err(SessionError::Terminated(SessionId::new("sess-pool")))
+        );
     }
 }

@@ -110,6 +110,7 @@ fn to_u64(val: i64) -> Result<u64, StorageError> {
 
 fn session_status_str(status: SessionStatus) -> &'static str {
     match status {
+        SessionStatus::Pending => "pending",
         SessionStatus::Active => "active",
         SessionStatus::Idle => "idle",
         SessionStatus::Migrating => "migrating",
@@ -121,6 +122,7 @@ fn session_status_str(status: SessionStatus) -> &'static str {
 
 fn parse_session_status(raw: &str) -> Result<SessionStatus, StorageError> {
     match raw {
+        "pending" => Ok(SessionStatus::Pending),
         "active" => Ok(SessionStatus::Active),
         "idle" => Ok(SessionStatus::Idle),
         "migrating" => Ok(SessionStatus::Migrating),
