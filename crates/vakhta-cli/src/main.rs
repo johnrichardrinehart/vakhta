@@ -13,10 +13,13 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use vakhta_core::broker::{TrustMode, TrustScope};
+use vakhta_core::cloud::{AttestationReport, AttestationTech, CloudProviderKind};
 use vakhta_core::compute::ConfidentialityLevel;
+use vakhta_core::escalation::EscalationTier;
 use vakhta_core::identity::{HardwareKeyKind, SpiffeIdentity};
 use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
 use vakhta_core::now_ms;
+use vakhta_core::pubsub::TopicMessage;
 use vakhta_core::session::{HostId, SemanticDelta, SessionId};
 use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
@@ -154,6 +157,27 @@ enum Commands {
         #[command(subcommand)]
         action: NixbuildCommands,
     },
+
+    /// Provision, attest, list, and tear down ephemeral multi-cloud instances.
+    Cloud {
+        #[command(subcommand)]
+        action: CloudCommands,
+    },
+
+    /// Publish, read, and subscribe to provenance-tagged cross-agent topics.
+    Pubsub {
+        #[command(subcommand)]
+        action: PubSubCommands,
+    },
+
+    /// Advance a pending approval along the 3-tier escalation ladder or default-deny timeout.
+    Escalate {
+        /// Approval request ID (for example `apr-000001`).
+        req_id: String,
+        /// Target escalation stage (`tier2`, `tier3`, or `timeout`).
+        #[arg(long, value_enum)]
+        tier: CliEscalationTier,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -163,6 +187,8 @@ enum CliStepUpAction {
     Trust,
     Scrub,
     Archive,
+    ProvisionCloud,
+    TeardownCloud,
     Any,
 }
 
@@ -174,6 +200,8 @@ impl From<CliStepUpAction> for StepUpAction {
             CliStepUpAction::Trust => Self::SetTrustMode,
             CliStepUpAction::Scrub => Self::ScrubMemory,
             CliStepUpAction::Archive => Self::ReadDeepArchive,
+            CliStepUpAction::ProvisionCloud => Self::ProvisionCloud,
+            CliStepUpAction::TeardownCloud => Self::TeardownCloud,
             CliStepUpAction::Any => Self::AnyPrivileged,
         }
     }
@@ -365,6 +393,159 @@ enum NixbuildCommands {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCloudProvider {
+    Hetzner,
+    FlySprites,
+    ExeDev,
+    Modal,
+}
+
+impl From<CliCloudProvider> for CloudProviderKind {
+    fn from(value: CliCloudProvider) -> Self {
+        match value {
+            CliCloudProvider::Hetzner => Self::Hetzner,
+            CliCloudProvider::FlySprites => Self::FlySprites,
+            CliCloudProvider::ExeDev => Self::ExeDev,
+            CliCloudProvider::Modal => Self::Modal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAttestationTech {
+    AmdSevSnp,
+    IntelTdx,
+    LuksTangNonConfidential,
+}
+
+impl From<CliAttestationTech> for AttestationTech {
+    fn from(value: CliAttestationTech) -> Self {
+        match value {
+            CliAttestationTech::AmdSevSnp => Self::AmdSevSnp,
+            CliAttestationTech::IntelTdx => Self::IntelTdx,
+            CliAttestationTech::LuksTangNonConfidential => Self::LuksTangNonConfidential,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum CloudCommands {
+    /// Request provisioning of an ephemeral cloud instance (always requires human approval).
+    Provision {
+        #[arg(long, value_enum)]
+        provider: CliCloudProvider,
+        #[arg(long)]
+        region: String,
+        #[arg(long)]
+        instance_type: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_enum)]
+        confidentiality: CliConfidentiality,
+        #[arg(long)]
+        cost: u64,
+        #[arg(long)]
+        justification: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, default_value = "default")]
+        deployment: String,
+    },
+    /// List all tracked ephemeral cloud instances.
+    Instances,
+    /// Submit hardware SEV-SNP/TDX or non-confidential Tang attestation to release keys.
+    Attest {
+        /// Cloud instance identifier (for example `cld-000001`).
+        instance_id: String,
+        #[arg(long, value_enum)]
+        tech: CliAttestationTech,
+        #[arg(long, default_value = "")]
+        measurement: String,
+        #[arg(long)]
+        nonce: String,
+        #[arg(long)]
+        report_digest: Option<String>,
+    },
+    /// Terminate a cloud instance and immediately revoke its key release lease.
+    Teardown {
+        /// Cloud instance identifier (for example `cld-000001`).
+        instance_id: String,
+        #[arg(long, default_value = "operator")]
+        by: String,
+        #[arg(long, default_value = "manual_teardown")]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PubSubCommands {
+    /// Publish a provenance-tagged message to a cross-agent topic.
+    Publish {
+        /// Topic name (for example `build/uz801`).
+        topic: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        summary: String,
+        /// Optional JSON payload string.
+        #[arg(long)]
+        payload: Option<String>,
+        #[arg(long, value_enum, default_value = "agent")]
+        provenance: CliProvenance,
+    },
+    /// Fetch messages published to a topic since a sequence cursor.
+    Messages {
+        /// Topic name (for example `build/uz801`).
+        topic: String,
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Subscribe a session to a topic, optionally streaming live SSE messages.
+    Subscribe {
+        /// Topic name (for example `build/uz801`).
+        topic: String,
+        #[arg(long)]
+        session: String,
+        /// Keep connection open and stream live SSE messages after subscribing.
+        #[arg(long)]
+        stream: bool,
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+    },
+    /// List registered topic subscriptions.
+    Subscriptions {
+        /// Optional topic filter.
+        #[arg(long)]
+        topic: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliEscalationTier {
+    Tier2,
+    Tier3,
+    Timeout,
+}
+
+impl From<CliEscalationTier> for EscalationTier {
+    fn from(value: CliEscalationTier) -> Self {
+        match value {
+            CliEscalationTier::Tier2 => Self::Tier2SmsEmail,
+            CliEscalationTier::Tier3 => Self::Tier3Voice,
+            CliEscalationTier::Timeout => Self::DefaultDenyTimeout,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct OverrideArgs {
     /// Session identifier.
@@ -402,6 +583,7 @@ enum CliProvenance {
     Tool,
     Agent,
     Untrusted,
+    UntrustedExternal,
 }
 
 impl From<CliProvenance> for Provenance {
@@ -411,6 +593,7 @@ impl From<CliProvenance> for Provenance {
             CliProvenance::Tool => Self::VerifiedTool,
             CliProvenance::Agent => Self::TrustedAgent,
             CliProvenance::Untrusted => Self::UntrustedSource,
+            CliProvenance::UntrustedExternal => Self::UntrustedExternal,
         }
     }
 }
@@ -766,6 +949,63 @@ async fn run_attach(
                     delta.epoch.value(),
                     delta.kind,
                     delta.summary
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_pubsub_stream(
+    server: &str,
+    topic: &str,
+    since_seq: u64,
+    auth_headers: &[(&'static str, String)],
+) -> Result<(), CliError> {
+    let (host, port, base_path) = parse_server(server)?;
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let path = format!(
+        "{base_path}/v1/pubsub/stream?topic={}&since_seq={since_seq}",
+        percent_encode_query(topic)
+    );
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
+    );
+    for (name, value) in auth_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let n = reader.read_line(&mut header).await?;
+        if n == 0 || header == "\r\n" {
+            break;
+        }
+    }
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(payload) = line.strip_prefix("data:") {
+            if let Ok(msg) = serde_json::from_str::<TopicMessage>(payload.trim()) {
+                let tag = if msg.untrusted_publisher {
+                    "UNTRUSTED"
+                } else {
+                    "TRUSTED"
+                };
+                println!(
+                    "[topic={} seq={} {tag} {:?}] {}",
+                    msg.topic, msg.seq, msg.provenance, msg.summary
                 );
             }
         }
@@ -1270,6 +1510,206 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+        Commands::Cloud { action } => match action {
+            CloudCommands::Provision {
+                provider,
+                region,
+                instance_type,
+                session,
+                confidentiality,
+                cost,
+                justification,
+                host,
+                ttl_secs,
+                request_id,
+                deployment,
+            } => {
+                let req_id = request_id.unwrap_or_else(|| format!("cloud-{}", now_ms()));
+                let prov: CloudProviderKind = provider.into();
+                let level: ConfidentialityLevel = confidentiality.into();
+                let ttl_ms = ttl_secs.map(|s| s.saturating_mul(1_000));
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/cloud/provision",
+                    Some(json!({
+                        "request_id": req_id,
+                        "deployment": deployment,
+                        "provider": prov,
+                        "region": region,
+                        "instance_type": instance_type,
+                        "session_id": session,
+                        "host_id": host,
+                        "confidentiality": level,
+                        "ttl_ms": ttl_ms,
+                        "justification": justification,
+                        "estimated_cost_units": cost,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            CloudCommands::Instances => {
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::GET,
+                    "/v1/cloud/instances",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            CloudCommands::Attest {
+                instance_id,
+                tech,
+                measurement,
+                nonce,
+                report_digest,
+            } => {
+                let technology: AttestationTech = tech.into();
+                let digest = report_digest.unwrap_or_else(|| {
+                    AttestationReport::compute_digest(technology, &measurement, &nonce)
+                });
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    &format!("/v1/cloud/{instance_id}/attest"),
+                    Some(json!({
+                        "technology": technology,
+                        "measurement_hex": measurement,
+                        "nonce": nonce,
+                        "report_digest_sha256": digest,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            CloudCommands::Teardown {
+                instance_id,
+                by,
+                reason,
+            } => {
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    &format!("/v1/cloud/{instance_id}/teardown"),
+                    Some(json!({
+                        "actor": by,
+                        "reason": reason,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+        Commands::Pubsub { action } => match action {
+            PubSubCommands::Publish {
+                topic,
+                session,
+                host,
+                summary,
+                payload,
+                provenance,
+            } => {
+                let payload_val = match payload {
+                    Some(raw) => serde_json::from_str::<Value>(&raw)?,
+                    None => json!({}),
+                };
+                let prov: Provenance = provenance.into();
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/pubsub/publish",
+                    Some(json!({
+                        "topic": topic,
+                        "publisher_session": session,
+                        "publisher_host": host,
+                        "summary": summary,
+                        "payload": payload_val,
+                        "provenance": prov,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            PubSubCommands::Messages {
+                topic,
+                since_seq,
+                limit,
+            } => {
+                let path = format!(
+                    "/v1/pubsub/messages?topic={}&since_seq={since_seq}&limit={limit}",
+                    percent_encode_query(&topic)
+                );
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::GET,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            PubSubCommands::Subscribe {
+                topic,
+                session,
+                stream,
+                since_seq,
+            } => {
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/pubsub/subscriptions",
+                    Some(json!({
+                        "session_id": session,
+                        "topic": topic,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                if stream {
+                    run_pubsub_stream(&cli.server, &topic, since_seq, &auth_headers).await?;
+                }
+            }
+            PubSubCommands::Subscriptions { topic } => {
+                let path = match topic {
+                    Some(ref t) if !t.trim().is_empty() => {
+                        format!("/v1/pubsub/subscriptions?topic={}", percent_encode_query(t))
+                    }
+                    _ => "/v1/pubsub/subscriptions".to_string(),
+                };
+                let resp = send_json_request_with_headers(
+                    &cli.server,
+                    Method::GET,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+        Commands::Escalate { req_id, tier } => {
+            let target_tier: EscalationTier = tier.into();
+            let resp = send_json_request_with_headers(
+                &cli.server,
+                Method::POST,
+                &format!("/v1/approvals/{req_id}/escalate"),
+                Some(json!({
+                    "tier": target_tier,
+                })),
+                &auth_headers,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
     }
     Ok(())
 }
@@ -1484,6 +1924,185 @@ mod tests {
             cli.command,
             Commands::Nixbuild {
                 action: NixbuildCommands::Submit { cost: 150, .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "cloud",
+            "provision",
+            "--provider",
+            "hetzner",
+            "--region",
+            "fsn1",
+            "--instance-type",
+            "ccx23-sev",
+            "--session",
+            "sess-cvm",
+            "--confidentiality",
+            "confidential",
+            "--cost",
+            "300",
+            "--justification",
+            "spin up CVM",
+            "--ttl-secs",
+            "1800",
+        ])
+        .expect("cloud provision");
+        assert!(matches!(
+            cli.command,
+            Commands::Cloud {
+                action: CloudCommands::Provision {
+                    provider: CliCloudProvider::Hetzner,
+                    cost: 300,
+                    ttl_secs: Some(1800),
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["vakhta", "cloud", "instances"]).expect("cloud instances");
+        assert!(matches!(
+            cli.command,
+            Commands::Cloud {
+                action: CloudCommands::Instances
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "cloud",
+            "attest",
+            "cld-000001",
+            "--tech",
+            "amd-sev-snp",
+            "--measurement",
+            "a1b2c3",
+            "--nonce",
+            "nonce123",
+        ])
+        .expect("cloud attest");
+        assert!(matches!(
+            cli.command,
+            Commands::Cloud {
+                action: CloudCommands::Attest {
+                    tech: CliAttestationTech::AmdSevSnp,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "cloud",
+            "teardown",
+            "cld-000001",
+            "--by",
+            "john",
+            "--reason",
+            "done",
+        ])
+        .expect("cloud teardown");
+        assert!(matches!(
+            cli.command,
+            Commands::Cloud {
+                action: CloudCommands::Teardown { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "pubsub",
+            "publish",
+            "build/uz801",
+            "--session",
+            "sess-a",
+            "--host",
+            "framie",
+            "--summary",
+            "image built",
+            "--payload",
+            "{\"ok\":true}",
+        ])
+        .expect("pubsub publish");
+        assert!(matches!(
+            cli.command,
+            Commands::Pubsub {
+                action: PubSubCommands::Publish { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "pubsub",
+            "messages",
+            "build/uz801",
+            "--since-seq",
+            "2",
+            "--limit",
+            "25",
+        ])
+        .expect("pubsub messages");
+        assert!(matches!(
+            cli.command,
+            Commands::Pubsub {
+                action: PubSubCommands::Messages {
+                    since_seq: 2,
+                    limit: 25,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "pubsub",
+            "subscribe",
+            "build/uz801",
+            "--session",
+            "sess-b",
+            "--stream",
+        ])
+        .expect("pubsub subscribe");
+        assert!(matches!(
+            cli.command,
+            Commands::Pubsub {
+                action: PubSubCommands::Subscribe { stream: true, .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "pubsub",
+            "subscriptions",
+            "--topic",
+            "build/uz801",
+        ])
+        .expect("pubsub subscriptions");
+        assert!(matches!(
+            cli.command,
+            Commands::Pubsub {
+                action: PubSubCommands::Subscriptions { topic: Some(_) }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["vakhta", "escalate", "apr-000001", "--tier", "tier2"])
+            .expect("escalate tier2");
+        assert!(matches!(
+            cli.command,
+            Commands::Escalate {
+                tier: CliEscalationTier::Tier2,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["vakhta", "escalate", "apr-000001", "--tier", "timeout"])
+            .expect("escalate timeout");
+        assert!(matches!(
+            cli.command,
+            Commands::Escalate {
+                tier: CliEscalationTier::Timeout,
+                ..
             }
         ));
     }
