@@ -1,17 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519, SanType};
+use reqwest::{Client, Identity, Method};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::cloud::{AttestationReport, AttestationTech, CloudProviderKind};
 use vakhta_core::compute::ConfidentialityLevel;
@@ -25,7 +25,7 @@ use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
 #[derive(Debug, Error)]
 enum CliError {
-    #[error("invalid server URL (expected http://host:port): {0}")]
+    #[error("invalid server URL (expected http:// or https://): {0}")]
     InvalidUrl(String),
     #[error("HTTP request failed: {0}")]
     Http(String),
@@ -42,13 +42,25 @@ enum CliError {
 #[derive(Debug, Parser)]
 #[command(name = "vakhta", about = "CLI for the vakhta control plane")]
 struct Cli {
-    /// Base HTTP URL of the vakhta control plane.
+    /// Base HTTP or HTTPS URL of the vakhta control plane.
     #[arg(
         long,
         env = "VAKHTA_SERVER_URL",
         default_value = "http://127.0.0.1:8080"
     )]
     server: String,
+
+    /// Path to a PEM CA certificate bundle trusted for HTTPS connections.
+    #[arg(long, global = true, env = "VAKHTA_TLS_CA")]
+    tls_ca: Option<PathBuf>,
+
+    /// Path to a PEM client certificate chain presented for mTLS authentication.
+    #[arg(long, global = true, env = "VAKHTA_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to a PEM client private key paired with `--tls-cert`.
+    #[arg(long, global = true, env = "VAKHTA_TLS_KEY")]
+    tls_key: Option<PathBuf>,
 
     /// Optional SPIFFE identity URI attached via `X-SPIFFE-ID`.
     #[arg(long, global = true, env = "VAKHTA_SPIFFE_ID")]
@@ -65,13 +77,17 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// List sessions grouped by classification group and facet.
-    Sessions,
+    Sessions {
+        /// Output raw JSON instead of grouped human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 
-    /// Attach to a session SSE event stream.
+    /// Attach to a session SSE event stream or live raw PTY.
     Attach {
         /// Session identifier.
         id: String,
-        /// Observe events without sending interactive steering prompts.
+        /// Observe events without sending interactive steering prompts or PTY input.
         #[arg(long)]
         read_only: bool,
         /// Catch up from deltas strictly after this sequence number.
@@ -80,6 +96,18 @@ enum Commands {
         /// Operator name recorded on interactive steering intents.
         #[arg(long, default_value = "operator")]
         by: String,
+        /// Attach to a live raw PTY proxied through `vakhtad` and `vakhta-driver`.
+        #[arg(long)]
+        pty: bool,
+        /// Optional shell command executed inside the PTY (`--pty` mode).
+        #[arg(long)]
+        cmd: Option<String>,
+        /// Initial PTY rows (`--pty` mode).
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        /// Initial PTY columns (`--pty` mode).
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
     },
 
     /// Send an idempotent steering prompt to a session.
@@ -669,76 +697,157 @@ fn parse_scope(raw: &str) -> Result<Scope, CliError> {
     )))
 }
 
-fn parse_server(url: &str) -> Result<(String, u16, String), CliError> {
-    let stripped = url
-        .strip_prefix("http://")
-        .ok_or_else(|| CliError::InvalidUrl(url.to_string()))?;
-    let (host_port, base_path) = match stripped.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
-        None => (stripped, String::new()),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => {
-            let port_num = p
-                .parse::<u16>()
-                .map_err(|_| CliError::InvalidUrl(url.to_string()))?;
-            (h.to_string(), port_num)
+#[derive(Clone)]
+struct VakhtaClient {
+    base_url: String,
+    http: Client,
+}
+
+fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, CliError> {
+    let iter = CertificateDer::pem_file_iter(path).map_err(|err| {
+        CliError::InvalidArg(format!("read PEM certificate {}: {err}", path.display()))
+    })?;
+    let mut certs = Vec::new();
+    for item in iter {
+        let cert = item.map_err(|err| {
+            CliError::InvalidArg(format!("decode PEM certificate {}: {err}", path.display()))
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(CliError::InvalidArg(format!(
+            "certificate file {} contains no certificates",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+fn load_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, CliError> {
+    PrivateKeyDer::from_pem_file(path).map_err(|err| {
+        CliError::InvalidArg(format!("read PEM private key {}: {err}", path.display()))
+    })
+}
+
+impl VakhtaClient {
+    fn from_cli(cli: &Cli) -> Result<Self, CliError> {
+        let base_url = cli.server.trim().trim_end_matches('/').to_string();
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err(CliError::InvalidUrl(cli.server.clone()));
         }
-        None => (host_port.to_string(), 80),
-    };
-    Ok((host, port, base_path))
+
+        let client_cert_pair = match (&cli.tls_cert, &cli.tls_key) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            (None, None) => None,
+            _ => {
+                return Err(CliError::InvalidArg(
+                    "--tls-cert and --tls-key must both be provided".to_string(),
+                ));
+            }
+        };
+
+        let mut builder = Client::builder();
+
+        if let Some(ca_path) = cli.tls_ca.as_deref() {
+            let ca_certs = load_pem_certs(ca_path)?;
+            let mut roots = RootCertStore::empty();
+            for cert in ca_certs {
+                roots.add(cert).map_err(|err| {
+                    CliError::InvalidArg(format!("invalid CA certificate: {err}"))
+                })?;
+            }
+            #[allow(deprecated)] // ring is the locked offline crypto provider in Cargo.lock
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls_builder = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|err| CliError::Http(format!("configure TLS 1.3 client: {err}")))?
+                .with_root_certificates(roots);
+            let mut tls_cfg = if let Some((cert_path, key_path)) = client_cert_pair {
+                let chain = load_pem_certs(cert_path)?;
+                let key = load_pem_key(key_path)?;
+                tls_builder
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|err| {
+                        CliError::InvalidArg(format!("invalid client mTLS key: {err}"))
+                    })?
+            } else {
+                tls_builder.with_no_client_auth()
+            };
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            builder = builder.use_preconfigured_tls(tls_cfg);
+        } else if let Some((cert_path, key_path)) = client_cert_pair {
+            let mut combined = fs::read(cert_path)?;
+            combined.push(b'\n');
+            combined.extend_from_slice(&fs::read(key_path)?);
+            let identity = Identity::from_pem(&combined).map_err(|err| {
+                CliError::InvalidArg(format!("load mTLS client identity PEM: {err}"))
+            })?;
+            builder = builder.identity(identity);
+        }
+
+        let http = builder
+            .build()
+            .map_err(|err| CliError::Http(format!("build HTTP client: {err}")))?;
+
+        Ok(Self { base_url, http })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    async fn open_sse(
+        &self,
+        path: &str,
+        extra_headers: &[(&str, String)],
+    ) -> Result<reqwest::Response, CliError> {
+        let mut req = self
+            .http
+            .get(self.url(path))
+            .header("accept", "text/event-stream");
+        for (name, value) in extra_headers {
+            req = req.header(*name, value.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| CliError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CliError::Server {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp)
+    }
 }
 
 async fn send_json_request_with_headers(
-    server: &str,
+    client: &VakhtaClient,
     method: Method,
     path: &str,
     body: Option<Value>,
     extra_headers: &[(&str, String)],
 ) -> Result<Value, CliError> {
-    let (host, port, base_path) = parse_server(server)?;
-    let stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let full_path = format!("{base_path}{path}");
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(full_path)
-        .header("host", format!("{host}:{port}"));
-
+    let mut builder = client.http.request(method, client.url(path));
     for (name, value) in extra_headers {
         builder = builder.header(*name, value.as_str());
     }
+    if let Some(val) = body {
+        builder = builder.json(&val);
+    }
 
-    let payload = if let Some(val) = body {
-        builder = builder.header("content-type", "application/json");
-        Bytes::from(serde_json::to_vec(&val)?)
-    } else {
-        Bytes::new()
-    };
-
-    let req = builder
-        .body(Full::new(payload))
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    let resp = sender
-        .send_request(req)
+    let resp = builder
+        .send()
         .await
         .map_err(|e| CliError::Http(e.to_string()))?;
     let status = resp.status();
     let bytes = resp
-        .into_body()
-        .collect()
+        .bytes()
         .await
-        .map_err(|e| CliError::Http(e.to_string()))?
-        .to_bytes();
+        .map_err(|e| CliError::Http(e.to_string()))?;
 
     if !status.is_success() {
         return Err(CliError::Server {
@@ -868,40 +977,44 @@ fn format_grouped_sessions(sessions: &[Value]) -> String {
     out
 }
 
+async fn stream_sse_lines<F>(mut resp: reqwest::Response, mut on_data: F) -> Result<(), CliError>
+where
+    F: FnMut(&str),
+{
+    let mut pending = String::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?
+    {
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = pending.find('\n') {
+            let line = pending[..pos].trim_end_matches('\r');
+            if let Some(payload) = line.strip_prefix("data:") {
+                on_data(payload.trim());
+            }
+            pending.drain(..=pos);
+        }
+    }
+    if let Some(payload) = pending.trim_end_matches('\r').strip_prefix("data:") {
+        on_data(payload.trim());
+    }
+    Ok(())
+}
+
 async fn run_attach(
-    server: &str,
+    client: &VakhtaClient,
     id: &str,
     read_only: bool,
     since_seq: u64,
     by: &str,
     auth_headers: &[(&'static str, String)],
 ) -> Result<(), CliError> {
-    let (host, port, base_path) = parse_server(server)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    let path = format!("{base_path}/v1/sessions/{id}/events?since_seq={since_seq}");
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
-    );
-    for (name, value) in auth_headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
-
-    let mut reader = BufReader::new(stream);
-    let mut header = String::new();
-    loop {
-        header.clear();
-        let n = reader.read_line(&mut header).await?;
-        if n == 0 || header == "\r\n" {
-            break;
-        }
-    }
+    let path = format!("/v1/sessions/{id}/events?since_seq={since_seq}");
+    let resp = client.open_sse(&path, auth_headers).await?;
 
     if !read_only {
-        let server_owned = server.to_string();
+        let client_owned = client.clone();
         let id_owned = id.to_string();
         let by_owned = by.to_string();
         let headers_owned = auth_headers.to_vec();
@@ -919,7 +1032,7 @@ async fn run_attach(
                 }
                 let req_id = format!("cli-{}", now_ms());
                 let _ = send_json_request_with_headers(
-                    &server_owned,
+                    &client_owned,
                     Method::POST,
                     &format!("/v1/sessions/{id_owned}/steer"),
                     Some(json!({
@@ -934,83 +1047,153 @@ async fn run_attach(
         });
     }
 
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
+    stream_sse_lines(resp, |payload| {
+        if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload) {
+            println!(
+                "[seq={} epoch={} {:?}] {}",
+                delta.seq,
+                delta.epoch.value(),
+                delta.kind,
+                delta.summary
+            );
         }
-        if let Some(payload) = line.strip_prefix("data:") {
-            if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
-                println!(
-                    "[seq={} epoch={} {:?}] {}",
-                    delta.seq,
-                    delta.epoch.value(),
-                    delta.kind,
-                    delta.summary
-                );
-            }
-        }
+    })
+    .await
+}
+
+async fn run_attach_pty(
+    client: &VakhtaClient,
+    id: &str,
+    read_only: bool,
+    cmd: Option<String>,
+    rows: u16,
+    cols: u16,
+    auth_headers: &[(&'static str, String)],
+) -> Result<(), CliError> {
+    let argv = match cmd {
+        Some(command) => vec!["/bin/sh".to_string(), "-c".to_string(), command],
+        None => vec!["/bin/sh".to_string()],
+    };
+
+    let open_resp = send_json_request_with_headers(
+        client,
+        Method::POST,
+        &format!("/v1/sessions/{id}/pty/open"),
+        Some(json!({
+            "argv": argv,
+            "rows": rows,
+            "cols": cols,
+        })),
+        auth_headers,
+    )
+    .await?;
+
+    if open_resp["ok"] != json!(true) {
+        return Err(CliError::Http(format!("pty_open failed: {open_resp}")));
     }
-    Ok(())
+
+    let stdin_task = if read_only {
+        None
+    } else {
+        let client_owned = client.clone();
+        let id_owned = id.to_string();
+        let headers_owned = auth_headers.to_vec();
+        Some(tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stdin.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let data = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if send_json_request_with_headers(
+                    &client_owned,
+                    Method::POST,
+                    &format!("/v1/sessions/{id_owned}/pty/write"),
+                    Some(json!({ "data": data })),
+                    &headers_owned,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    };
+
+    let mut stdout = tokio::io::stdout();
+    let loop_result: Result<(), CliError> = loop {
+        match send_json_request_with_headers(
+            client,
+            Method::POST,
+            &format!("/v1/sessions/{id}/pty/read"),
+            Some(json!({ "timeout_ms": 150 })),
+            auth_headers,
+        )
+        .await
+        {
+            Ok(chunk) => {
+                if let Some(data) = chunk["data"].as_str() {
+                    if !data.is_empty() {
+                        if let Err(err) = stdout.write_all(data.as_bytes()).await {
+                            break Err(CliError::Io(err));
+                        }
+                        if let Err(err) = stdout.flush().await {
+                            break Err(CliError::Io(err));
+                        }
+                    }
+                }
+                if chunk["ok"] != json!(true) || chunk["exited"] == json!(true) {
+                    break Ok(());
+                }
+            }
+            Err(err) => break Err(err),
+        }
+    };
+
+    if let Some(handle) = stdin_task {
+        handle.abort();
+    }
+
+    let _ = send_json_request_with_headers(
+        client,
+        Method::POST,
+        &format!("/v1/sessions/{id}/pty/close"),
+        None,
+        auth_headers,
+    )
+    .await;
+
+    loop_result
 }
 
 async fn run_pubsub_stream(
-    server: &str,
+    client: &VakhtaClient,
     topic: &str,
     since_seq: u64,
     auth_headers: &[(&'static str, String)],
 ) -> Result<(), CliError> {
-    let (host, port, base_path) = parse_server(server)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
     let path = format!(
-        "{base_path}/v1/pubsub/stream?topic={}&since_seq={since_seq}",
+        "/v1/pubsub/stream?topic={}&since_seq={since_seq}",
         percent_encode_query(topic)
     );
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
-    );
-    for (name, value) in auth_headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
+    let resp = client.open_sse(&path, auth_headers).await?;
 
-    let mut reader = BufReader::new(stream);
-    let mut header = String::new();
-    loop {
-        header.clear();
-        let n = reader.read_line(&mut header).await?;
-        if n == 0 || header == "\r\n" {
-            break;
+    stream_sse_lines(resp, |payload| {
+        if let Ok(msg) = serde_json::from_str::<TopicMessage>(payload) {
+            let tag = if msg.untrusted_publisher {
+                "UNTRUSTED"
+            } else {
+                "TRUSTED"
+            };
+            println!(
+                "[topic={} seq={} {tag} {:?}] {}",
+                msg.topic, msg.seq, msg.provenance, msg.summary
+            );
         }
-    }
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        if let Some(payload) = line.strip_prefix("data:") {
-            if let Ok(msg) = serde_json::from_str::<TopicMessage>(payload.trim()) {
-                let tag = if msg.untrusted_publisher {
-                    "UNTRUSTED"
-                } else {
-                    "TRUSTED"
-                };
-                println!(
-                    "[topic={} seq={} {tag} {:?}] {}",
-                    msg.topic, msg.seq, msg.provenance, msg.summary
-                );
-            }
-        }
-    }
-    Ok(())
+    })
+    .await
 }
 
 fn build_auth_headers(cli: &Cli) -> Vec<(&'static str, String)> {
@@ -1029,27 +1212,40 @@ fn build_auth_headers(cli: &Cli) -> Vec<(&'static str, String)> {
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    let client = VakhtaClient::from_cli(&cli)?;
     let auth_headers = build_auth_headers(&cli);
     match cli.command {
-        Commands::Sessions => {
+        Commands::Sessions { json: as_json } => {
             let val = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::GET,
                 "/v1/sessions",
                 None,
                 &auth_headers,
             )
             .await?;
-            let list = val.as_array().cloned().unwrap_or_default();
-            print!("{}", format_grouped_sessions(&list));
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let list = val.as_array().cloned().unwrap_or_default();
+                print!("{}", format_grouped_sessions(&list));
+            }
         }
         Commands::Attach {
             id,
             read_only,
             since_seq,
             by,
+            pty,
+            cmd,
+            rows,
+            cols,
         } => {
-            run_attach(&cli.server, &id, read_only, since_seq, &by, &auth_headers).await?;
+            if pty {
+                run_attach_pty(&client, &id, read_only, cmd, rows, cols, &auth_headers).await?;
+            } else {
+                run_attach(&client, &id, read_only, since_seq, &by, &auth_headers).await?;
+            }
         }
         Commands::Steer {
             id,
@@ -1059,7 +1255,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             let req_id = request_id.unwrap_or_else(|| format!("steer-{}", now_ms()));
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 &format!("/v1/sessions/{id}/steer"),
                 Some(json!({
@@ -1074,7 +1270,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Override(args) => {
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 &format!("/v1/sessions/{}/override", args.id),
                 Some(json!({
@@ -1117,7 +1313,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 CliTrustMode::Untrusted => TrustMode::Untrusted,
             };
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 "/v1/trust-mode",
                 Some(json!({
@@ -1131,7 +1327,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Approve { req_id, by } => {
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 &format!("/v1/approvals/{req_id}/resolve"),
                 Some(json!({
@@ -1145,7 +1341,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Reject { req_id, by, reason } => {
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 &format!("/v1/approvals/{req_id}/resolve"),
                 Some(json!({
@@ -1169,7 +1365,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let parsed_scope = parse_scope(&scope)?;
                 let prov: Provenance = provenance.into();
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/memory/notes",
                     Some(json!({
@@ -1192,7 +1388,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } => {
                 let parsed_scope = parse_scope(&scope)?;
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/memory/query",
                     Some(json!({
@@ -1212,7 +1408,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 weight,
             } => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/memory/feedback",
                     Some(json!({
@@ -1232,7 +1428,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 reason,
             } => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/memory/feedback",
                     Some(json!({
@@ -1253,7 +1449,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 reason,
             } => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     &format!("/v1/memory/scrub/{note_id}"),
                     Some(json!({
@@ -1283,7 +1479,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let resp = if let Some(pubkey_path) = args.ssh_pubkey_file {
                 let public_key = fs::read_to_string(&pubkey_path)?;
                 send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/certs/sign-ssh",
                     Some(json!({
@@ -1305,7 +1501,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     None => generate_ephemeral_csr(&identity)?,
                 };
                 send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/certs/sign-csr",
                     Some(json!({
@@ -1335,14 +1531,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if args.deep {
                 path.push_str("&deep=true");
             }
-            let val = send_json_request_with_headers(
-                &cli.server,
-                Method::GET,
-                &path,
-                None,
-                &auth_headers,
-            )
-            .await?;
+            let val =
+                send_json_request_with_headers(&client, Method::GET, &path, None, &auth_headers)
+                    .await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
@@ -1364,7 +1555,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let stepup_action: StepUpAction = action.into();
                 let headers = vec![("x-spiffe-id", guest_id.to_uri())];
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/stepup/challenge",
                     Some(json!({
@@ -1389,7 +1580,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let verification_method: StepUpVerificationMethod = method.into();
                 let headers = vec![("x-spiffe-id", approver.to_uri())];
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     &format!("/v1/stepup/{challenge_id}/verify"),
                     Some(json!({
@@ -1410,7 +1601,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .map_err(|err| CliError::InvalidArg(err.to_string()))?;
                 let headers = vec![("x-spiffe-id", approver.to_uri())];
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     &format!("/v1/stepup/{challenge_id}/reject"),
                     Some(json!({
@@ -1423,7 +1614,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             StepUpCommands::List => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::GET,
                     "/v1/stepup/challenges",
                     None,
@@ -1436,7 +1627,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Compute { action } => match action {
             ComputeCommands::Hosts => {
                 let val = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::GET,
                     "/v1/compute/hosts",
                     None,
@@ -1456,7 +1647,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } => {
                 let level: ConfidentialityLevel = confidentiality.into();
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/compute/schedule",
                     Some(json!({
@@ -1489,7 +1680,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } => {
                 let req_id = request_id.unwrap_or_else(|| format!("nixbuild-{}", now_ms()));
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/providers/nixbuild/submit",
                     Some(json!({
@@ -1529,7 +1720,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let level: ConfidentialityLevel = confidentiality.into();
                 let ttl_ms = ttl_secs.map(|s| s.saturating_mul(1_000));
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/cloud/provision",
                     Some(json!({
@@ -1552,7 +1743,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             CloudCommands::Instances => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::GET,
                     "/v1/cloud/instances",
                     None,
@@ -1573,7 +1764,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     AttestationReport::compute_digest(technology, &measurement, &nonce)
                 });
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     &format!("/v1/cloud/{instance_id}/attest"),
                     Some(json!({
@@ -1593,7 +1784,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 reason,
             } => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     &format!("/v1/cloud/{instance_id}/teardown"),
                     Some(json!({
@@ -1621,7 +1812,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
                 let prov: Provenance = provenance.into();
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/pubsub/publish",
                     Some(json!({
@@ -1647,7 +1838,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     percent_encode_query(&topic)
                 );
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::GET,
                     &path,
                     None,
@@ -1663,7 +1854,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 since_seq,
             } => {
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::POST,
                     "/v1/pubsub/subscriptions",
                     Some(json!({
@@ -1675,7 +1866,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 if stream {
-                    run_pubsub_stream(&cli.server, &topic, since_seq, &auth_headers).await?;
+                    run_pubsub_stream(&client, &topic, since_seq, &auth_headers).await?;
                 }
             }
             PubSubCommands::Subscriptions { topic } => {
@@ -1686,7 +1877,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     _ => "/v1/pubsub/subscriptions".to_string(),
                 };
                 let resp = send_json_request_with_headers(
-                    &cli.server,
+                    &client,
                     Method::GET,
                     &path,
                     None,
@@ -1699,7 +1890,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Escalate { req_id, tier } => {
             let target_tier: EscalationTier = tier.into();
             let resp = send_json_request_with_headers(
-                &cli.server,
+                &client,
                 Method::POST,
                 &format!("/v1/approvals/{req_id}/escalate"),
                 Some(json!({
@@ -1730,7 +1921,42 @@ mod tests {
     #[test]
     fn parses_all_required_subcommands() {
         let cli = Cli::try_parse_from(["vakhta", "sessions"]).expect("sessions");
-        assert!(matches!(cli.command, Commands::Sessions));
+        assert!(matches!(cli.command, Commands::Sessions { json: false }));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "--server",
+            "https://127.0.0.1:8443",
+            "--tls-ca",
+            "/etc/vakhta/ca.pem",
+            "--tls-cert",
+            "/etc/vakhta/client.pem",
+            "--tls-key",
+            "/etc/vakhta/client.key",
+            "sessions",
+            "--json",
+        ])
+        .expect("sessions https mtls json");
+        assert_eq!(cli.server, "https://127.0.0.1:8443");
+        assert!(cli.tls_ca.is_some());
+        assert!(cli.tls_cert.is_some());
+        assert!(cli.tls_key.is_some());
+        assert!(matches!(cli.command, Commands::Sessions { json: true }));
+
+        let cli = Cli::try_parse_from([
+            "vakhta", "attach", "sess-1", "--pty", "--cmd", "echo hi", "--rows", "40", "--cols",
+            "120",
+        ])
+        .expect("attach pty");
+        assert!(matches!(
+            cli.command,
+            Commands::Attach {
+                pty: true,
+                rows: 40,
+                cols: 120,
+                ..
+            }
+        ));
 
         let cli =
             Cli::try_parse_from(["vakhta", "attach", "sess-1", "--read-only"]).expect("attach");

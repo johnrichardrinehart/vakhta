@@ -12,11 +12,10 @@ path = "src/main.rs"
 [dependencies]
 vakhta-core = { path = "../vakhta-core" }
 clap.workspace = true
-http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
