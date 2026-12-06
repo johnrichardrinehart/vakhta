@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -20,13 +21,18 @@ use vakhta_core::broker::{
     CapabilityRequest, TrustMode, TrustScope,
 };
 use vakhta_core::classifier::{HumanOverrides, SessionClassification, SignalUpdate};
-use vakhta_core::compute::{ComputeError, ComputeHost, PlacementDecision, WorkloadSpec};
+use vakhta_core::cloud::{AttestationReport, CloudError, CloudInstance, ProvisioningPolicy};
+use vakhta_core::compute::{
+    AttestationStatus, ComputeError, ComputeHost, PlacementDecision, WorkloadSpec,
+};
+use vakhta_core::escalation::{EscalationEvent, EscalationPolicy, EscalationTier};
 use vakhta_core::identity::{HardwareCsrMetadata, IdentityError, SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::memory::{
     AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
     QuarantineStatus, RankedMemory, Scope, ScrubResult,
 };
 use vakhta_core::now_ms;
+use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
 use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SteeringIntent,
     SteeringReceipt,
@@ -41,16 +47,23 @@ use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 use crate::classifier_worker::{
     ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
 };
+use crate::cloud::{
+    CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp, CloudTeardownReq,
+    CloudTeardownResp, build_compute_host_for_instance,
+};
 use crate::compute::ComputeFabric;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
-use crate::notifier::{ApprovalNotification, ApprovalNotifier};
+use crate::notifier::{
+    ApprovalNotification, ApprovalNotifier, EscalationAlert, RecordingTieredNotifier,
+    TieredNotifier,
+};
 use crate::openbao::{
     OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
 };
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ControlPlaneOptions {
     pub pg: Option<PgProjectionStore>,
     pub restate_client: Option<RestateClient>,
@@ -63,15 +76,43 @@ pub struct ControlPlaneOptions {
     pub llm_classifier: Option<LlmClassifierConfig>,
     /// Allowlist, flag filter, and budget policy for the `nixbuild.net` capability provider.
     pub nixbuild_policy: NixBuildPolicy,
+    /// Optional multi-tier approval escalation notifier (Tier 1 ntfy, Tier 2 SMS/email, Tier 3 voice).
+    pub tiered_notifier: Option<Arc<dyn TieredNotifier>>,
+    /// Optional cloud provisioning policy override.
+    pub cloud_policy: Option<ProvisioningPolicy>,
+    /// Optional 3-tier approval escalation policy override.
+    pub escalation_policy: Option<EscalationPolicy>,
+}
+
+impl fmt::Debug for ControlPlaneOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlPlaneOptions")
+            .field("pg", &self.pg.is_some())
+            .field("restate_client", &self.restate_client.is_some())
+            .field("openbao", &self.openbao.is_some())
+            .field(
+                "openbao_ephemeral_token",
+                &self.openbao_ephemeral_token.is_some(),
+            )
+            .field("require_spiffe_auth", &self.require_spiffe_auth)
+            .field("llm_classifier", &self.llm_classifier)
+            .field("nixbuild_policy", &self.nixbuild_policy)
+            .field("tiered_notifier", &self.tiered_notifier.is_some())
+            .field("cloud_policy", &self.cloud_policy)
+            .field("escalation_policy", &self.escalation_policy)
+            .finish()
+    }
 }
 
 /// Shared control-plane runtime holding authoritative state, CAS, notifiers, and live streams.
 pub struct ControlPlane {
     inner: RwLock<ControlPlaneSnapshot>,
     streams: RwLock<BTreeMap<SessionId, broadcast::Sender<SemanticDelta>>>,
+    topic_streams: RwLock<BTreeMap<String, broadcast::Sender<TopicMessage>>>,
     snapshot_store: Arc<dyn SnapshotStore>,
     cas: Arc<MultiBackendCas>,
     notifier: Arc<dyn ApprovalNotifier>,
+    tiered_notifier: Arc<dyn TieredNotifier>,
     restate: Arc<RestateAwakeableRegistry>,
     pg: Option<PgProjectionStore>,
     openbao: Option<OpenBaoClient>,
@@ -103,8 +144,14 @@ impl ControlPlane {
         notifier: Arc<dyn ApprovalNotifier>,
         options: ControlPlaneOptions,
     ) -> Result<Arc<Self>, StorageError> {
-        let restored = snapshot_store.load()?.unwrap_or_default();
+        let mut restored = snapshot_store.load()?.unwrap_or_default();
         cas.restore_tombstones(restored.cas_tombstones.iter().cloned());
+        if let Some(cloud_policy) = options.cloud_policy {
+            restored.cloud.policy = cloud_policy;
+        }
+        if let Some(escalation_policy) = options.escalation_policy {
+            restored.escalation.policy = escalation_policy;
+        }
 
         let restate = match options.restate_client {
             Some(client) => Arc::new(RestateAwakeableRegistry::with_remote(client)),
@@ -126,17 +173,29 @@ impl ControlPlane {
             streams.insert(sid.clone(), tx);
         }
 
+        let mut topic_streams = BTreeMap::new();
+        for topic in restored.pubsub.topics.keys() {
+            let (tx, _) = broadcast::channel(256);
+            topic_streams.insert(topic.clone(), tx);
+        }
+
         let classifier = match options.llm_classifier {
             Some(cfg) => EventDrivenClassifier::with_llm(cfg).unwrap_or_default(),
             None => EventDrivenClassifier::new(),
         };
 
+        let tiered_notifier = options
+            .tiered_notifier
+            .unwrap_or_else(|| Arc::new(RecordingTieredNotifier::new()));
+
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
             streams: RwLock::new(streams),
+            topic_streams: RwLock::new(topic_streams),
             snapshot_store,
             cas,
             notifier,
+            tiered_notifier,
             restate,
             pg: options.pg,
             openbao: options.openbao,
@@ -167,6 +226,11 @@ impl ControlPlane {
         self.openbao.as_ref()
     }
 
+    #[must_use]
+    pub fn tiered_notifier(&self) -> &Arc<dyn TieredNotifier> {
+        &self.tiered_notifier
+    }
+
     fn persist_locked(&self, state: &mut ControlPlaneSnapshot) -> Result<(), ApiError> {
         state.cas_tombstones = self.cas.tombstones();
         self.snapshot_store.save(state).map_err(ApiError::from)
@@ -183,6 +247,99 @@ impl ControlPlane {
     fn publish_delta(&self, delta: &SemanticDelta) {
         let tx = self.channel_for(&delta.session_id);
         let _ = tx.send(delta.clone());
+    }
+
+    fn topic_channel_for(&self, topic: &str) -> broadcast::Sender<TopicMessage> {
+        let mut streams = self.topic_streams.write().expect("lock poisoned");
+        streams
+            .entry(topic.to_string())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .clone()
+    }
+
+    fn publish_topic_message(&self, message: &TopicMessage) {
+        let tx = self.topic_channel_for(&message.topic);
+        let _ = tx.send(message.clone());
+    }
+
+    /// Dispatch Tier 1 (`ntfy`) immediately and schedule Restate delayed escalation + default-deny timers.
+    async fn start_approval_escalation(&self, approval: &ApprovalRequest) -> Result<(), ApiError> {
+        let ts = now_ms();
+        let policy = {
+            let mut guard = self.inner.write().expect("lock poisoned");
+            let _ = guard.escalation.record_dispatch(
+                approval.approval_id.clone(),
+                approval.awakeable_id.clone(),
+                EscalationTier::Tier1Ntfy,
+                EscalationTier::Tier1Ntfy.default_channel(),
+                ts,
+            );
+            let policy = guard.escalation.policy.clone();
+            self.persist_locked(&mut guard)?;
+            policy
+        };
+
+        let _ = self
+            .notifier
+            .notify(ApprovalNotification::from(approval))
+            .await;
+        let _ = self
+            .tiered_notifier
+            .send_escalation(EscalationAlert::opaque_from_approval(
+                approval,
+                EscalationTier::Tier1Ntfy,
+            ))
+            .await;
+
+        let sid = approval.request.session_id.as_str();
+        let t2_idem = format!("escalate-t2-{}", approval.approval_id);
+        self.restate
+            .send_delayed_session_handler(
+                sid,
+                "escalate_approval_tier2",
+                policy.tier2_delay_ms,
+                serde_json::json!({
+                    "approval_id": approval.approval_id,
+                    "awakeable_id": approval.awakeable_id,
+                    "tier": EscalationTier::Tier2SmsEmail,
+                }),
+                Some(&t2_idem),
+            )
+            .await?;
+
+        if policy.voice_enabled {
+            let t3_idem = format!("escalate-t3-{}", approval.approval_id);
+            self.restate
+                .send_delayed_session_handler(
+                    sid,
+                    "escalate_approval_tier3",
+                    policy.tier3_delay_ms,
+                    serde_json::json!({
+                        "approval_id": approval.approval_id,
+                        "awakeable_id": approval.awakeable_id,
+                        "tier": EscalationTier::Tier3Voice,
+                    }),
+                    Some(&t3_idem),
+                )
+                .await?;
+        }
+
+        let timeout_idem = format!("escalate-timeout-{}", approval.approval_id);
+        self.restate
+            .send_delayed_session_handler(
+                sid,
+                "approval_default_deny",
+                policy.default_deny_delay_ms,
+                serde_json::json!({
+                    "approval_id": approval.approval_id,
+                    "awakeable_id": approval.awakeable_id,
+                    "tier": EscalationTier::DefaultDenyTimeout,
+                }),
+                Some(&timeout_idem),
+            )
+            .await?;
+
+        Ok(())
     }
 }
 
@@ -207,9 +364,25 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
             post(register_compute_host).get(list_compute_hosts),
         )
         .route("/v1/compute/schedule", post(schedule_compute_workload))
+        .route("/v1/cloud/provision", post(provision_cloud))
+        .route("/v1/cloud/instances", get(list_cloud_instances))
+        .route("/v1/cloud/{id}/attest", post(attest_cloud_instance))
+        .route("/v1/cloud/{id}/teardown", post(teardown_cloud_instance))
+        .route("/v1/pubsub/publish", post(publish_pubsub_message))
+        .route("/v1/pubsub/messages", get(list_pubsub_messages))
+        .route("/v1/pubsub/stream", get(stream_pubsub_topic))
+        .route(
+            "/v1/pubsub/subscriptions",
+            post(create_pubsub_subscription).get(list_pubsub_subscriptions),
+        )
         .route("/v1/trust-mode", post(set_trust_mode))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}/resolve", post(resolve_approval))
+        .route("/v1/approvals/{id}/escalate", post(escalate_approval))
+        .route(
+            "/v1/approvals/{id}/escalations",
+            get(list_approval_escalations),
+        )
         .route("/v1/audit", get(list_audit))
         .route("/v1/memory/notes", post(add_memory_note))
         .route("/v1/memory/query", post(query_memory))
@@ -362,6 +535,30 @@ impl From<NixBuildPolicyError> for ApiError {
             | NixBuildPolicyError::ExceedsBuildCostCap { .. } => StatusCode::FORBIDDEN,
         };
         Self::new(status, err.to_string())
+    }
+}
+
+impl From<CloudError> for ApiError {
+    fn from(err: CloudError) -> Self {
+        let status = match err {
+            CloudError::InvalidRequest(_) | CloudError::InvalidTtl { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            CloudError::DisallowedProvider(_)
+            | CloudError::DisallowedRegion { .. }
+            | CloudError::DisallowedInstanceType { .. }
+            | CloudError::ExceedsCostCap { .. }
+            | CloudError::AttestationRejected(_) => StatusCode::FORBIDDEN,
+            CloudError::InstanceNotFound(_) => StatusCode::NOT_FOUND,
+            CloudError::InvalidStateTransition { .. } => StatusCode::CONFLICT,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<PubSubError> for ApiError {
+    fn from(err: PubSubError) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, err.to_string())
     }
 }
 
@@ -979,16 +1176,16 @@ async fn submit_nixbuild(
 
     let cap_req = cp.nixbuild_policy.to_capability_request(&req, now_ms());
 
-    let (decision, remaining_session_budget, pending_notification) = {
+    let (decision, remaining_session_budget, pending_approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let decision = guard.broker.evaluate(cap_req);
-        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+        let pending = if let BrokerDecision::RequireApproval(ref approval) = decision {
             cp.restate.register(
                 approval.awakeable_id.clone(),
                 approval.request.session_id.to_string(),
                 approval.created_at_ms,
             );
-            Some(ApprovalNotification::from(approval.as_ref()))
+            Some(approval.as_ref().clone())
         } else {
             None
         };
@@ -1008,11 +1205,11 @@ async fn submit_nixbuild(
             .unwrap_or(0);
         let remaining = session_limit.saturating_sub(session_spent);
         cp.persist_locked(&mut guard)?;
-        (decision, remaining, notif)
+        (decision, remaining, pending)
     };
 
-    if let Some(notification) = pending_notification {
-        let _ = cp.notifier.notify(notification).await;
+    if let Some(approval) = pending_approval {
+        cp.start_approval_escalation(&approval).await?;
     }
 
     match decision {
@@ -1100,25 +1297,25 @@ async fn request_capability(
         timestamp_ms: now_ms(),
     };
 
-    let (decision, pending_notification) = {
+    let (decision, pending_approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let decision = guard.broker.evaluate(cap_req);
-        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+        let pending = if let BrokerDecision::RequireApproval(ref approval) = decision {
             cp.restate.register(
                 approval.awakeable_id.clone(),
                 approval.request.session_id.to_string(),
                 approval.created_at_ms,
             );
-            Some(ApprovalNotification::from(approval.as_ref()))
+            Some(approval.as_ref().clone())
         } else {
             None
         };
         cp.persist_locked(&mut guard)?;
-        (decision, notif)
+        (decision, pending)
     };
 
-    if let Some(notification) = pending_notification {
-        let _ = cp.notifier.notify(notification).await;
+    if let Some(approval) = pending_approval {
+        cp.start_approval_escalation(&approval).await?;
     }
 
     Ok(Json(decision))
@@ -1168,34 +1365,44 @@ async fn resolve_approval(
 ) -> Result<Json<ApprovalRequest>, ApiError> {
     enforce_guest_stepup(&cp, &headers, StepUpAction::ResolveApproval, &id)?;
     let ts = now_ms();
-    let (resolved, restate_action) = {
+    let (resolved, restate_action, activated_cloud) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let resolved =
             guard
                 .broker
                 .resolve_approval(&id, req.approved, req.actor, req.reason, ts)?;
-        let action = match &resolved.status {
+        let (action, cloud_instance) = match &resolved.status {
             ApprovalStatus::Approved {
                 lease_id,
                 expires_at_ms,
                 actor,
                 ..
-            } => Some((
-                resolved.awakeable_id.clone(),
-                Ok(serde_json::json!({
-                    "approved": true,
-                    "actor": actor,
-                    "lease_id": lease_id,
-                    "expires_at_ms": expires_at_ms,
-                })),
-            )),
-            ApprovalStatus::Rejected { reason, .. } => {
-                Some((resolved.awakeable_id.clone(), Err(reason.clone())))
+            } => {
+                let activated = guard.cloud.activate_after_approval(&id, ts);
+                (
+                    Some((
+                        resolved.awakeable_id.clone(),
+                        Ok(serde_json::json!({
+                            "approved": true,
+                            "actor": actor,
+                            "lease_id": lease_id,
+                            "expires_at_ms": expires_at_ms,
+                        })),
+                    )),
+                    activated,
+                )
             }
-            ApprovalStatus::Pending => None,
+            ApprovalStatus::Rejected { reason, .. } => {
+                let _ = guard.cloud.reject_pending_for_approval(&id);
+                (
+                    Some((resolved.awakeable_id.clone(), Err(reason.clone()))),
+                    None,
+                )
+            }
+            ApprovalStatus::Pending => (None, None),
         };
         cp.persist_locked(&mut guard)?;
-        (resolved, action)
+        (resolved, action, cloud_instance)
     };
 
     if let Some((awakeable_id, outcome)) = restate_action {
@@ -1212,6 +1419,30 @@ async fn resolve_approval(
                     .await?;
             }
         }
+    }
+
+    if let Some(cloud_inst) = activated_cloud {
+        let timer_idem = format!("cloud-teardown-ttl-{}", cloud_inst.instance_id);
+        cp.restate
+            .send_delayed_session_handler(
+                cloud_inst.session_id.as_str(),
+                "teardown_cloud_instance",
+                cloud_inst.ttl_ms,
+                serde_json::json!({
+                    "instance_id": cloud_inst.instance_id,
+                    "approval_request_id": cloud_inst.approval_request_id,
+                    "provider": cloud_inst.provider,
+                    "host_id": cloud_inst.host_id,
+                    "reason": "ttl_expired",
+                }),
+                Some(&timer_idem),
+            )
+            .await?;
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let _ = guard
+            .cloud
+            .mark_teardown_timer_scheduled(&cloud_inst.instance_id);
+        cp.persist_locked(&mut guard)?;
     }
 
     Ok(Json(resolved))
@@ -1505,25 +1736,25 @@ async fn sign_csr(
         timestamp_ms: ts,
     };
 
-    let (decision, pending_notification) = {
+    let (decision, pending_approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let decision = guard.broker.evaluate(cap_req);
-        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+        let pending = if let BrokerDecision::RequireApproval(ref approval) = decision {
             cp.restate.register(
                 approval.awakeable_id.clone(),
                 approval.request.session_id.to_string(),
                 approval.created_at_ms,
             );
-            Some(ApprovalNotification::from(approval.as_ref()))
+            Some(approval.as_ref().clone())
         } else {
             None
         };
         cp.persist_locked(&mut guard)?;
-        (decision, notif)
+        (decision, pending)
     };
 
-    if let Some(notification) = pending_notification {
-        let _ = cp.notifier.notify(notification).await;
+    if let Some(approval) = pending_approval {
+        cp.start_approval_escalation(&approval).await?;
     }
 
     match decision {
@@ -1585,25 +1816,25 @@ async fn sign_ssh(
         timestamp_ms: ts,
     };
 
-    let (decision, pending_notification) = {
+    let (decision, pending_approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let decision = guard.broker.evaluate(cap_req);
-        let notif = if let BrokerDecision::RequireApproval(ref approval) = decision {
+        let pending = if let BrokerDecision::RequireApproval(ref approval) = decision {
             cp.restate.register(
                 approval.awakeable_id.clone(),
                 approval.request.session_id.to_string(),
                 approval.created_at_ms,
             );
-            Some(ApprovalNotification::from(approval.as_ref()))
+            Some(approval.as_ref().clone())
         } else {
             None
         };
         cp.persist_locked(&mut guard)?;
-        (decision, notif)
+        (decision, pending)
     };
 
-    if let Some(notification) = pending_notification {
-        let _ = cp.notifier.notify(notification).await;
+    if let Some(approval) = pending_approval {
+        cp.start_approval_escalation(&approval).await?;
     }
 
     match decision {
@@ -2021,4 +2252,562 @@ async fn reject_stepup_challenge(
     };
 
     Ok(Json(rejected))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Cloud Provisioning, Attestation Key Release & TTL Teardown
+// ---------------------------------------------------------------------------
+
+async fn provision_cloud(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<CloudProvisionHttpReq>,
+) -> Result<(StatusCode, Json<CloudProvisionResp>), ApiError> {
+    if req.request_id.trim().is_empty() || req.session_id.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "request_id and session_id are required",
+        ));
+    }
+
+    let resource = format!(
+        "cloud:{}:{}:{}",
+        req.provider.as_str(),
+        req.region.trim(),
+        req.instance_type.trim()
+    );
+    enforce_guest_stepup(&cp, &headers, StepUpAction::ProvisionCloud, &resource)?;
+
+    if let Some(raw_spiffe) = headers.get("x-spiffe-id").and_then(|v| v.to_str().ok()) {
+        let identity = SpiffeIdentity::parse(raw_spiffe)
+            .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.to_string()))?;
+        if let SpiffePrincipal::Session {
+            session_id: id_session,
+            ..
+        } = &identity.principal
+        {
+            if id_session.as_str() != req.session_id.trim() {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "SPIFFE identity {identity} is not authorized for session={}",
+                        req.session_id
+                    ),
+                ));
+            }
+        }
+    } else if cp.require_spiffe_auth {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing required X-SPIFFE-ID header",
+        ));
+    }
+
+    let spec = req.to_provision_spec();
+    let ts = now_ms();
+    let cap_req = req.to_capability_request(ts);
+
+    let (instance, approval) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let _ = guard.cloud.validate_provision(&spec)?;
+        let decision = guard.broker.evaluate(cap_req);
+        match decision {
+            BrokerDecision::RequireApproval(approval) => {
+                cp.restate.register(
+                    approval.awakeable_id.clone(),
+                    approval.request.session_id.to_string(),
+                    approval.created_at_ms,
+                );
+                let instance =
+                    guard
+                        .cloud
+                        .create_pending(&spec, approval.approval_id.clone(), ts)?;
+                cp.persist_locked(&mut guard)?;
+                (instance, *approval)
+            }
+            BrokerDecision::Deny { reason } => {
+                cp.persist_locked(&mut guard)?;
+                return Err(ApiError::new(StatusCode::FORBIDDEN, reason));
+            }
+            BrokerDecision::Allow { .. } => {
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provision_compute must always require human approval",
+                ));
+            }
+        }
+    };
+
+    cp.start_approval_escalation(&approval).await?;
+
+    let awakeable_id = approval.awakeable_id.clone();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(CloudProvisionResp {
+            instance,
+            approval,
+            awakeable_id,
+        }),
+    ))
+}
+
+async fn list_cloud_instances(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<CloudInstance>> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    Json(guard.cloud.list_instances())
+}
+
+async fn attest_cloud_instance(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    Json(report): Json<AttestationReport>,
+) -> Result<Json<CloudAttestResp>, ApiError> {
+    let ts = now_ms();
+    let mut guard = cp.inner.write().expect("lock poisoned");
+    let instance = guard
+        .cloud
+        .verify_attestation_and_release_keys(&id, &report, ts)?;
+    if let AttestationStatus::Verified {
+        ref measurement, ..
+    } = instance.attestation
+    {
+        guard.compute.allow_cvm_measurement(measurement.clone());
+    }
+    let host = build_compute_host_for_instance(&instance);
+    let registered_host = ComputeFabric::register_host(&mut guard.compute, host)?;
+    cp.persist_locked(&mut guard)?;
+    Ok(Json(CloudAttestResp {
+        instance,
+        registered_host,
+    }))
+}
+
+async fn teardown_cloud_instance(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<CloudTeardownReq>>,
+) -> Result<Json<CloudTeardownResp>, ApiError> {
+    enforce_guest_stepup(&cp, &headers, StepUpAction::TeardownCloud, &id)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let actor = if req.actor.trim().is_empty() {
+        "operator".to_string()
+    } else {
+        req.actor.trim().to_string()
+    };
+    let reason = if req.reason.trim().is_empty() {
+        "manual_or_ttl_teardown".to_string()
+    } else {
+        req.reason.trim().to_string()
+    };
+
+    let ts = now_ms();
+    let mut guard = cp.inner.write().expect("lock poisoned");
+    let instance = guard.cloud.teardown(&id)?;
+    let host_marked_unhealthy = if let Some(host) = guard.compute.hosts.get_mut(&instance.host_id) {
+        host.healthy = false;
+        true
+    } else {
+        false
+    };
+
+    let trust_mode = guard
+        .broker
+        .trust_policy
+        .effective_mode(&instance.host_id, &instance.session_id);
+    let audit_req = CapabilityRequest {
+        request_id: format!("teardown-{}-{ts}", instance.instance_id),
+        deployment: "default".to_string(),
+        host_id: instance.host_id.clone(),
+        session_id: instance.session_id.clone(),
+        capability: Capability::ProvisionCompute,
+        resource: format!(
+            "cloud:{}:{}",
+            instance.provider.as_str(),
+            instance.instance_id
+        ),
+        justification: reason.clone(),
+        estimated_cost_units: 0,
+        timestamp_ms: ts,
+    };
+    guard.broker.record_audit(
+        &audit_req,
+        trust_mode,
+        format!(
+            "cloud_teardown:{}:by={actor}:{reason}",
+            instance.instance_id
+        ),
+        ts,
+    );
+    cp.persist_locked(&mut guard)?;
+
+    Ok(Json(CloudTeardownResp {
+        instance,
+        host_marked_unhealthy,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Agent Topic Pub-Sub (Provenance-Tagged + Live SSE)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct PublishTopicReq {
+    pub topic: String,
+    pub publisher_session: String,
+    pub publisher_host: String,
+    pub summary: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default = "default_pubsub_provenance")]
+    pub provenance: Provenance,
+}
+
+const fn default_pubsub_provenance() -> Provenance {
+    Provenance::TrustedAgent
+}
+
+async fn publish_pubsub_message(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<PublishTopicReq>,
+) -> Result<(StatusCode, Json<TopicMessage>), ApiError> {
+    let session_id = SessionId::new(req.publisher_session);
+    let host_id = HostId::new(req.publisher_host);
+    let ts = now_ms();
+
+    let message = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let trust_mode = guard
+            .broker
+            .trust_policy
+            .effective_mode(&host_id, &session_id);
+        let msg = guard.pubsub.publish(
+            &req.topic,
+            session_id,
+            host_id,
+            req.summary,
+            req.payload,
+            req.provenance,
+            trust_mode,
+            ts,
+        )?;
+        cp.persist_locked(&mut guard)?;
+        msg
+    };
+
+    cp.publish_topic_message(&message);
+    Ok((StatusCode::CREATED, Json(message)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PubSubMessagesQuery {
+    pub topic: String,
+    #[serde(default)]
+    pub since_seq: u64,
+    #[serde(default = "default_pubsub_limit")]
+    pub limit: usize,
+}
+
+const fn default_pubsub_limit() -> usize {
+    100
+}
+
+async fn list_pubsub_messages(
+    State(cp): State<Arc<ControlPlane>>,
+    Query(query): Query<PubSubMessagesQuery>,
+) -> Result<Json<Vec<TopicMessage>>, ApiError> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    let messages = guard
+        .pubsub
+        .messages_since(&query.topic, query.since_seq, query.limit)?;
+    Ok(Json(messages))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PubSubStreamQuery {
+    pub topic: String,
+    #[serde(default)]
+    pub since_seq: u64,
+}
+
+struct CatchupAndLiveTopicStream {
+    backlog: std::vec::IntoIter<TopicMessage>,
+    last_sent_seq: u64,
+    live: BroadcastStream<TopicMessage>,
+}
+
+impl Stream for CatchupAndLiveTopicStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(msg) = self.backlog.next() {
+            self.last_sent_seq = self.last_sent_seq.max(msg.seq);
+            let data = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".to_string());
+            let event = Event::default()
+                .id(msg.seq.to_string())
+                .event("topic_message")
+                .data(data);
+            return Poll::Ready(Some(Ok(event)));
+        }
+
+        loop {
+            match Pin::new(&mut self.live).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(_))) => continue,
+                Poll::Ready(Some(Ok(msg))) => {
+                    if msg.seq <= self.last_sent_seq {
+                        continue;
+                    }
+                    self.last_sent_seq = msg.seq;
+                    let data = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".to_string());
+                    let event = Event::default()
+                        .id(msg.seq.to_string())
+                        .event("topic_message")
+                        .data(data);
+                    return Poll::Ready(Some(Ok(event)));
+                }
+            }
+        }
+    }
+}
+
+async fn stream_pubsub_topic(
+    State(cp): State<Arc<ControlPlane>>,
+    Query(query): Query<PubSubStreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let topic = validate_topic_name(&query.topic)?;
+    // Subscribe before taking the backlog snapshot so no message drops between catch-up and live.
+    let rx = cp.topic_channel_for(&topic).subscribe();
+    let backlog = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard
+            .pubsub
+            .messages_since(&topic, query.since_seq, usize::MAX)?
+    };
+
+    let stream = CatchupAndLiveTopicStream {
+        backlog: backlog.into_iter(),
+        last_sent_seq: query.since_seq,
+        live: BroadcastStream::new(rx),
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSubscriptionReq {
+    pub session_id: String,
+    pub topic: String,
+}
+
+async fn create_pubsub_subscription(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<CreateSubscriptionReq>,
+) -> Result<(StatusCode, Json<TopicSubscription>), ApiError> {
+    let mut guard = cp.inner.write().expect("lock poisoned");
+    let sub = guard
+        .pubsub
+        .subscribe(SessionId::new(req.session_id), &req.topic, now_ms())?;
+    cp.persist_locked(&mut guard)?;
+    Ok((StatusCode::CREATED, Json(sub)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListSubscriptionsQuery {
+    #[serde(default)]
+    pub topic: Option<String>,
+}
+
+async fn list_pubsub_subscriptions(
+    State(cp): State<Arc<ControlPlane>>,
+    Query(query): Query<ListSubscriptionsQuery>,
+) -> Result<Json<Vec<TopicSubscription>>, ApiError> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    let subs = match query.topic {
+        Some(ref topic) if !topic.trim().is_empty() => guard.pubsub.subscriptions_for(topic)?,
+        _ => guard.pubsub.all_subscriptions(),
+    };
+    Ok(Json(subs))
+}
+
+// ---------------------------------------------------------------------------
+// 3-Tier Approval Escalation Ladder & Default-Deny Timeout
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct EscalateApprovalReq {
+    pub tier: EscalationTier,
+}
+
+/// Response returned by `POST /v1/approvals/{id}/escalate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalateApprovalResp {
+    pub approval_id: String,
+    pub tier: EscalationTier,
+    pub already_resolved: bool,
+    pub deduplicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EscalationEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminated_cloud_instance_id: Option<String>,
+}
+
+async fn escalate_approval(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    Json(req): Json<EscalateApprovalReq>,
+) -> Result<Json<EscalateApprovalResp>, ApiError> {
+    let ts = now_ms();
+
+    let existing = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard
+            .broker
+            .approvals
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ApiError::from(BrokerError::ApprovalNotFound(id.clone())))?
+    };
+
+    if existing.status != ApprovalStatus::Pending {
+        return Ok(Json(EscalateApprovalResp {
+            approval_id: id,
+            tier: req.tier,
+            already_resolved: true,
+            deduplicated: false,
+            event: None,
+            approval: Some(existing),
+            terminated_cloud_instance_id: None,
+        }));
+    }
+
+    if req.tier == EscalationTier::DefaultDenyTimeout {
+        let timeout_reason = "approval timed out under default-deny policy".to_string();
+        let (resolved, event, terminated_cloud_instance_id) = {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            // Re-check under write lock to prevent TOCTOU races with concurrent human resolution.
+            let current = guard
+                .broker
+                .approvals
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| ApiError::from(BrokerError::ApprovalNotFound(id.clone())))?;
+            if current.status != ApprovalStatus::Pending {
+                return Ok(Json(EscalateApprovalResp {
+                    approval_id: id,
+                    tier: req.tier,
+                    already_resolved: true,
+                    deduplicated: false,
+                    event: None,
+                    approval: Some(current),
+                    terminated_cloud_instance_id: None,
+                }));
+            }
+
+            let resolved = guard.broker.resolve_approval(
+                &id,
+                false,
+                "system:default_deny_timeout",
+                Some(timeout_reason.clone()),
+                ts,
+            )?;
+            let (event, _) = guard.escalation.record_dispatch(
+                resolved.approval_id.clone(),
+                resolved.awakeable_id.clone(),
+                EscalationTier::DefaultDenyTimeout,
+                EscalationTier::DefaultDenyTimeout.default_channel(),
+                ts,
+            );
+            let terminated_id = guard
+                .cloud
+                .reject_pending_for_approval(&id)
+                .map(|inst| inst.instance_id);
+            cp.persist_locked(&mut guard)?;
+            (resolved, event, terminated_id)
+        };
+
+        let idem_key = format!("approval-timeout-{}", resolved.approval_id);
+        cp.restate
+            .reject_and_dispatch(&resolved.awakeable_id, timeout_reason, ts, Some(&idem_key))
+            .await?;
+
+        return Ok(Json(EscalateApprovalResp {
+            approval_id: id,
+            tier: req.tier,
+            already_resolved: false,
+            deduplicated: false,
+            event: Some(event),
+            approval: Some(resolved),
+            terminated_cloud_instance_id,
+        }));
+    }
+
+    // Check voice enablement and idempotency before dispatching external tier webhooks.
+    {
+        let guard = cp.inner.read().expect("lock poisoned");
+        if req.tier == EscalationTier::Tier3Voice && !guard.escalation.policy.voice_enabled {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "voice escalation is disabled by policy",
+            ));
+        }
+        if let Some(existing_event) = guard
+            .escalation
+            .events_for(&id)
+            .into_iter()
+            .find(|ev| ev.tier == req.tier)
+        {
+            return Ok(Json(EscalateApprovalResp {
+                approval_id: id,
+                tier: req.tier,
+                already_resolved: false,
+                deduplicated: true,
+                event: Some(existing_event),
+                approval: Some(existing),
+                terminated_cloud_instance_id: None,
+            }));
+        }
+    }
+
+    let alert = EscalationAlert::opaque_from_approval(&existing, req.tier);
+    let channel = cp
+        .tiered_notifier
+        .send_escalation(alert)
+        .await
+        .unwrap_or_else(|_| req.tier.default_channel().to_string());
+
+    let (event, fresh) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let (ev, is_new) = guard.escalation.record_dispatch(
+            existing.approval_id.clone(),
+            existing.awakeable_id.clone(),
+            req.tier,
+            channel,
+            ts,
+        );
+        cp.persist_locked(&mut guard)?;
+        (ev, is_new)
+    };
+
+    Ok(Json(EscalateApprovalResp {
+        approval_id: id,
+        tier: req.tier,
+        already_resolved: false,
+        deduplicated: !fresh,
+        event: Some(event),
+        approval: Some(existing),
+        terminated_cloud_instance_id: None,
+    }))
+}
+
+async fn list_approval_escalations(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<EscalationEvent>>, ApiError> {
+    let guard = cp.inner.read().expect("lock poisoned");
+    if !guard.broker.approvals.contains_key(&id) {
+        return Err(ApiError::from(BrokerError::ApprovalNotFound(id)));
+    }
+    Ok(Json(guard.escalation.events_for(&id)))
 }

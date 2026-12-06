@@ -1,14 +1,17 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use http::{Method, Request};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use vakhta_core::broker::{ApprovalRequest, Capability, TrustMode};
+use vakhta_core::escalation::{EscalationTier, format_opaque_escalation_message};
 use vakhta_core::stepup::StepUpChallenge;
 
 /// Payload dispatched to operators when a capability request requires approval.
@@ -195,6 +198,212 @@ impl ApprovalNotifier for HttpNtfyNotifier {
                 return Err(format!("ntfy returned HTTP {}", resp.status()));
             }
             Ok(())
+        })
+    }
+}
+
+/// Configured webhook channel for one tier of the 3-tier approval escalation ladder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EscalationChannel {
+    Ntfy { topic_url: String },
+    SmsEmailWebhook { webhook_url: String },
+    VoiceWebhook { webhook_url: String },
+}
+
+impl EscalationChannel {
+    /// Return the canonical channel name recorded in escalation audit events.
+    #[must_use]
+    pub const fn channel_name(&self) -> &'static str {
+        match self {
+            Self::Ntfy { .. } => "ntfy",
+            Self::SmsEmailWebhook { .. } => "sms_email",
+            Self::VoiceWebhook { .. } => "voice",
+        }
+    }
+
+    /// Return the target webhook URL for this channel.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Ntfy { topic_url } => topic_url,
+            Self::SmsEmailWebhook { webhook_url } | Self::VoiceWebhook { webhook_url } => {
+                webhook_url
+            }
+        }
+    }
+}
+
+/// Opaque escalation notification carrying only request identifiers and a safe alert summary.
+///
+/// Approval tokens, capability leases, and raw secrets are never serialized into this struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationAlert {
+    pub request_id: String,
+    pub awakeable_id: String,
+    pub tier: EscalationTier,
+    pub session_id: String,
+    pub summary: String,
+}
+
+impl EscalationAlert {
+    /// Build a strictly opaque escalation alert for `approval` at `tier`.
+    #[must_use]
+    pub fn opaque_from_approval(approval: &ApprovalRequest, tier: EscalationTier) -> Self {
+        Self {
+            request_id: approval.approval_id.clone(),
+            awakeable_id: approval.awakeable_id.clone(),
+            tier,
+            session_id: approval.request.session_id.to_string(),
+            summary: format_opaque_escalation_message(&approval.approval_id, tier),
+        }
+    }
+}
+
+/// Async multi-channel notification adapter for the 3-tier approval escalation ladder.
+pub trait TieredNotifier: Send + Sync {
+    /// Deliver an opaque escalation alert and return the channel name that accepted it.
+    fn send_escalation<'a>(
+        &'a self,
+        alert: EscalationAlert,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+}
+
+/// Recording multi-tier notifier for deterministic escalation integration tests.
+#[derive(Debug, Default)]
+pub struct RecordingTieredNotifier {
+    sent: Mutex<Vec<EscalationAlert>>,
+}
+
+impl RecordingTieredNotifier {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn alerts(&self) -> Vec<EscalationAlert> {
+        self.sent.lock().expect("lock poisoned").clone()
+    }
+
+    #[must_use]
+    pub fn alerts_for(&self, request_id: &str) -> Vec<EscalationAlert> {
+        self.sent
+            .lock()
+            .expect("lock poisoned")
+            .iter()
+            .filter(|a| a.request_id == request_id)
+            .cloned()
+            .collect()
+    }
+}
+
+impl TieredNotifier for RecordingTieredNotifier {
+    fn send_escalation<'a>(
+        &'a self,
+        alert: EscalationAlert,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let channel = alert.tier.default_channel().to_string();
+            self.sent.lock().expect("lock poisoned").push(alert);
+            Ok(channel)
+        })
+    }
+}
+
+/// HTTP webhook notifier dispatching Tier 1 (`ntfy`), Tier 2 (SMS/email), and Tier 3 (voice).
+#[derive(Debug, Clone)]
+pub struct HttpTieredNotifier {
+    ntfy: Option<EscalationChannel>,
+    sms_email: Option<EscalationChannel>,
+    voice: Option<EscalationChannel>,
+    http: Client,
+}
+
+impl Default for HttpTieredNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpTieredNotifier {
+    #[must_use]
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            ntfy: None,
+            sms_email: None,
+            voice: None,
+            http,
+        }
+    }
+
+    #[must_use]
+    pub fn with_ntfy_url(mut self, topic_url: impl Into<String>) -> Self {
+        self.ntfy = Some(EscalationChannel::Ntfy {
+            topic_url: topic_url.into(),
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn with_sms_email_webhook(mut self, webhook_url: impl Into<String>) -> Self {
+        self.sms_email = Some(EscalationChannel::SmsEmailWebhook {
+            webhook_url: webhook_url.into(),
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn with_voice_webhook(mut self, webhook_url: impl Into<String>) -> Self {
+        self.voice = Some(EscalationChannel::VoiceWebhook {
+            webhook_url: webhook_url.into(),
+        });
+        self
+    }
+
+    fn channel_for_tier(&self, tier: EscalationTier) -> Option<&EscalationChannel> {
+        match tier {
+            EscalationTier::Tier1Ntfy => self.ntfy.as_ref(),
+            EscalationTier::Tier2SmsEmail => self.sms_email.as_ref(),
+            EscalationTier::Tier3Voice => self.voice.as_ref(),
+            EscalationTier::DefaultDenyTimeout => None,
+        }
+    }
+}
+
+impl TieredNotifier for HttpTieredNotifier {
+    fn send_escalation<'a>(
+        &'a self,
+        alert: EscalationAlert,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(channel) = self.channel_for_tier(alert.tier) else {
+                return Ok(alert.tier.default_channel().to_string());
+            };
+            let resp = self
+                .http
+                .post(channel.url())
+                .json(&alert)
+                .send()
+                .await
+                .map_err(|err| {
+                    format!(
+                        "escalation {} webhook failed: {err}",
+                        channel.channel_name()
+                    )
+                })?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "escalation {} webhook returned HTTP {}",
+                    channel.channel_name(),
+                    resp.status()
+                ));
+            }
+            Ok(channel.channel_name().to_string())
         })
     }
 }

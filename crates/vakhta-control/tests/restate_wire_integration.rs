@@ -230,13 +230,29 @@ async fn restate_wire_client_emits_exact_awakeable_object_and_delayed_timer_requ
     assert!(matches!(resolved.status, ApprovalStatus::Approved { .. }));
 
     let all_reqs = captured.lock().expect("lock").clone();
-    assert_eq!(all_reqs.len(), 5);
+    // 4 direct client tests + 3 delayed escalation timers (T2/T3/default-deny) + 1 awakeable resolve.
+    assert_eq!(all_reqs.len(), 8);
     assert_eq!(
         all_reqs[4].path,
+        "/SessionActor/sess-42/escalate_approval_tier2/send"
+    );
+    assert_eq!(all_reqs[4].query.as_deref(), Some("delay=5m"));
+    assert_eq!(
+        all_reqs[5].path,
+        "/SessionActor/sess-42/escalate_approval_tier3/send"
+    );
+    assert_eq!(all_reqs[5].query.as_deref(), Some("delay=15m"));
+    assert_eq!(
+        all_reqs[6].path,
+        "/SessionActor/sess-42/approval_default_deny/send"
+    );
+    assert_eq!(all_reqs[6].query.as_deref(), Some("delay=30m"));
+    assert_eq!(
+        all_reqs[7].path,
         format!("/restate/awakeables/{}/resolve", approval.awakeable_id)
     );
     assert_eq!(
-        all_reqs[4].idempotency_key.as_deref(),
+        all_reqs[7].idempotency_key.as_deref(),
         Some(format!("approval-resolve-{}", approval.approval_id).as_str())
     );
 

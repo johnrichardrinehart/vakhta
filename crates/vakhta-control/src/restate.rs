@@ -6,6 +6,21 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use vakhta_core::now_ms;
+
+/// Format a millisecond delay into a compact Restate duration query value (for example `5m`, `30s`, `500ms`).
+#[must_use]
+pub fn format_restate_delay(delay_ms: u64) -> String {
+    if delay_ms == 0 {
+        "0ms".to_string()
+    } else if delay_ms.is_multiple_of(60_000) {
+        format!("{}m", delay_ms / 60_000)
+    } else if delay_ms.is_multiple_of(1_000) {
+        format!("{}s", delay_ms / 1_000)
+    } else {
+        format!("{delay_ms}ms")
+    }
+}
 
 /// Errors produced by Restate HTTP ingress and awakeable wire calls.
 #[derive(Debug, Error)]
@@ -220,6 +235,33 @@ impl RestateClient {
             Ok(serde_json::from_slice(&bytes)?)
         }
     }
+
+    /// Dispatch a delayed one-way `SessionActor` handler using a millisecond delay.
+    pub async fn send_delayed_session_handler(
+        &self,
+        session_id: &str,
+        handler: &str,
+        delay_ms: u64,
+        payload: &Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, RestateWireError> {
+        let delay = format_restate_delay(delay_ms);
+        self.send_delayed_timer(session_id, handler, &delay, payload, idempotency_key)
+            .await
+    }
+}
+
+/// Record of a delayed `SessionActor` timer dispatched through Restate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledTimer {
+    pub session_id: String,
+    pub handler: String,
+    pub delay_ms: u64,
+    pub delay_spec: String,
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub scheduled_at_ms: u64,
 }
 
 /// Lifecycle state of a Restate-compatible virtual-object awakeable.
@@ -247,6 +289,7 @@ pub enum AwakeableState {
 #[derive(Debug, Default)]
 pub struct RestateAwakeableRegistry {
     awakeables: RwLock<BTreeMap<String, AwakeableState>>,
+    timers: RwLock<Vec<ScheduledTimer>>,
     remote: Option<RestateClient>,
 }
 
@@ -261,6 +304,7 @@ impl RestateAwakeableRegistry {
     pub fn with_remote(client: RestateClient) -> Self {
         Self {
             awakeables: RwLock::new(BTreeMap::new()),
+            timers: RwLock::new(Vec::new()),
             remote: Some(client),
         }
     }
@@ -373,6 +417,48 @@ impl RestateAwakeableRegistry {
             }
         }
         Ok(transitioned)
+    }
+
+    /// Dispatch a delayed `SessionActor` handler through Restate (when configured) and record it locally.
+    pub async fn send_delayed_session_handler(
+        &self,
+        session_id: &str,
+        handler: &str,
+        delay_ms: u64,
+        payload: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<ScheduledTimer, RestateWireError> {
+        if let Some(ref client) = self.remote {
+            client
+                .send_delayed_session_handler(
+                    session_id,
+                    handler,
+                    delay_ms,
+                    &payload,
+                    idempotency_key,
+                )
+                .await?;
+        }
+        let record = ScheduledTimer {
+            session_id: session_id.to_string(),
+            handler: handler.to_string(),
+            delay_ms,
+            delay_spec: format_restate_delay(delay_ms),
+            payload,
+            idempotency_key: idempotency_key.map(ToString::to_string),
+            scheduled_at_ms: now_ms(),
+        };
+        self.timers
+            .write()
+            .expect("lock poisoned")
+            .push(record.clone());
+        Ok(record)
+    }
+
+    /// Return all delayed `SessionActor` timers scheduled through this registry.
+    #[must_use]
+    pub fn scheduled_timers(&self) -> Vec<ScheduledTimer> {
+        self.timers.read().expect("lock poisoned").clone()
     }
 
     #[must_use]
