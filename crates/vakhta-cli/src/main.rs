@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519, SanType};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use vakhta_core::broker::{TrustMode, TrustScope};
+use vakhta_core::identity::{HardwareKeyKind, SpiffeIdentity};
 use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
 use vakhta_core::now_ms;
 use vakhta_core::session::{HostId, SemanticDelta, SessionId};
@@ -116,6 +120,74 @@ enum Commands {
         #[command(subcommand)]
         action: MemoryCommands,
     },
+
+    /// Request a short-lived X.509 or SSH certificate from OpenBao via vakhtad.
+    CertSign(CertSignArgs),
+
+    /// Search session turn digests via dual-config PostgreSQL full-text search.
+    Search(SearchArgs),
+}
+
+#[derive(Debug, Args)]
+struct CertSignArgs {
+    /// SPIFFE workload, human, or guest URI (for example `spiffe://vakhta.internal/host/h1/session/s1`).
+    #[arg(long)]
+    spiffe_id: String,
+    /// Optional path to a PEM-encoded PKCS#10 CSR (generates an ephemeral in-memory Ed25519 CSR if omitted).
+    #[arg(long)]
+    csr_file: Option<PathBuf>,
+    /// Optional path to an OpenSSH public key to sign as a short-lived SSH user certificate.
+    #[arg(long, conflicts_with = "csr_file")]
+    ssh_pubkey_file: Option<PathBuf>,
+    /// Valid SSH user principals when signing an SSH public key.
+    #[arg(long = "principal")]
+    principals: Vec<String>,
+    /// Requested short-lived certificate lifetime in seconds.
+    #[arg(long, default_value_t = 900)]
+    ttl_secs: u64,
+    /// Hardware or attestation backing for the key material.
+    #[arg(long, value_enum, default_value = "spire-attested")]
+    key_kind: CliHardwareKeyKind,
+    /// Audit justification recorded by the capability broker.
+    #[arg(long, default_value = "short-lived workload certificate rotation")]
+    justification: String,
+    /// Optional SPIFFE JWT-SVID bearer token for OpenBao JWT auth exchange.
+    #[arg(long, env = "VAKHTA_SPIFFE_JWT_SVID")]
+    jwt_svid: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliHardwareKeyKind {
+    Fido2Piv,
+    Tpm2,
+    SevSnpTdx,
+    SpireAttested,
+}
+
+impl From<CliHardwareKeyKind> for HardwareKeyKind {
+    fn from(value: CliHardwareKeyKind) -> Self {
+        match value {
+            CliHardwareKeyKind::Fido2Piv => Self::Fido2Piv,
+            CliHardwareKeyKind::Tpm2 => Self::Tpm2,
+            CliHardwareKeyKind::SevSnpTdx => Self::SevSnpTdx,
+            CliHardwareKeyKind::SpireAttested => Self::SpireAttested,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct SearchArgs {
+    /// Full-text search query (supports exact code symbols and websearch syntax).
+    query: String,
+    /// Optional session identifier filter.
+    #[arg(long)]
+    session: Option<String>,
+    /// Maximum number of digest hits to return.
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    /// Output raw JSON response instead of formatted lines.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -265,6 +337,16 @@ async fn send_json_request(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, CliError> {
+    send_json_request_with_headers(server, method, path, body, &[]).await
+}
+
+async fn send_json_request_with_headers(
+    server: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    extra_headers: &[(&str, String)],
+) -> Result<Value, CliError> {
     let (host, port, base_path) = parse_server(server)?;
     let stream = TcpStream::connect((host.as_str(), port))
         .await
@@ -282,6 +364,10 @@ async fn send_json_request(
         .method(method)
         .uri(full_path)
         .header("host", format!("{host}:{port}"));
+
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value.as_str());
+    }
 
     let payload = if let Some(val) = body {
         builder = builder.header("content-type", "application/json");
@@ -317,6 +403,61 @@ async fn send_json_request(
     } else {
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn generate_ephemeral_csr(identity: &SpiffeIdentity) -> Result<String, CliError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ED25519)
+        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral key: {err}")))?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, identity.common_name());
+    let uri = identity
+        .to_uri()
+        .try_into()
+        .map_err(|err| CliError::InvalidArg(format!("invalid SPIFFE SAN: {err}")))?;
+    params.subject_alt_names = vec![SanType::URI(uri)];
+    params
+        .serialize_request(&key_pair)
+        .map_err(|err| CliError::InvalidArg(format!("serialize CSR: {err}")))?
+        .pem()
+        .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))
+}
+
+fn format_search_hits(hits: &[Value]) -> String {
+    if hits.is_empty() {
+        return "No matching turn digests found.\n".to_string();
+    }
+    let mut out = String::new();
+    for hit in hits {
+        let rank = hit["rank"].as_f64().unwrap_or(0.0);
+        let delta = &hit["delta"];
+        let sid = delta["session_id"].as_str().unwrap_or("?");
+        let seq = delta["seq"].as_u64().unwrap_or(0);
+        let epoch = delta["epoch"].as_u64().unwrap_or(0);
+        let kind = delta["kind"].as_str().unwrap_or("?");
+        let summary = delta["summary"].as_str().unwrap_or("");
+        out.push_str(&format!(
+            "[rank={rank:.3}] {sid} seq={seq} epoch={epoch} kind={kind}: {summary}\n"
+        ));
+    }
+    out
 }
 
 fn format_grouped_sessions(sessions: &[Value]) -> String {
@@ -662,6 +803,77 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+        Commands::CertSign(args) => {
+            let identity = SpiffeIdentity::parse(&args.spiffe_id)
+                .map_err(|err| CliError::InvalidArg(err.to_string()))?;
+            let key_kind: HardwareKeyKind = args.key_kind.into();
+            let mut headers = vec![("x-spiffe-id", identity.to_uri())];
+            if let Some(jwt) = args.jwt_svid {
+                if !jwt.trim().is_empty() {
+                    headers.push(("authorization", format!("Bearer {}", jwt.trim())));
+                }
+            }
+
+            let resp = if let Some(pubkey_path) = args.ssh_pubkey_file {
+                let public_key = fs::read_to_string(&pubkey_path)?;
+                send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/certs/sign-ssh",
+                    Some(json!({
+                        "public_key": public_key.trim(),
+                        "metadata": {
+                            "key_kind": key_kind,
+                            "spiffe_id": identity.to_uri(),
+                            "requested_ttl_secs": args.ttl_secs,
+                        },
+                        "valid_principals": args.principals,
+                        "justification": args.justification,
+                    })),
+                    &headers,
+                )
+                .await?
+            } else {
+                let csr_pem = match args.csr_file {
+                    Some(path) => fs::read_to_string(&path)?,
+                    None => generate_ephemeral_csr(&identity)?,
+                };
+                send_json_request_with_headers(
+                    &cli.server,
+                    Method::POST,
+                    "/v1/certs/sign-csr",
+                    Some(json!({
+                        "csr_pem": csr_pem,
+                        "metadata": {
+                            "key_kind": key_kind,
+                            "spiffe_id": identity.to_uri(),
+                            "requested_ttl_secs": args.ttl_secs,
+                        },
+                        "justification": args.justification,
+                    })),
+                    &headers,
+                )
+                .await?
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Search(args) => {
+            let mut path = format!(
+                "/v1/search?q={}&limit={}",
+                percent_encode_query(&args.query),
+                args.limit
+            );
+            if let Some(ref sid) = args.session {
+                path.push_str(&format!("&session_id={}", percent_encode_query(sid)));
+            }
+            let val = send_json_request(&cli.server, Method::GET, &path, None).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let list = val.as_array().cloned().unwrap_or_default();
+                print!("{}", format_search_hits(&list));
+            }
+        }
     }
     Ok(())
 }
@@ -723,6 +935,52 @@ mod tests {
                 action: MemoryCommands::Dangerous { .. }
             }
         ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "cert-sign",
+            "--spiffe-id",
+            "spiffe://vakhta.internal/host/h1/session/s1",
+            "--ttl-secs",
+            "300",
+            "--key-kind",
+            "tpm2",
+        ])
+        .expect("cert-sign");
+        assert!(matches!(cli.command, Commands::CertSign(_)));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "search",
+            "MultiBackendCas::tombstone_and_scrub",
+            "--session",
+            "sess-1",
+            "--limit",
+            "5",
+        ])
+        .expect("search");
+        assert!(matches!(cli.command, Commands::Search(_)));
+    }
+
+    #[test]
+    fn percent_encodes_query_and_formats_search_hits() {
+        assert_eq!(
+            percent_encode_query("MultiBackendCas::scrub a+b"),
+            "MultiBackendCas%3A%3Ascrub%20a%2Bb"
+        );
+        let formatted = format_search_hits(&[json!({
+            "rank": 0.875,
+            "delta": {
+                "session_id": "sess-1",
+                "seq": 3,
+                "epoch": 2,
+                "kind": "turn_digest",
+                "summary": "Fixed E_EPOCH_STALE_409"
+            }
+        })]);
+        assert!(formatted.contains("[rank=0.875]"));
+        assert!(formatted.contains("sess-1"));
+        assert!(formatted.contains("Fixed E_EPOCH_STALE_409"));
     }
 
     #[test]
