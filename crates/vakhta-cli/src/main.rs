@@ -1,3 +1,4 @@
+mod llm_shim;
 mod raw_tty;
 mod runner;
 
@@ -111,6 +112,13 @@ enum Commands {
 
     /// Run a live vakhta runner daemon bridging local agents and vakhta-driver to vakhtad.
     Runner(runner::RunnerArgs),
+
+    /// List brokered LLM routes and available models advertised by vakhtad.
+    LlmRoutes {
+        /// Output raw JSON instead of human-readable route and model listings.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Attach to a session SSE event stream or live raw PTY.
     Attach {
@@ -858,8 +866,21 @@ impl VakhtaClient {
         Ok(Self { base_url, http })
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(base_url: impl Into<String>) -> Self {
+        let _ = aws_lc_rs::default_provider().install_default();
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http: Client::new(),
+        }
     }
 
     async fn open_sse(
@@ -1756,6 +1777,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Runner(args) => {
             runner::run_runner(&client, args, &auth_headers).await?;
         }
+        Commands::LlmRoutes { json: as_json } => {
+            let val = send_json_request_with_headers(
+                &client,
+                Method::GET,
+                "/v1/llm/routes",
+                None,
+                &auth_headers,
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let routes = llm_shim::parse_public_routes_value(&val)?;
+                print!(
+                    "{}",
+                    llm_shim::format_llm_routes_styled(&routes, use_color())
+                );
+            }
+        }
         Commands::Attach {
             id,
             read_only,
@@ -2582,9 +2622,43 @@ mod tests {
                 assert_eq!(args.max_concurrency, 2);
                 assert_eq!(args.poll_timeout_ms, 5000);
                 assert!(args.once);
+                assert!(!args.no_llm_proxy);
+                assert!(!args.require_llm_proxy);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["vakhta", "runner", "--no-llm-proxy"])
+            .expect("runner no-llm-proxy");
+        match cli.command {
+            Commands::Runner(args) => {
+                assert!(args.no_llm_proxy);
+                assert!(!args.require_llm_proxy);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["vakhta", "runner", "--require-llm-proxy"])
+            .expect("runner require-llm-proxy");
+        match cli.command {
+            Commands::Runner(args) => {
+                assert!(!args.no_llm_proxy);
+                assert!(args.require_llm_proxy);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["vakhta", "runner", "--no-llm-proxy", "--require-llm-proxy",])
+                .is_err(),
+            "--no-llm-proxy and --require-llm-proxy must conflict"
+        );
+
+        let cli = Cli::try_parse_from(["vakhta", "llm-routes"]).expect("llm-routes");
+        assert!(matches!(cli.command, Commands::LlmRoutes { json: false }));
+
+        let cli = Cli::try_parse_from(["vakhta", "llm-routes", "--json"]).expect("llm-routes json");
+        assert!(matches!(cli.command, Commands::LlmRoutes { json: true }));
 
         let cli =
             Cli::try_parse_from(["vakhta", "attach", "sess-1", "--read-only"]).expect("attach");

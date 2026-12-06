@@ -1930,7 +1930,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "vakhta-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
+ "http",
  "libc",
  "rcgen",
  "reqwest",
@@ -1940,6 +1942,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "vakhta-core",
 ]
 

@@ -14,6 +14,9 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use vakhta_core::session::DeltaKind;
 
+use crate::llm_shim::{
+    LlmLoopbackShim, ModelRecommendation, fetch_public_routes, format_routes_summary,
+};
 use crate::{CliError, VakhtaClient, get_raw_bytes_with_headers, send_json_request_with_headers};
 
 const DEFAULT_DRIVER_SOCK: &str = "/run/vakhta/driver.sock";
@@ -65,6 +68,18 @@ pub(crate) struct RunnerArgs {
     /// Process at most one work item and exit.
     #[arg(long)]
     pub(crate) once: bool,
+
+    /// Disable the local loopback LLM proxy shim even when vakhtad advertises routes.
+    #[arg(long, env = "VAKHTA_NO_LLM_PROXY")]
+    pub(crate) no_llm_proxy: bool,
+
+    /// Fail fast on startup if vakhtad advertises no brokered LLM routes.
+    #[arg(
+        long,
+        env = "VAKHTA_REQUIRE_LLM_PROXY",
+        conflicts_with = "no_llm_proxy"
+    )]
+    pub(crate) require_llm_proxy: bool,
 }
 
 #[derive(Clone)]
@@ -78,6 +93,7 @@ struct RunnerConfig {
     lease_ttl_ms: u64,
     max_concurrency: usize,
     capabilities: Vec<String>,
+    llm_shim: Option<Arc<LlmLoopbackShim>>,
 }
 
 struct ActiveSessionGuard {
@@ -314,6 +330,131 @@ async fn handle_pty_op(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTurnModel<'a> {
+    pub(crate) model: Option<&'a str>,
+    pub(crate) thinking: Option<&'a str>,
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) tier: Option<&'a str>,
+}
+
+pub(crate) fn parse_recommended_model(work: &Value) -> Option<ModelRecommendation> {
+    work.get("recommended_model")
+        .filter(|v| !v.is_null())
+        .and_then(
+            |v| match serde_json::from_value::<ModelRecommendation>(v.clone()) {
+                Ok(rec) => Some(rec),
+                Err(err) => {
+                    eprintln!("vakhta-runner: ignoring malformed recommended_model: {err}");
+                    None
+                }
+            },
+        )
+}
+
+pub(crate) fn resolve_turn_model_settings<'a>(
+    cli_model: Option<&'a str>,
+    cli_thinking: Option<&'a str>,
+    rec: Option<&'a ModelRecommendation>,
+) -> ResolvedTurnModel<'a> {
+    let model = cli_model.or_else(|| rec.map(|r| r.model.as_str()));
+    let thinking = cli_thinking.or_else(|| rec.and_then(|r| r.thinking.as_deref()));
+    let max_tokens = rec.and_then(|r| r.max_tokens);
+    let tier = rec.map(|r| r.tier.as_str());
+    ResolvedTurnModel {
+        model,
+        thinking,
+        max_tokens,
+        tier,
+    }
+}
+
+pub(crate) fn build_psi_args(
+    prompt: &str,
+    jsonl_path: &Path,
+    resolved: &ResolvedTurnModel<'_>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--agent={prompt}"),
+        format!("--session={}", jsonl_path.display()),
+    ];
+    if let Some(model) = resolved.model {
+        args.push(format!("--model={model}"));
+    }
+    if let Some(thinking) = resolved.thinking {
+        args.push(format!("--thinking={thinking}"));
+    }
+    if let Some(max_tokens) = resolved.max_tokens {
+        args.push(format!("--max-tokens={max_tokens}"));
+    }
+    args
+}
+
+pub(crate) fn build_turn_digest_payload(
+    host_id: &str,
+    request_id: &str,
+    exit_code: i32,
+    agent_cmd: &str,
+    resolved: &ResolvedTurnModel<'_>,
+) -> Value {
+    let mut payload = json!({
+        "host_id": host_id,
+        "request_id": request_id,
+        "exit_code": exit_code,
+        "agent_cmd": agent_cmd,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(model) = resolved.model {
+            obj.insert("model".to_string(), json!(model));
+        }
+        if let Some(tier) = resolved.tier {
+            obj.insert("tier".to_string(), json!(tier));
+        }
+    }
+    payload
+}
+
+async fn init_llm_shim(
+    client: &VakhtaClient,
+    auth_headers: &[(&'static str, String)],
+    no_llm_proxy: bool,
+    require_llm_proxy: bool,
+) -> Result<Option<Arc<LlmLoopbackShim>>, CliError> {
+    if no_llm_proxy {
+        return Ok(None);
+    }
+    match fetch_public_routes(client, auth_headers).await {
+        Ok(routes) if !routes.is_empty() => {
+            let shim =
+                LlmLoopbackShim::start(client.clone(), auth_headers.to_vec(), routes).await?;
+            eprintln!(
+                "vakhta-runner: llm loopback shim listening on 127.0.0.1:{} routes=[{}]",
+                shim.port(),
+                format_routes_summary(shim.routes()),
+            );
+            Ok(Some(Arc::new(shim)))
+        }
+        Ok(_) => {
+            if require_llm_proxy {
+                return Err(CliError::InvalidArg(
+                    "control plane advertised no brokered LLM routes (--require-llm-proxy)"
+                        .to_string(),
+                ));
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if require_llm_proxy {
+                return Err(err);
+            }
+            eprintln!(
+                "vakhta-runner: failed to query /v1/llm/routes ({err}); continuing with local device auth"
+            );
+            Ok(None)
+        }
+    }
+}
+
 async fn handle_steer(
     client: VakhtaClient,
     cfg: RunnerConfig,
@@ -334,6 +475,12 @@ async fn handle_steer(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToString::to_string);
+    let recommended_model = parse_recommended_model(&work);
+    let resolved_model = resolve_turn_model_settings(
+        cfg.model.as_deref(),
+        cfg.thinking.as_deref(),
+        recommended_model.as_ref(),
+    );
 
     let _active_guard = ActiveSessionGuard::acquire(active, session_id.clone());
 
@@ -359,14 +506,7 @@ async fn handle_steer(
 
     let mut cmd = if is_psi_command(&cfg.agent_cmd) {
         let mut c = Command::new(&cfg.agent_cmd);
-        c.arg(format!("--agent={prompt}"))
-            .arg(format!("--session={}", jsonl_path.display()));
-        if let Some(ref model) = cfg.model {
-            c.arg(format!("--model={model}"));
-        }
-        if let Some(ref thinking) = cfg.thinking {
-            c.arg(format!("--thinking={thinking}"));
-        }
+        c.args(build_psi_args(&prompt, &jsonl_path, &resolved_model));
         c
     } else {
         let mut c = Command::new("/bin/sh");
@@ -377,6 +517,10 @@ async fn handle_steer(
             .env("VAKHTA_SESSION_FILE", &jsonl_path);
         c
     };
+
+    if let Some(ref shim) = cfg.llm_shim {
+        shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
+    }
 
     let (stdout_str, stderr_str, exit_code) = match cmd.output().await {
         Ok(output) => (
@@ -398,6 +542,14 @@ async fn handle_steer(
         _ => None,
     };
 
+    let payload = build_turn_digest_payload(
+        &cfg.host_id,
+        &request_id,
+        exit_code,
+        &cfg.agent_cmd,
+        &resolved_model,
+    );
+
     let _ = send_json_request_with_headers(
         &client,
         Method::POST,
@@ -408,12 +560,7 @@ async fn handle_steer(
             "summary": summary,
             "artifact_text": artifact_text,
             "checkpoint_text": checkpoint_text,
-            "payload": {
-                "host_id": cfg.host_id,
-                "request_id": request_id,
-                "exit_code": exit_code,
-                "agent_cmd": cfg.agent_cmd,
-            },
+            "payload": payload,
         })),
         &auth_headers,
     )
@@ -435,6 +582,14 @@ pub(crate) async fn run_runner(
     let lease_ttl_secs = args.lease_ttl_secs.max(3);
     let max_concurrency = args.max_concurrency.max(1);
 
+    let llm_shim = init_llm_shim(
+        client,
+        auth_headers,
+        args.no_llm_proxy,
+        args.require_llm_proxy,
+    )
+    .await?;
+
     let cfg = RunnerConfig {
         host_id,
         driver_sock,
@@ -445,6 +600,7 @@ pub(crate) async fn run_runner(
         lease_ttl_ms: lease_ttl_secs.saturating_mul(1_000),
         max_concurrency,
         capabilities,
+        llm_shim,
     };
 
     register_runner(client, &cfg, auth_headers).await?;
@@ -699,5 +855,161 @@ mod tests {
         let _ = fs::remove_file(&sock_path);
 
         assert_eq!(reply, json!({ "ok": true, "written": 5 }));
+    }
+
+    #[test]
+    fn recommended_model_flows_into_psi_argv_with_cli_override_precedence() {
+        let work = json!({
+            "kind": "steer",
+            "session_id": "sess-9",
+            "prompt": "Audit indexes",
+            "recommended_model": {
+                "route": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "thinking": "medium",
+                "max_tokens": 8192,
+                "tier": "balanced",
+                "reason": "standard coding turn",
+                "available_models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
+            }
+        });
+
+        let rec = parse_recommended_model(&work).expect("parse recommendation");
+        assert_eq!(rec.model, "claude-sonnet-4-5");
+        assert_eq!(rec.tier, "balanced");
+
+        let jsonl = Path::new("/run/vakhta/sessions/sess-9.jsonl");
+        let from_rec = resolve_turn_model_settings(None, None, Some(&rec));
+        assert_eq!(
+            build_psi_args("Audit indexes", jsonl, &from_rec),
+            vec![
+                "--agent=Audit indexes",
+                "--session=/run/vakhta/sessions/sess-9.jsonl",
+                "--model=claude-sonnet-4-5",
+                "--thinking=medium",
+                "--max-tokens=8192",
+            ]
+        );
+
+        let with_override =
+            resolve_turn_model_settings(Some("claude-opus-4-6"), Some("high"), Some(&rec));
+        assert_eq!(
+            build_psi_args("Audit indexes", jsonl, &with_override),
+            vec![
+                "--agent=Audit indexes",
+                "--session=/run/vakhta/sessions/sess-9.jsonl",
+                "--model=claude-opus-4-6",
+                "--thinking=high",
+                "--max-tokens=8192",
+            ]
+        );
+
+        let without_rec = resolve_turn_model_settings(None, None, None);
+        assert_eq!(
+            build_psi_args("Audit indexes", jsonl, &without_rec),
+            vec![
+                "--agent=Audit indexes",
+                "--session=/run/vakhta/sessions/sess-9.jsonl",
+            ]
+        );
+
+        let digest_payload = build_turn_digest_payload("uz801-0", "req-1", 0, "psi", &from_rec);
+        assert_eq!(digest_payload["model"], json!("claude-sonnet-4-5"));
+        assert_eq!(digest_payload["tier"], json!("balanced"));
+
+        let bare_payload = build_turn_digest_payload("uz801-0", "req-2", 0, "psi", &without_rec);
+        assert!(bare_payload.get("model").is_none());
+        assert!(bare_payload.get("tier").is_none());
+    }
+
+    #[tokio::test]
+    async fn init_llm_shim_handles_opt_out_require_and_404_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind empty server");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VakhtaClient::for_test(format!("http://127.0.0.1:{port}"));
+
+        // --no-llm-proxy skips discovery entirely.
+        let skipped = init_llm_shim(&client, &[], true, false)
+            .await
+            .expect("no-llm-proxy succeeds");
+        assert!(skipped.is_none());
+
+        // 404 from older vakhtad falls back gracefully when not required.
+        let fallback = init_llm_shim(&client, &[], false, false)
+            .await
+            .expect("404 fallback succeeds");
+        assert!(fallback.is_none());
+
+        // --require-llm-proxy fails fast when no routes are advertised.
+        let err = init_llm_shim(&client, &[], false, true)
+            .await
+            .expect_err("require-llm-proxy must fail when no routes are advertised");
+        assert!(matches!(err, CliError::InvalidArg(_)));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn shim_apply_to_command_injects_proxy_env_and_clears_anthropic_auth_token() {
+        use crate::llm_shim::{LlmModelSpec, PublicLlmRoute};
+
+        let routes = vec![PublicLlmRoute {
+            name: "anthropic".to_string(),
+            protocol: "anthropic".to_string(),
+            base_url_env: "PSI_ANTHROPIC_BASE_URL".to_string(),
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            model_env: Some("PSI_ANTHROPIC_MODEL".to_string()),
+            models: vec![LlmModelSpec {
+                id: "claude-sonnet-4-5".to_string(),
+                tier: "balanced".to_string(),
+                default_thinking: Some("medium".to_string()),
+                max_tokens: Some(8192),
+                context_window: Some(200_000),
+            }],
+        }];
+        let client = VakhtaClient::for_test("http://127.0.0.1:1");
+        let shim = LlmLoopbackShim::start(client, vec![], routes)
+            .await
+            .expect("start shim");
+        let rec = ModelRecommendation {
+            route: "anthropic".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            thinking: Some("medium".to_string()),
+            max_tokens: Some(8192),
+            tier: "balanced".to_string(),
+            reason: "balanced".to_string(),
+            available_models: vec!["claude-sonnet-4-5".to_string()],
+        };
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("printf '%s|%s|%s|%s|%s|%s' \"$ANTHROPIC_AUTH_TOKEN\" \"$PSI_ANTHROPIC_BASE_URL\" \"$ANTHROPIC_API_KEY\" \"$VAKHTA_LLM_MODELS_URL\" \"$VAKHTA_RECOMMENDED_MODEL\" \"$PSI_ANTHROPIC_MODEL\"")
+            .env("ANTHROPIC_AUTH_TOKEN", "should-be-removed");
+        shim.apply_to_command(&mut cmd, "sess-env-1", Some(&rec));
+
+        let output = cmd.output().await.expect("run sh");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<&str> = stdout.split('|').collect();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[0], "", "ANTHROPIC_AUTH_TOKEN must be removed");
+        assert_eq!(
+            parts[1],
+            format!("http://127.0.0.1:{}/s/sess-env-1/r/anthropic/", shim.port())
+        );
+        assert_eq!(parts[2], shim.local_token());
+        assert_eq!(
+            parts[3],
+            format!("http://127.0.0.1:{}/s/sess-env-1/models", shim.port())
+        );
+        assert_eq!(parts[4], "claude-sonnet-4-5");
+        assert_eq!(parts[5], "claude-sonnet-4-5");
     }
 }
