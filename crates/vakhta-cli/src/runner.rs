@@ -972,7 +972,15 @@ mod tests {
                 default_thinking: Some("medium".to_string()),
                 max_tokens: Some(8192),
                 context_window: Some(200_000),
+                input_cost_per_mtok_usd: Some(3.0),
+                output_cost_per_mtok_usd: Some(15.0),
+                cache_read_cost_per_mtok_usd: Some(0.3),
+                budget_usd: None,
+                max_requests: None,
             }],
+            budget_usd: None,
+            max_requests: None,
+            window_secs: None,
         }];
         let client = VakhtaClient::for_test("http://127.0.0.1:1");
         let shim = LlmLoopbackShim::start(client, vec![], routes)
@@ -986,6 +994,9 @@ mod tests {
             tier: "balanced".to_string(),
             reason: "balanced".to_string(),
             available_models: vec!["claude-sonnet-4-5".to_string()],
+            remaining_budget_usd: None,
+            input_cost_per_mtok_usd: Some(3.0),
+            output_cost_per_mtok_usd: Some(15.0),
         };
 
         let mut cmd = Command::new("/bin/sh");

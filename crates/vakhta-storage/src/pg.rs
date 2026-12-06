@@ -21,7 +21,7 @@ use vakhta_core::session::{
 };
 
 use crate::cas::StorageError;
-use crate::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF};
+use crate::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS};
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
 pub const EMBEDDING_DIM: usize = 384;
@@ -61,6 +61,34 @@ impl Default for HybridRrfConfig {
 pub struct TurnDigestSearchHit {
     pub delta: SemanticDelta,
     pub rank: f64,
+}
+
+/// Single LLM gateway request usage and estimated USD cost entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmUsageRecord {
+    pub route_name: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub caller_spiffe_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub http_status: u16,
+    pub created_at_ms: u64,
+}
+
+/// Aggregated LLM usage and spend per `(route_name, model_id)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmUsageAggregate {
+    pub route_name: String,
+    pub model_id: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub spent_usd: f64,
 }
 
 /// Encode a dense `f32` embedding as a pgvector `halfvec(384)` text literal.
@@ -598,7 +626,7 @@ impl PgProjectionStore {
         self.client.lock().await
     }
 
-    /// Run idempotent initial schema and hybrid RRF (`pgvector`) migrations.
+    /// Run idempotent initial schema, hybrid RRF (`pgvector`), and LLM budget ledger migrations.
     pub async fn migrate(&self) -> Result<(), StorageError> {
         let client = self.client.lock().await;
         client
@@ -607,6 +635,10 @@ impl PgProjectionStore {
             .map_err(pg_err)?;
         client
             .batch_execute(MIGRATION_002_HYBRID_RRF)
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_003_LLM_BUDGETS)
             .await
             .map_err(pg_err)?;
         Ok(())
@@ -2203,6 +2235,91 @@ impl PgProjectionStore {
                 trust_mode: parse_trust_mode(row.get::<_, &str>(7))?,
                 decision: row.get(8),
                 timestamp_ms: to_u64(row.get(9))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Append a completed LLM gateway usage record to the shared `llm_usage_ledger` table.
+    pub async fn record_llm_usage(&self, rec: &LlmUsageRecord) -> Result<(), StorageError> {
+        let cost = if rec.estimated_cost_usd.is_finite() && rec.estimated_cost_usd >= 0.0 {
+            rec.estimated_cost_usd
+        } else {
+            0.0
+        };
+        let status = i32::from(rec.http_status);
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO llm_usage_ledger (
+                    route_name, model_id, session_id, caller_spiffe_id,
+                    input_tokens, output_tokens, cache_read_tokens,
+                    estimated_cost_usd, http_status, created_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                "#,
+                &[
+                    &rec.route_name,
+                    &rec.model_id,
+                    &rec.session_id,
+                    &rec.caller_spiffe_id,
+                    &to_i64(rec.input_tokens)?,
+                    &to_i64(rec.output_tokens)?,
+                    &to_i64(rec.cache_read_tokens)?,
+                    &cost,
+                    &status,
+                    &to_i64(rec.created_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Summarize aggregated LLM gateway usage and spend grouped by `(route_name, model_id)`.
+    pub async fn summarize_llm_usage(
+        &self,
+        route_name: Option<&str>,
+        since_ms: Option<u64>,
+    ) -> Result<Vec<LlmUsageAggregate>, StorageError> {
+        let since_i64 = since_ms.map(to_i64).transpose()?;
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT
+                    route_name,
+                    model_id,
+                    COUNT(*)::BIGINT AS requests,
+                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0)::DOUBLE PRECISION AS spent_usd
+                FROM llm_usage_ledger
+                WHERE ($1::TEXT IS NULL OR route_name = $1)
+                  AND ($2::BIGINT IS NULL OR created_at_ms >= $2)
+                GROUP BY route_name, model_id
+                ORDER BY route_name ASC, model_id ASC
+                "#,
+                &[&route_name, &since_i64],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(LlmUsageAggregate {
+                route_name: row.get(0),
+                model_id: row.get(1),
+                requests: to_u64(row.get(2))?,
+                input_tokens: to_u64(row.get(3))?,
+                output_tokens: to_u64(row.get(4))?,
+                cache_read_tokens: to_u64(row.get(5))?,
+                spent_usd: row.get(6),
             });
         }
         Ok(out)

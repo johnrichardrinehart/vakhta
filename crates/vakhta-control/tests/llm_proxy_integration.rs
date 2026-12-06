@@ -91,8 +91,9 @@ async fn mock_upstream_handler(
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         tokio::spawn(async move {
             let chunks = [
-                "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":10000,\"cache_read_input_tokens\":5000,\"output_tokens\":0}}}\n\n",
                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"verifying\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2000}}\n\n",
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             ];
             for chunk in chunks {
@@ -208,6 +209,11 @@ fn anthropic_route(upstream_base_url: String, secret: SecretSource) -> LlmUpstre
                 default_thinking: Some("low".to_string()),
                 max_tokens: Some(8_192),
                 context_window: Some(200_000),
+                input_cost_per_mtok_usd: Some(0.80),
+                output_cost_per_mtok_usd: Some(4.00),
+                cache_read_cost_per_mtok_usd: Some(0.08),
+                budget_usd: None,
+                max_requests: None,
             },
             LlmModelSpec {
                 id: "claude-sonnet-4-5".to_string(),
@@ -215,6 +221,11 @@ fn anthropic_route(upstream_base_url: String, secret: SecretSource) -> LlmUpstre
                 default_thinking: Some("medium".to_string()),
                 max_tokens: Some(16_384),
                 context_window: Some(200_000),
+                input_cost_per_mtok_usd: Some(3.00),
+                output_cost_per_mtok_usd: Some(15.00),
+                cache_read_cost_per_mtok_usd: Some(0.30),
+                budget_usd: None,
+                max_requests: None,
             },
             LlmModelSpec {
                 id: "claude-opus-4-6".to_string(),
@@ -222,8 +233,16 @@ fn anthropic_route(upstream_base_url: String, secret: SecretSource) -> LlmUpstre
                 default_thinking: Some("high".to_string()),
                 max_tokens: Some(32_768),
                 context_window: Some(200_000),
+                input_cost_per_mtok_usd: Some(15.00),
+                output_cost_per_mtok_usd: Some(75.00),
+                cache_read_cost_per_mtok_usd: Some(1.50),
+                budget_usd: None,
+                max_requests: None,
             },
         ],
+        budget_usd: None,
+        max_requests: None,
+        window_secs: None,
         secret,
     }
 }
@@ -698,5 +717,113 @@ async fn model_recommendation_right_sizes_prompts_and_attaches_to_runner_poll_st
     assert_eq!(
         poll_resp["work"]["recommended_model"]["available_models"],
         json!(["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-6"])
+    );
+}
+
+#[tokio::test]
+async fn llm_budgets_track_sse_tokens_enforce_429_and_step_down_recommendations() {
+    let (upstream_url, upstream_state) = start_mock_upstream().await;
+    let mut route = anthropic_route(
+        upstream_url,
+        SecretSource::Literal("sk-ant-budget-test".to_string()),
+    );
+    // Cap opus at $0.25 (one mock SSE turn costs: 10k*$15 + 2k*$75 + 5k*$1.50 / 1e6 = $0.3075)
+    route.budget_usd = Some(1.00);
+    route.models[2].budget_usd = Some(0.25);
+
+    let registry = Arc::new(LlmProxyRegistry::new(vec![route]).expect("build registry"));
+    let (_cp, router) = build_cp_router(Some(registry));
+
+    // Before usage: deep prompt recommends claude-opus-4-6 with remaining budget $0.25.
+    let (pre_status, pre_rec) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/recommend",
+        Some(json!({ "prompt": "audit the security architecture" })),
+    )
+    .await;
+    assert_eq!(pre_status, StatusCode::OK);
+    assert_eq!(pre_rec["model"], "claude-opus-4-6");
+    assert_eq!(pre_rec["tier"], "deep");
+    assert!((pre_rec["remaining_budget_usd"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+
+    // Execute one streaming SSE turn on claude-opus-4-6.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-vakhta-session-id", "sess-budget-1")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("build sse req");
+    let resp = router.clone().oneshot(req).await.expect("send sse req");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.expect("drain sse body");
+
+    // Yield briefly for the stream task to record the final usage entry.
+    let mut budgets = Value::Null;
+    for _ in 0..20 {
+        let (st, val) = send_json(&router, Method::GET, "/v1/llm/budgets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        if val["total_requests"].as_u64() == Some(1) {
+            budgets = val;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(budgets["total_requests"], 1);
+    let expected_cost = (10_000.0 * 15.0 + 2_000.0 * 75.0 + 5_000.0 * 1.5) / 1_000_000.0;
+    assert!(
+        (budgets["total_spent_usd"].as_f64().unwrap() - expected_cost).abs() < 1e-6,
+        "unexpected cost in budget report: {budgets}"
+    );
+    let opus = &budgets["routes"][0]["models"][2];
+    assert_eq!(opus["id"], "claude-opus-4-6");
+    assert_eq!(opus["input_tokens"], 10_000);
+    assert_eq!(opus["output_tokens"], 2_000);
+    assert_eq!(opus["cache_read_tokens"], 5_000);
+    assert_eq!(opus["exhausted"], true);
+
+    // Second request targeting claude-opus-4-6 is rejected pre-flight with 429 Too Many Requests.
+    let hits_before = upstream_state.hits.load(Ordering::SeqCst);
+    let blocked_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("blocked req");
+    let blocked_resp = router
+        .clone()
+        .oneshot(blocked_req)
+        .await
+        .expect("blocked oneshot");
+    assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        upstream_state.hits.load(Ordering::SeqCst),
+        hits_before,
+        "429 budget rejection must never touch upstream"
+    );
+
+    // Right-sizing now skips exhausted opus and automatically steps down to balanced sonnet!
+    let (post_status, post_rec) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/recommend",
+        Some(json!({ "prompt": "audit the security architecture" })),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::OK);
+    assert_eq!(post_rec["model"], "claude-sonnet-4-5");
+    assert_eq!(post_rec["tier"], "balanced");
+    assert!(
+        post_rec["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("budget exhausted"),
+        "expected step-down reason, got {post_rec}"
     );
 }

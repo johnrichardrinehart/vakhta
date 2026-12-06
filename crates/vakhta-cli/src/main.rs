@@ -120,6 +120,13 @@ enum Commands {
         json: bool,
     },
 
+    /// Inspect per-provider and per-model LLM budgets, pricing, and usage totals.
+    LlmBudgets {
+        /// Output raw JSON instead of human-readable budget tables.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Attach to a session SSE event stream or live raw PTY.
     Attach {
         /// Session identifier.
@@ -1793,6 +1800,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 print!(
                     "{}",
                     llm_shim::format_llm_routes_styled(&routes, use_color())
+                );
+            }
+        }
+        Commands::LlmBudgets { json: as_json } => {
+            let val = send_json_request_with_headers(
+                &client,
+                Method::GET,
+                "/v1/llm/budgets",
+                None,
+                &auth_headers,
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let report = llm_shim::parse_budget_report_value(&val)?;
+                print!(
+                    "{}",
+                    llm_shim::format_llm_budgets_styled(&report, use_color())
                 );
             }
         }

@@ -17,7 +17,7 @@ use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SteeringIntent,
 };
 use vakhta_storage::cas::StorageError;
-use vakhta_storage::pg::{EMBEDDING_DIM, HybridRrfConfig, PgProjectionStore};
+use vakhta_storage::pg::{EMBEDDING_DIM, HybridRrfConfig, LlmUsageRecord, PgProjectionStore};
 
 struct EphemeralPostgres {
     child: Child,
@@ -706,4 +706,85 @@ async fn pg_projection_store_crud_and_hybrid_rrf_with_pgvector() {
         plan_text.contains("idx_memory_notes_hnsw"),
         "expected partial HNSW index scan on idx_memory_notes_hnsw in EXPLAIN:\n{plan_text}"
     );
+}
+
+#[tokio::test]
+async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
+    let Some(pg) = EphemeralPostgres::start().await else {
+        return;
+    };
+    let store = PgProjectionStore::connect(&pg.dsn())
+        .await
+        .expect("connect pg");
+    store.migrate().await.expect("migrate pg");
+
+    store
+        .record_llm_usage(&LlmUsageRecord {
+            route_name: "anthropic".to_string(),
+            model_id: "claude-opus-4-6".to_string(),
+            session_id: Some("sess-1".to_string()),
+            caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-0".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 200,
+            estimated_cost_usd: 0.0528,
+            http_status: 200,
+            created_at_ms: 10_000,
+        })
+        .await
+        .expect("record old usage");
+
+    store
+        .record_llm_usage(&LlmUsageRecord {
+            route_name: "anthropic".to_string(),
+            model_id: "claude-opus-4-6".to_string(),
+            session_id: Some("sess-2".to_string()),
+            caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-1".to_string(),
+            input_tokens: 2_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 0,
+            estimated_cost_usd: 0.105,
+            http_status: 200,
+            created_at_ms: 20_000,
+        })
+        .await
+        .expect("record newer usage");
+
+    store
+        .record_llm_usage(&LlmUsageRecord {
+            route_name: "openrouter".to_string(),
+            model_id: "anthropic/claude-haiku-4.5".to_string(),
+            session_id: Some("sess-2".to_string()),
+            caller_spiffe_id: "spiffe://vakhta.internal/host/framie".to_string(),
+            input_tokens: 4_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            estimated_cost_usd: 0.0052,
+            http_status: 200,
+            created_at_ms: 25_000,
+        })
+        .await
+        .expect("record openrouter usage");
+
+    let all = store
+        .summarize_llm_usage(None, None)
+        .await
+        .expect("summarize all");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].route_name, "anthropic");
+    assert_eq!(all[0].model_id, "claude-opus-4-6");
+    assert_eq!(all[0].requests, 2);
+    assert_eq!(all[0].input_tokens, 3_000);
+    assert_eq!(all[0].output_tokens, 1_500);
+    assert_eq!(all[0].cache_read_tokens, 200);
+    assert!((all[0].spent_usd - 0.1578).abs() < 1e-6);
+
+    let recent_anthropic = store
+        .summarize_llm_usage(Some("anthropic"), Some(15_000))
+        .await
+        .expect("summarize windowed anthropic");
+    assert_eq!(recent_anthropic.len(), 1);
+    assert_eq!(recent_anthropic[0].requests, 1);
+    assert_eq!(recent_anthropic[0].input_tokens, 2_000);
+    assert!((recent_anthropic[0].spent_usd - 0.105).abs() < 1e-6);
 }

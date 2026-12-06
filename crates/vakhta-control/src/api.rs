@@ -45,7 +45,7 @@ use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
 };
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
-use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
+use vakhta_storage::pg::{LlmUsageAggregate, PgProjectionStore, TurnDigestSearchHit};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::classifier_worker::{
@@ -56,7 +56,10 @@ use crate::cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 use crate::compute::ComputeFabric;
-use crate::llm_proxy::{LlmProxyError, LlmProxyRegistry, PublicLlmRouteView};
+use crate::llm_proxy::{
+    LlmBudgetReport, LlmProxyError, LlmProxyRegistry, LlmUsageCallback, PublicLlmRouteView,
+    extract_model_from_request_body,
+};
 use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
@@ -245,6 +248,50 @@ impl ControlPlane {
         &self.llm_proxy
     }
 
+    async fn load_route_usage_aggregates(
+        &self,
+        route_name: &str,
+        current_ms: u64,
+    ) -> Vec<LlmUsageAggregate> {
+        let since_ms = self.llm_proxy.route_window_since_ms(route_name, current_ms);
+        if let Some(ref pg) = self.pg {
+            if let Ok(aggs) = pg.summarize_llm_usage(Some(route_name), since_ms).await {
+                return aggs;
+            }
+        }
+        self.llm_proxy
+            .summarize_memory_usage(Some(route_name), since_ms)
+    }
+
+    async fn load_llm_usage_aggregates(
+        &self,
+        current_ms: u64,
+    ) -> (BTreeMap<String, Vec<LlmUsageAggregate>>, &'static str) {
+        let mut by_route = BTreeMap::new();
+        let mut used_pg = self.pg.is_some();
+        for route_name in self.llm_proxy.route_names() {
+            let since_ms = self
+                .llm_proxy
+                .route_window_since_ms(&route_name, current_ms);
+            let aggs = if let Some(ref pg) = self.pg {
+                match pg.summarize_llm_usage(Some(&route_name), since_ms).await {
+                    Ok(rows) => rows,
+                    Err(_) => {
+                        used_pg = false;
+                        self.llm_proxy
+                            .summarize_memory_usage(Some(&route_name), since_ms)
+                    }
+                }
+            } else {
+                self.llm_proxy
+                    .summarize_memory_usage(Some(&route_name), since_ms)
+            };
+            by_route.insert(route_name, aggs);
+        }
+        let source = if used_pg { "postgres" } else { "memory" };
+        (by_route, source)
+    }
+
     #[must_use]
     pub fn mtls_enforced(&self) -> bool {
         self.mtls_enforced
@@ -399,12 +446,12 @@ impl ControlPlane {
         host_id: &HostId,
         now: u64,
     ) -> Result<Option<RunnerWorkItem>, ApiError> {
-        let claimed = {
+        let (mut claimed, emb, updated_cls, steer_facet) = {
             let mut guard = self.inner.write().expect("lock poisoned");
             let claimed = self
                 .runner_pool
                 .take_work_for_runner(host_id, &mut guard.sessions, now);
-            let Some(mut claimed) = claimed else {
+            let Some(claimed) = claimed else {
                 return Ok(None);
             };
             let (emb, updated_cls) = if let Some(ref session) = claimed.claimed_session {
@@ -423,25 +470,33 @@ impl ControlPlane {
             } else {
                 (Vec::new(), None)
             };
-            if let RunnerWorkItem::Steer {
-                ref session_id,
-                ref prompt,
-                ref mut recommended_model,
-                ..
-            } = claimed.work
-            {
-                let facet = guard.classifier.effective(session_id).facet;
-                if let Some(rec) = self
-                    .llm_proxy
-                    .recommend_model(Some(prompt), Some(&facet), None)
-                {
+            let steer_facet = if let RunnerWorkItem::Steer { ref session_id, .. } = claimed.work {
+                Some(guard.classifier.effective(session_id).facet)
+            } else {
+                None
+            };
+            (claimed, emb, updated_cls, steer_facet)
+        };
+
+        if let RunnerWorkItem::Steer {
+            ref prompt,
+            ref mut recommended_model,
+            ..
+        } = claimed.work
+        {
+            if !self.llm_proxy.is_empty() {
+                let (usage, _) = self.load_llm_usage_aggregates(now).await;
+                if let Some(rec) = self.llm_proxy.recommend_model_with_usage(
+                    Some(prompt),
+                    steer_facet.as_deref(),
+                    None,
+                    &usage,
+                ) {
                     *recommended_model = serde_json::to_value(rec).ok();
                 }
             }
-            (claimed, emb, updated_cls)
-        };
+        }
 
-        let (claimed, emb, updated_cls) = claimed;
         if let Some(ref delta) = claimed.claim_delta {
             self.publish_delta(delta);
             if let Some(ref pg) = self.pg {
@@ -606,6 +661,7 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
         .route("/v1/llm/routes", get(list_llm_routes))
+        .route("/v1/llm/budgets", get(get_llm_budgets))
         .route("/v1/llm/recommend", post(recommend_llm_model))
         .route("/v1/llm/{route}/{*tail}", any(proxy_llm_request))
         .layer(middleware::from_fn_with_state(
@@ -816,6 +872,7 @@ impl From<LlmProxyError> for ApiError {
             }
             LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND,
             LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN,
+            LlmProxyError::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
                 StatusCode::BAD_GATEWAY
             }
@@ -3756,6 +3813,12 @@ async fn list_llm_routes(State(cp): State<Arc<ControlPlane>>) -> Json<ListLlmRou
     })
 }
 
+async fn get_llm_budgets(State(cp): State<Arc<ControlPlane>>) -> Json<LlmBudgetReport> {
+    let ts = now_ms();
+    let (by_route, source) = cp.load_llm_usage_aggregates(ts).await;
+    Json(cp.llm_proxy.budget_report(&by_route, source, ts))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct RecommendLlmModelReq {
     #[serde(default)]
@@ -3786,10 +3849,12 @@ async fn recommend_llm_model(
             }
         });
 
-    match cp.llm_proxy.recommend_model(
+    let (usage, _) = cp.load_llm_usage_aggregates(now_ms()).await;
+    match cp.llm_proxy.recommend_model_with_usage(
         req.prompt.as_deref(),
         facet.as_deref(),
         req.profile.as_deref(),
+        &usage,
     ) {
         Some(recommendation) => Json(serde_json::to_value(recommendation).unwrap_or_else(
             |_| serde_json::json!({ "recommendation": null, "available_models": [] }),
@@ -3837,18 +3902,6 @@ async fn proxy_llm_request(
             )
         })?;
 
-    let proxy_result = cp
-        .llm_proxy
-        .proxy_request(
-            &route,
-            parts.method,
-            &tail,
-            query.as_deref(),
-            &parts.headers,
-            body_bytes.to_vec(),
-        )
-        .await;
-
     let caller_uri = caller_spiffe
         .as_ref()
         .map(SpiffeIdentity::to_uri)
@@ -3876,6 +3929,41 @@ async fn proxy_llm_request(
         ),
     };
 
+    let requested_model = extract_model_from_request_body(&body_bytes);
+    let ts_now = now_ms();
+    let route_aggs = cp.load_route_usage_aggregates(&route, ts_now).await;
+    let proxy_result =
+        match cp
+            .llm_proxy
+            .check_budget(&route, requested_model.as_deref(), &route_aggs)
+        {
+            Err(err) => Err(err),
+            Ok(()) => {
+                let on_usage: Option<LlmUsageCallback> = cp.pg.clone().map(|pg| {
+                    Arc::new(move |rec| {
+                        let pg = pg.clone();
+                        Box::pin(async move {
+                            let _ = pg.record_llm_usage(&rec).await;
+                        })
+                            as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                    }) as LlmUsageCallback
+                });
+                cp.llm_proxy
+                    .proxy_request_with_usage_tracking(
+                        &route,
+                        parts.method,
+                        &tail,
+                        query.as_deref(),
+                        &parts.headers,
+                        body_bytes.to_vec(),
+                        Some(audit_session.as_str().to_string()),
+                        caller_uri.clone(),
+                        on_usage,
+                    )
+                    .await
+            }
+        };
+
     let (status_u16, outcome) = match &proxy_result {
         Ok(resp) => {
             let code = resp.status().as_u16();
@@ -3888,6 +3976,7 @@ async fn proxy_llm_request(
                 }
                 LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND.as_u16(),
                 LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN.as_u16(),
+                LlmProxyError::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS.as_u16(),
                 LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
                     StatusCode::BAD_GATEWAY.as_u16()
                 }

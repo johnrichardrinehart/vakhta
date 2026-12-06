@@ -9,9 +9,12 @@ pub const MIGRATION_001_INIT: &str = include_str!("../migrations/001_init.sql");
 /// Hybrid weighted RRF migration adding pgvector `halfvec(384)` and dual-config `tsvector` indexes.
 pub const MIGRATION_002_HYBRID_RRF: &str = include_str!("../migrations/002_hybrid_rrf.sql");
 
+/// Distributed LLM gateway usage and budget ledger migration.
+pub const MIGRATION_003_LLM_BUDGETS: &str = include_str!("../migrations/003_llm_budgets.sql");
+
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF};
+    use super::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS};
 
     #[test]
     fn migration_contains_all_authoritative_tables() {
@@ -44,5 +47,6 @@ mod tests {
         assert!(MIGRATION_002_HYBRID_RRF.contains("CREATE EXTENSION IF NOT EXISTS vector"));
         assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec(384)"));
         assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec_cosine_ops"));
+        assert!(MIGRATION_003_LLM_BUDGETS.contains("CREATE TABLE IF NOT EXISTS llm_usage_ledger"));
     }
 }

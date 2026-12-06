@@ -23,8 +23,10 @@ pub use cloud::{
 };
 pub use compute::ComputeFabric;
 pub use llm_proxy::{
-    LlmModelSpec, LlmProxyError, LlmProxyRegistry, LlmUpstreamRoute, ModelRecommendation,
-    PublicLlmRouteView, SecretSource, load_llm_routes_from_env, load_llm_routes_from_lookup,
+    LlmBudgetReport, LlmModelBudgetStatus, LlmModelSpec, LlmProxyError, LlmProxyRegistry,
+    LlmRouteBudgetStatus, LlmUpstreamRoute, LlmUsageCallback, ModelRecommendation,
+    PublicLlmRouteView, SecretSource, extract_model_from_request_body, load_llm_routes_from_env,
+    load_llm_routes_from_lookup,
 };
 pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,

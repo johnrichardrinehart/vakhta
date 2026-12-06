@@ -24,7 +24,7 @@ const LOCAL_TOKEN_RANDOM_BYTES: usize = 32;
 const MAX_LLM_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const SSE_STREAM_CHANNEL_CAPACITY: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LlmModelSpec {
     pub(crate) id: String,
     pub(crate) tier: String,
@@ -34,9 +34,19 @@ pub(crate) struct LlmModelSpec {
     pub(crate) max_tokens: Option<u32>,
     #[serde(default)]
     pub(crate) context_window: Option<u32>,
+    #[serde(default)]
+    pub(crate) input_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) output_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) cache_read_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) max_requests: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PublicLlmRoute {
     pub(crate) name: String,
     pub(crate) protocol: String,
@@ -47,6 +57,12 @@ pub(crate) struct PublicLlmRoute {
     pub(crate) model_env: Option<String>,
     #[serde(default)]
     pub(crate) models: Vec<LlmModelSpec>,
+    #[serde(default)]
+    pub(crate) budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) max_requests: Option<u64>,
+    #[serde(default)]
+    pub(crate) window_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,7 +71,7 @@ pub(crate) struct PublicLlmRoutesResponse {
     pub(crate) routes: Vec<PublicLlmRoute>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelRecommendation {
     pub(crate) route: String,
     pub(crate) model: String,
@@ -68,6 +84,88 @@ pub(crate) struct ModelRecommendation {
     pub(crate) reason: String,
     #[serde(default)]
     pub(crate) available_models: Vec<String>,
+    #[serde(default)]
+    pub(crate) remaining_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) input_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) output_cost_per_mtok_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LlmModelBudgetStatus {
+    pub(crate) id: String,
+    pub(crate) tier: String,
+    #[serde(default)]
+    pub(crate) input_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) output_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) cache_read_cost_per_mtok_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) spent_usd: f64,
+    #[serde(default)]
+    pub(crate) remaining_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) max_requests: Option<u64>,
+    #[serde(default)]
+    pub(crate) requests: u64,
+    #[serde(default)]
+    pub(crate) remaining_requests: Option<u64>,
+    #[serde(default)]
+    pub(crate) input_tokens: u64,
+    #[serde(default)]
+    pub(crate) output_tokens: u64,
+    #[serde(default)]
+    pub(crate) cache_read_tokens: u64,
+    #[serde(default)]
+    pub(crate) exhausted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LlmRouteBudgetStatus {
+    pub(crate) name: String,
+    pub(crate) protocol: String,
+    #[serde(default)]
+    pub(crate) window_secs: Option<u64>,
+    #[serde(default)]
+    pub(crate) budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) spent_usd: f64,
+    #[serde(default)]
+    pub(crate) remaining_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) max_requests: Option<u64>,
+    #[serde(default)]
+    pub(crate) requests: u64,
+    #[serde(default)]
+    pub(crate) remaining_requests: Option<u64>,
+    #[serde(default)]
+    pub(crate) input_tokens: u64,
+    #[serde(default)]
+    pub(crate) output_tokens: u64,
+    #[serde(default)]
+    pub(crate) cache_read_tokens: u64,
+    #[serde(default)]
+    pub(crate) exhausted: bool,
+    #[serde(default)]
+    pub(crate) models: Vec<LlmModelBudgetStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LlmBudgetReport {
+    #[serde(default)]
+    pub(crate) generated_at_ms: u64,
+    #[serde(default)]
+    pub(crate) source: String,
+    #[serde(default)]
+    pub(crate) total_spent_usd: f64,
+    #[serde(default)]
+    pub(crate) total_requests: u64,
+    #[serde(default)]
+    pub(crate) routes: Vec<LlmRouteBudgetStatus>,
 }
 
 struct ShimState {
@@ -589,7 +687,12 @@ pub(crate) fn format_llm_routes_styled(routes: &[PublicLlmRoute], color: bool) -
             route
                 .models
                 .iter()
-                .map(|m| format!("{} ({})", m.id, m.tier))
+                .map(
+                    |m| match (m.input_cost_per_mtok_usd, m.output_cost_per_mtok_usd) {
+                        (Some(i), Some(o)) => format!("{} ({}) [${i:.2}/${o:.2}/M]", m.id, m.tier),
+                        _ => format!("{} ({})", m.id, m.tier),
+                    },
+                )
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -608,6 +711,12 @@ pub(crate) fn format_llm_routes_styled(routes: &[PublicLlmRoute], color: bool) -
         if let Some(ref model_env) = route.model_env {
             meta.push(format!("model_env={model_env}"));
         }
+        if let Some(budget) = route.budget_usd {
+            meta.push(format!("budget=${budget:.2}"));
+        }
+        if let Some(max_req) = route.max_requests {
+            meta.push(format!("max_requests={max_req}"));
+        }
         out.push_str(&format!("    {dim}{}{reset}\n", meta.join(" · ")));
     }
     out
@@ -616,6 +725,77 @@ pub(crate) fn format_llm_routes_styled(routes: &[PublicLlmRoute], color: bool) -
 pub(crate) fn parse_public_routes_value(val: &Value) -> Result<Vec<PublicLlmRoute>, CliError> {
     let parsed: PublicLlmRoutesResponse = serde_json::from_value(val.clone())?;
     Ok(parsed.routes)
+}
+
+pub(crate) fn parse_budget_report_value(val: &Value) -> Result<LlmBudgetReport, CliError> {
+    Ok(serde_json::from_value(val.clone())?)
+}
+
+pub(crate) fn format_llm_budgets_styled(report: &LlmBudgetReport, color: bool) -> String {
+    if report.routes.is_empty() {
+        return "No brokered LLM routes configured.\n".to_string();
+    }
+
+    let (bold, green, red, cyan, dim, reset) = if color {
+        (
+            "\x1b[1m", "\x1b[32m", "\x1b[31m", "\x1b[36m", "\x1b[2m", "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "")
+    };
+
+    let mut out = format!(
+        "{bold}LLM Budgets{reset} {dim}(source={}, spent=${:.4}, requests={}){reset}\n",
+        report.source, report.total_spent_usd, report.total_requests
+    );
+
+    for route in &report.routes {
+        let (dot_color, state) = if route.exhausted {
+            (red, "EXHAUSTED")
+        } else {
+            (green, "ok")
+        };
+        let cap = route
+            .budget_usd
+            .map(|b| format!(" / ${b:.2}"))
+            .unwrap_or_default();
+        let req_cap = route
+            .max_requests
+            .map(|m| format!(" / {m}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {dot_color}●{reset} {bold}{}{reset} {dim}({}){reset}  spent=${:.4}{cap}  req={}{req_cap}  [{dot_color}{state}{reset}]\n",
+            route.name, route.protocol, route.spent_usd, route.requests
+        ));
+
+        let max_id_len = route.models.iter().map(|m| m.id.len()).max().unwrap_or(0);
+        for m in &route.models {
+            let m_cap = m
+                .budget_usd
+                .map(|b| format!("/${b:.2}"))
+                .unwrap_or_default();
+            let rate = match (m.input_cost_per_mtok_usd, m.output_cost_per_mtok_usd) {
+                (Some(i), Some(o)) => format!("${i:.2}/${o:.2}/M"),
+                _ => "-".to_string(),
+            };
+            let m_state = if m.exhausted {
+                format!(" {red}[exhausted]{reset}")
+            } else {
+                String::new()
+            };
+            let id = &m.id;
+            out.push_str(&format!(
+                "      {cyan}{id:<max_id_len$}{reset}  {dim}{:<8}{reset}  {rate:<14}  spent=${:.4}{m_cap}  req={}  tok={}/{}/{}{m_state}\n",
+                m.tier,
+                m.spent_usd,
+                m.requests,
+                m.input_tokens,
+                m.output_tokens,
+                m.cache_read_tokens
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -640,6 +820,11 @@ mod tests {
                         default_thinking: None,
                         max_tokens: Some(4096),
                         context_window: Some(200_000),
+                        input_cost_per_mtok_usd: Some(0.80),
+                        output_cost_per_mtok_usd: Some(4.00),
+                        cache_read_cost_per_mtok_usd: Some(0.08),
+                        budget_usd: None,
+                        max_requests: None,
                     },
                     LlmModelSpec {
                         id: "claude-sonnet-4-5".to_string(),
@@ -647,6 +832,11 @@ mod tests {
                         default_thinking: Some("medium".to_string()),
                         max_tokens: Some(8192),
                         context_window: Some(200_000),
+                        input_cost_per_mtok_usd: Some(3.00),
+                        output_cost_per_mtok_usd: Some(15.00),
+                        cache_read_cost_per_mtok_usd: Some(0.30),
+                        budget_usd: None,
+                        max_requests: None,
                     },
                     LlmModelSpec {
                         id: "claude-opus-4-6".to_string(),
@@ -654,8 +844,16 @@ mod tests {
                         default_thinking: Some("high".to_string()),
                         max_tokens: Some(16384),
                         context_window: Some(200_000),
+                        input_cost_per_mtok_usd: Some(15.00),
+                        output_cost_per_mtok_usd: Some(75.00),
+                        cache_read_cost_per_mtok_usd: Some(1.50),
+                        budget_usd: Some(5.0),
+                        max_requests: None,
                     },
                 ],
+                budget_usd: Some(20.0),
+                max_requests: None,
+                window_secs: Some(86_400),
             },
             PublicLlmRoute {
                 name: "ollama".to_string(),
@@ -664,6 +862,9 @@ mod tests {
                 api_key_env: None,
                 model_env: None,
                 models: vec![],
+                budget_usd: None,
+                max_requests: None,
+                window_secs: None,
             },
         ]
     }
@@ -696,6 +897,9 @@ mod tests {
                 "claude-sonnet-4-5".to_string(),
                 "claude-opus-4-6".to_string(),
             ],
+            remaining_budget_usd: Some(5.0),
+            input_cost_per_mtok_usd: Some(15.0),
+            output_cost_per_mtok_usd: Some(75.0),
         };
 
         let env_map: BTreeMap<String, String> = shim
@@ -1041,5 +1245,54 @@ mod tests {
             format_llm_routes_styled(&[], false),
             "No brokered LLM routes configured.\n"
         );
+    }
+
+    #[test]
+    fn formats_llm_budgets_report() {
+        let report = LlmBudgetReport {
+            generated_at_ms: 1_700_000_000_000,
+            source: "postgres".to_string(),
+            total_spent_usd: 0.3075,
+            total_requests: 1,
+            routes: vec![LlmRouteBudgetStatus {
+                name: "anthropic".to_string(),
+                protocol: "anthropic".to_string(),
+                window_secs: Some(86_400),
+                budget_usd: Some(25.0),
+                spent_usd: 0.3075,
+                remaining_usd: Some(24.6925),
+                max_requests: Some(500),
+                requests: 1,
+                remaining_requests: Some(499),
+                input_tokens: 10_000,
+                output_tokens: 2_000,
+                cache_read_tokens: 5_000,
+                exhausted: false,
+                models: vec![LlmModelBudgetStatus {
+                    id: "claude-opus-4-6".to_string(),
+                    tier: "deep".to_string(),
+                    input_cost_per_mtok_usd: Some(15.0),
+                    output_cost_per_mtok_usd: Some(75.0),
+                    cache_read_cost_per_mtok_usd: Some(1.5),
+                    budget_usd: Some(0.25),
+                    spent_usd: 0.3075,
+                    remaining_usd: Some(0.0),
+                    max_requests: None,
+                    requests: 1,
+                    remaining_requests: None,
+                    input_tokens: 10_000,
+                    output_tokens: 2_000,
+                    cache_read_tokens: 5_000,
+                    exhausted: true,
+                }],
+            }],
+        };
+
+        let rendered = format_llm_budgets_styled(&report, false);
+        assert!(rendered.contains("source=postgres"));
+        assert!(rendered.contains("anthropic"));
+        assert!(rendered.contains("claude-opus-4-6"));
+        assert!(rendered.contains("$15.00/$75.00/M"));
+        assert!(rendered.contains("[exhausted]"));
     }
 }
