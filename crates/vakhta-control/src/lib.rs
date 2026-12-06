@@ -2,6 +2,7 @@ pub mod api;
 pub mod classifier_worker;
 pub mod cloud;
 pub mod compute;
+pub mod llm_proxy;
 pub mod mtls;
 pub mod nixbuild;
 pub mod notifier;
@@ -21,6 +22,10 @@ pub use cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 pub use compute::ComputeFabric;
+pub use llm_proxy::{
+    LlmModelSpec, LlmProxyError, LlmProxyRegistry, LlmUpstreamRoute, ModelRecommendation,
+    PublicLlmRouteView, SecretSource, load_llm_routes_from_env, load_llm_routes_from_lookup,
+};
 pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,
     cert_meets_min_key_strength, extract_peer_spiffe_identity, extract_spiffe_from_der,

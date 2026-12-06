@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ use crate::cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 use crate::compute::ComputeFabric;
+use crate::llm_proxy::{LlmProxyError, LlmProxyRegistry, PublicLlmRouteView};
 use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
@@ -94,6 +95,8 @@ pub struct ControlPlaneOptions {
     pub cloud_policy: Option<ProvisioningPolicy>,
     /// Optional 3-tier approval escalation policy override.
     pub escalation_policy: Option<EscalationPolicy>,
+    /// Optional stateless LLM credential gateway route registry.
+    pub llm_proxy: Option<Arc<LlmProxyRegistry>>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -114,6 +117,7 @@ impl fmt::Debug for ControlPlaneOptions {
             .field("tiered_notifier", &self.tiered_notifier.is_some())
             .field("cloud_policy", &self.cloud_policy)
             .field("escalation_policy", &self.escalation_policy)
+            .field("llm_proxy", &self.llm_proxy.is_some())
             .finish()
     }
 }
@@ -137,6 +141,7 @@ pub struct ControlPlane {
     classifier: EventDrivenClassifier,
     nixbuild_policy: NixBuildPolicy,
     runner_pool: Arc<RunnerPool>,
+    llm_proxy: Arc<LlmProxyRegistry>,
 }
 
 impl ControlPlane {
@@ -204,6 +209,9 @@ impl ControlPlane {
         let tiered_notifier = options
             .tiered_notifier
             .unwrap_or_else(|| Arc::new(RecordingTieredNotifier::new()));
+        let llm_proxy = options
+            .llm_proxy
+            .unwrap_or_else(|| Arc::new(LlmProxyRegistry::empty()));
 
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
@@ -223,12 +231,18 @@ impl ControlPlane {
             classifier,
             nixbuild_policy: options.nixbuild_policy,
             runner_pool: Arc::new(RunnerPool::new()),
+            llm_proxy,
         }))
     }
 
     #[must_use]
     pub fn runner_pool(&self) -> &Arc<RunnerPool> {
         &self.runner_pool
+    }
+
+    #[must_use]
+    pub fn llm_proxy(&self) -> &Arc<LlmProxyRegistry> {
+        &self.llm_proxy
     }
 
     #[must_use]
@@ -390,7 +404,7 @@ impl ControlPlane {
             let claimed = self
                 .runner_pool
                 .take_work_for_runner(host_id, &mut guard.sessions, now);
-            let Some(claimed) = claimed else {
+            let Some(mut claimed) = claimed else {
                 return Ok(None);
             };
             let (emb, updated_cls) = if let Some(ref session) = claimed.claimed_session {
@@ -409,6 +423,21 @@ impl ControlPlane {
             } else {
                 (Vec::new(), None)
             };
+            if let RunnerWorkItem::Steer {
+                ref session_id,
+                ref prompt,
+                ref mut recommended_model,
+                ..
+            } = claimed.work
+            {
+                let facet = guard.classifier.effective(session_id).facet;
+                if let Some(rec) = self
+                    .llm_proxy
+                    .recommend_model(Some(prompt), Some(&facet), None)
+                {
+                    *recommended_model = serde_json::to_value(rec).ok();
+                }
+            }
             (claimed, emb, updated_cls)
         };
 
@@ -576,6 +605,9 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
         .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
+        .route("/v1/llm/routes", get(list_llm_routes))
+        .route("/v1/llm/recommend", post(recommend_llm_model))
+        .route("/v1/llm/{route}/{*tail}", any(proxy_llm_request))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_mtls_middleware,
@@ -773,6 +805,22 @@ impl From<PubSubError> for ApiError {
 impl From<PtyProxyError> for ApiError {
     fn from(err: PtyProxyError) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, err.to_string())
+    }
+}
+
+impl From<LlmProxyError> for ApiError {
+    fn from(err: LlmProxyError) -> Self {
+        let status = match err {
+            LlmProxyError::InvalidRouteConfig(_) | LlmProxyError::InvalidPath(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND,
+            LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN,
+            LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
+                StatusCode::BAD_GATEWAY
+            }
+        };
+        Self::new(status, err.to_string())
     }
 }
 
@@ -3693,4 +3741,188 @@ async fn pty_close(
     }
 
     Ok(Json(resp))
+}
+
+const MAX_LLM_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+struct ListLlmRoutesResp {
+    routes: Vec<PublicLlmRouteView>,
+}
+
+async fn list_llm_routes(State(cp): State<Arc<ControlPlane>>) -> Json<ListLlmRoutesResp> {
+    Json(ListLlmRoutesResp {
+        routes: cp.llm_proxy.public_routes(),
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RecommendLlmModelReq {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+async fn recommend_llm_model(
+    State(cp): State<Arc<ControlPlane>>,
+    body: Option<Json<RecommendLlmModelReq>>,
+) -> Json<Value> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let facet = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .and_then(|sid| {
+            let guard = cp.inner.read().expect("lock poisoned");
+            let session_id = SessionId::new(sid);
+            if guard.sessions.contains_key(&session_id) {
+                Some(guard.classifier.effective(&session_id).facet)
+            } else {
+                None
+            }
+        });
+
+    match cp.llm_proxy.recommend_model(
+        req.prompt.as_deref(),
+        facet.as_deref(),
+        req.profile.as_deref(),
+    ) {
+        Some(recommendation) => Json(serde_json::to_value(recommendation).unwrap_or_else(
+            |_| serde_json::json!({ "recommendation": null, "available_models": [] }),
+        )),
+        None => Json(serde_json::json!({
+            "recommendation": null,
+            "available_models": []
+        })),
+    }
+}
+
+async fn proxy_llm_request(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    Path((route, tail)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let (parts, body) = req.into_parts();
+    let stepup_resource = format!("llm:{route}");
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &parts.headers,
+        StepUpAction::SteerSession,
+        &stepup_resource,
+    )?;
+
+    let caller_spiffe = resolve_caller_spiffe(peer.as_deref(), &parts.headers, cp.mtls_enforced)?;
+    let header_session_id = parts
+        .headers
+        .get("x-vakhta-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query = parts.uri.query().map(str::to_string);
+    let method_str = parts.method.as_str().to_string();
+
+    let body_bytes = axum::body::to_bytes(body, MAX_LLM_PROXY_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("LLM request body exceeds 16 MiB limit or failed to read: {err}"),
+            )
+        })?;
+
+    let proxy_result = cp
+        .llm_proxy
+        .proxy_request(
+            &route,
+            parts.method,
+            &tail,
+            query.as_deref(),
+            &parts.headers,
+            body_bytes.to_vec(),
+        )
+        .await;
+
+    let caller_uri = caller_spiffe
+        .as_ref()
+        .map(SpiffeIdentity::to_uri)
+        .unwrap_or_else(|| "anonymous".to_string());
+    let (audit_host, audit_session) = match (&caller_spiffe, header_session_id.as_deref()) {
+        (
+            Some(SpiffeIdentity {
+                principal:
+                    SpiffePrincipal::Session {
+                        host_id,
+                        session_id,
+                    },
+                ..
+            }),
+            explicit_sid,
+        ) => (
+            host_id.clone(),
+            explicit_sid
+                .map(SessionId::new)
+                .unwrap_or_else(|| session_id.clone()),
+        ),
+        (_, explicit_sid) => (
+            HostId::new("llm-gateway"),
+            SessionId::new(explicit_sid.unwrap_or("llm-gateway")),
+        ),
+    };
+
+    let (status_u16, outcome) = match &proxy_result {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            (code, format!("llm_proxy:status={code}:caller={caller_uri}"))
+        }
+        Err(err) => {
+            let code = match err {
+                LlmProxyError::InvalidRouteConfig(_) | LlmProxyError::InvalidPath(_) => {
+                    StatusCode::BAD_REQUEST.as_u16()
+                }
+                LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND.as_u16(),
+                LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN.as_u16(),
+                LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
+                    StatusCode::BAD_GATEWAY.as_u16()
+                }
+            };
+            (code, format!("llm_proxy:error={code}:caller={caller_uri}"))
+        }
+    };
+
+    let ts = now_ms();
+    {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let trust_mode = guard
+            .broker
+            .trust_policy
+            .effective_mode(&audit_host, &audit_session);
+        let audit_req = CapabilityRequest {
+            request_id: format!("llm-{ts}"),
+            deployment: "llm-gateway".to_string(),
+            host_id: audit_host,
+            session_id: audit_session.clone(),
+            capability: Capability::LlmCompletion,
+            resource: format!("llm:{route}/{tail}"),
+            justification: format!("{method_str} /v1/llm/{route}/{tail} caller={caller_uri}"),
+            estimated_cost_units: 0,
+            timestamp_ms: ts,
+        };
+        guard
+            .broker
+            .record_audit(&audit_req, trust_mode, outcome, ts);
+    }
+
+    eprintln!(
+        "vakhtad llm_proxy route={route} method={method_str} session={} caller={caller_uri} status={status_u16}",
+        audit_session
+    );
+
+    proxy_result.map_err(ApiError::from)
 }

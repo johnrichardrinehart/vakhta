@@ -8,8 +8,8 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use vakhta_control::{
     ApprovalNotifier, ControlPlane, ControlPlaneOptions, HttpNtfyNotifier, HttpTieredNotifier,
-    MtlsServerConfig, OpenBaoClient, OpenBaoConfig, RecordingNotifier, RestateClient,
-    RestateWireConfig, build_router, serve_mtls,
+    LlmProxyRegistry, MtlsServerConfig, OpenBaoClient, OpenBaoConfig, RecordingNotifier,
+    RestateClient, RestateWireConfig, build_router, load_llm_routes_from_env, serve_mtls,
 };
 use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore, S3BackendConfig};
 use vakhta_storage::pg::PgProjectionStore;
@@ -208,6 +208,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(token_file) = non_empty_env("VAKHTA_OPENBAO_TOKEN_FILE") {
         options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
     }
+
+    let llm_routes = load_llm_routes_from_env()?;
+    let llm_registry = Arc::new(LlmProxyRegistry::with_openbao(
+        llm_routes,
+        options.openbao.as_ref().map(|c| c.address().to_string()),
+        options.openbao_ephemeral_token.clone(),
+    )?);
+    let llm_route_names = llm_registry.route_names();
+    if !llm_route_names.is_empty() {
+        eprintln!("vakhtad LLM gateway routes: {}", llm_route_names.join(", "));
+    }
+    options.llm_proxy = Some(llm_registry);
 
     if let Some(driver_sock) = non_empty_env("VAKHTA_DRIVER_SOCK") {
         options.driver_sock = Some(PathBuf::from(driver_sock));

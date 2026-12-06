@@ -65,6 +65,8 @@ pub enum RunnerWorkItem {
         request_id: String,
         prompt: String,
         checkpoint_cas_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended_model: Option<Value>,
     },
 }
 
@@ -424,6 +426,7 @@ impl RunnerPool {
                     request_id: steer.request_id,
                     prompt: steer.prompt,
                     checkpoint_cas_digest: session.checkpoint_cas_digest.clone(),
+                    recommended_model: None,
                 },
                 claim_delta: None,
                 claimed_session: None,
@@ -495,6 +498,7 @@ impl RunnerPool {
                         request_id: steer.request_id,
                         prompt: steer.prompt,
                         checkpoint_cas_digest,
+                        recommended_model: None,
                     },
                     claim_delta: Some(claim_delta),
                     claimed_session: Some(claimed_session),
