@@ -4,6 +4,13 @@ const wl = @import("workloads.zig");
 const daemon_uring = if (STEP == .a4) @import("daemon_uring.zig") else struct {};
 const c = wl.c;
 
+// Disable Zig 0.16's default 256 KiB threadlocal signal_stack in PT_TLS (.tbss).
+// Without this, static musl __init_tls overflows builtin_tls and executes an extra
+// 264 KiB mmap() + 4-5 minor page faults on every process start (~45 us on UZ801).
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+};
+
 const tui_diag = if (build_options.enable_tui) @import("tui_diag.zig") else struct {};
 
 const STEP: wl.Step = blk: {
@@ -82,12 +89,11 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     while (i < argc_u) : (i += 1) {
         const arg = std.mem.span(argv[i]);
         if (std.mem.eql(u8, arg, "--version")) {
-            _ = c.printf(
-                "vakhta-zig %s tui=%s slab=%s alloc=%s\n",
-                build_options.step.ptr,
-                if (comptime build_options.enable_tui) "true" else "false",
-                if (comptime USE_SLAB) "true" else "false",
-                if (comptime USE_MIMALLOC) "mimalloc" else if (comptime USE_SMP) "smp" else "musl",
+            _ = c.puts(
+                "vakhta-zig " ++ build_options.step ++
+                    " tui=" ++ (if (comptime build_options.enable_tui) "true" else "false") ++
+                    " slab=" ++ (if (comptime USE_SLAB) "true" else "false") ++
+                    " alloc=" ++ (if (comptime USE_MIMALLOC) "mimalloc" else if (comptime USE_SMP) "smp" else "musl"),
             );
             return 0;
         } else if (std.mem.eql(u8, arg, "--bench") and i + 1 < argc_u) {
@@ -108,9 +114,7 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         } else if (std.mem.eql(u8, arg, "--slice-mode") and i + 1 < argc_u) {
             i += 1;
             const sm = std.mem.span(argv[i]);
-            if (std.mem.eql(u8, sm, "read64k")) slice_mode = .read64k
-            else if (std.mem.eql(u8, sm, "mmap_demand")) slice_mode = .mmap_demand
-            else if (std.mem.eql(u8, sm, "mmap_populate")) slice_mode = .mmap_populate;
+            if (std.mem.eql(u8, sm, "read64k")) slice_mode = .read64k else if (std.mem.eql(u8, sm, "mmap_demand")) slice_mode = .mmap_demand else if (std.mem.eql(u8, sm, "mmap_populate")) slice_mode = .mmap_populate;
         } else if (std.mem.eql(u8, arg, "--reqs") and i + 1 < argc_u) {
             i += 1;
             reqs = @intCast(c.atoi(argv[i]));
@@ -130,8 +134,13 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const r = wl.runSlice(STEP, alloc, lines_path, slice_mode);
         _ = c.printf(
             "SLICE bin=%s ms=%.3f lines_sum=%llu bytes=%llu checksum=%016llx crc32=%08x vmhwm_kib=%ld\n",
-            label.ptr, r.elapsed_ms, @as(c_ulonglong, r.total_lines_sum),
-            @as(c_ulonglong, r.bytes_out), @as(c_ulonglong, r.checksum), r.crc32, wl.readVmHwmKib(),
+            label.ptr,
+            r.elapsed_ms,
+            @as(c_ulonglong, r.total_lines_sum),
+            @as(c_ulonglong, r.bytes_out),
+            @as(c_ulonglong, r.checksum),
+            r.crc32,
+            wl.readVmHwmKib(),
         );
         return 0;
     }
@@ -139,8 +148,11 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const r = wl.runJsonRt(STEP, alloc);
         _ = c.printf(
             "JSON bin=%s ms=%.3f bytes=%llu checksum=%016llx vmhwm_kib=%ld\n",
-            label.ptr, r.elapsed_ms, @as(c_ulonglong, r.encoded_bytes),
-            @as(c_ulonglong, r.checksum), wl.readVmHwmKib(),
+            label.ptr,
+            r.elapsed_ms,
+            @as(c_ulonglong, r.encoded_bytes),
+            @as(c_ulonglong, r.checksum),
+            wl.readVmHwmKib(),
         );
         return 0;
     }
@@ -148,9 +160,13 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const r = wl.runSessionDelta(STEP, alloc, session_path);
         _ = c.printf(
             "SESSION bin=%s ms=%.3f bytes=%llu keep1500=%llu keep4000=%llu checksum=%016llx vmhwm_kib=%ld\n",
-            label.ptr, r.elapsed_ms, @as(c_ulonglong, r.file_bytes),
-            @as(c_ulonglong, r.keep_1500), @as(c_ulonglong, r.keep_4000),
-            @as(c_ulonglong, r.checksum), wl.readVmHwmKib(),
+            label.ptr,
+            r.elapsed_ms,
+            @as(c_ulonglong, r.file_bytes),
+            @as(c_ulonglong, r.keep_1500),
+            @as(c_ulonglong, r.keep_4000),
+            @as(c_ulonglong, r.checksum),
+            wl.readVmHwmKib(),
         );
         return 0;
     }
@@ -158,10 +174,15 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const r = wl.runSse(STEP, alloc, sse_path);
         _ = c.printf(
             "SSE bin=%s ms=%.3f deltas=%llu done=%llu content=%llu tool=%llu tokens=%llu checksum=%016llx vmhwm_kib=%ld\n",
-            label.ptr, r.elapsed_ms, @as(c_ulonglong, r.delta_count),
-            @as(c_ulonglong, r.done_count), @as(c_ulonglong, r.content_bytes),
-            @as(c_ulonglong, r.tool_bytes), @as(c_ulonglong, r.total_tokens),
-            @as(c_ulonglong, r.checksum), wl.readVmHwmKib(),
+            label.ptr,
+            r.elapsed_ms,
+            @as(c_ulonglong, r.delta_count),
+            @as(c_ulonglong, r.done_count),
+            @as(c_ulonglong, r.content_bytes),
+            @as(c_ulonglong, r.tool_bytes),
+            @as(c_ulonglong, r.total_tokens),
+            @as(c_ulonglong, r.checksum),
+            wl.readVmHwmKib(),
         );
         return 0;
     }
@@ -169,9 +190,13 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const r = wl.runAvl(USE_SLAB, alloc);
         _ = c.printf(
             "AVL bin=%s ms=%.3f nodes=%llu hnodes=%llu checksum=%016llx vmhwm_kib=%ld rumaxrss_kib=%ld\n",
-            label.ptr, r.elapsed_ms, @as(c_ulonglong, r.final_nodes),
-            @as(c_ulonglong, r.history_nodes), @as(c_ulonglong, r.checksum),
-            wl.readVmHwmKib(), wl.readRuMaxRssKib(),
+            label.ptr,
+            r.elapsed_ms,
+            @as(c_ulonglong, r.final_nodes),
+            @as(c_ulonglong, r.history_nodes),
+            @as(c_ulonglong, r.checksum),
+            wl.readVmHwmKib(),
+            wl.readRuMaxRssKib(),
         );
         return 0;
     }
@@ -180,8 +205,12 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         const mib_s = (@as(f64, @floatFromInt(r.bytes)) / (1024.0 * 1024.0)) / (r.elapsed_ms / 1000.0);
         _ = c.printf(
             "CRC32 bin=%s hw=%s ms=%.3f mib_s=%.1f bytes=%llu crc=%08x\n",
-            label.ptr, if (comptime STEP.hasNeon()) "true" else "false",
-            r.elapsed_ms, mib_s, @as(c_ulonglong, r.bytes), r.crc,
+            label.ptr,
+            if (comptime STEP.hasNeon()) "true" else "false",
+            r.elapsed_ms,
+            mib_s,
+            @as(c_ulonglong, r.bytes),
+            r.crc,
         );
         return 0;
     }
@@ -239,14 +268,19 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
                 "vmhwm_kib=%ld rumaxrss_kib=%ld\n",
             label.ptr,
             @as(f64, @floatFromInt(s1 - s0)) / 1e6,
-            r1.elapsed_ms, r2.elapsed_ms, r3.elapsed_ms, r4.elapsed_ms, r5.elapsed_ms,
+            r1.elapsed_ms,
+            r2.elapsed_ms,
+            r3.elapsed_ms,
+            r4.elapsed_ms,
+            r5.elapsed_ms,
             @as(c_ulonglong, r1.checksum),
             @as(c_ulonglong, r2.checksum),
             @as(c_ulonglong, r3.checksum),
             @as(c_ulonglong, r4.checksum),
             @as(c_ulonglong, r5.checksum),
             @as(c_ulonglong, all_chk),
-            wl.readVmHwmKib(), wl.readRuMaxRssKib(),
+            wl.readVmHwmKib(),
+            wl.readRuMaxRssKib(),
         );
         return 0;
     }

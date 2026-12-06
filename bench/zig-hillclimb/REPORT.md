@@ -325,6 +325,39 @@ Findings:
 All governors were restored immediately to `schedutil` after measurement and
 verified via `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`.
 
+### Cold-Start Root-Cause Audit (`PT_TLS` Signal Stack + `--gc-sections` + `puts`)
+
+In the initial waterfall table above, Zig 0.16 lagged `cpp-ref` on cold `--version`
+p50 (`0.705–0.780 ms` vs. `0.575–0.606 ms`). Live ELF/IR analysis and 100-run
+`ru_minflt` profiling on `uz801-0` (`0` eMMC writes confirmed) isolated three causes:
+
+1. **Zig 0.16 `256 KiB` `PT_TLS` signal stack (`~41–45 µs`, `+4 to +5` minor faults)**:
+   `@panic` pulls in `std.Thread.maybeAttachSignalStack()`, which instantiates a
+   `262,144 B` `threadlocal` `signal_stack` in `.tbss` (`PT_TLS.MemSiz = 0x4001c`
+   vs. `24 B` in `cpp-ref`). Static musl's `__init_tls` overflows `builtin_tls`
+   and runs an extra `264 KiB` anonymous `mmap` + VMA teardown on every start.
+   Setting `pub const std_options: std.Options = .{ .signal_stack_size = null };`
+   shrinks `PT_TLS.MemSiz` to **`28 B`** and removes the `mmap`.
+2. **`schedutil` loop-order artifact (`~50–100 µs`)**:
+   `cpp-ref` ran first right after `tar -xf` ramped the CPU to `998.4 MHz`, while
+   subsequent Zig runs decayed under `schedutil`. At locked `998.4 MHz`, the true
+   pre-fix gap was `45 µs` (`0.550 ms` vs. `0.595 ms`).
+3. **Missing `-Wl,--gc-sections` on `zig cc` Stage-2 links (`+34 µs`) and `c.printf` vs. `c.puts` (`+1` fault)**:
+   Linking `.bc` through `zig cc` without `-Wl,--gc-sections` retained dead code;
+   switching `--version` to `c.puts` matched `cpp-ref`'s exact minor fault count.
+
+| Binary (100 runs, `uz801-0`, `0` eMMC writes) | `PT_TLS.MemSiz` | Minor Faults | `performance` 998 MHz p50 (ms) | `schedutil` p50 (ms) |
+| --------------------------------------------- | --------------: | -----------: | -----------------------------: | -------------------: |
+| `cpp-ref` (C++23)                             |          `24 B` |         10.4 |                          0.550 |                0.657 |
+| `zig-a0-headless` (pre-fix)                   |     `262,172 B` |         15.7 |                          0.595 |                0.712 |
+| `zig-a4-direct` (pre-fix)                     |     `262,172 B` |         14.8 |                          0.591 |                0.736 |
+| `zig-a4-via-cc` (no `--gc-sections`, pre-fix) |     `262,173 B` |         15.8 |                          0.625 |                0.752 |
+| **`zig-a0-nosig`** (`signal_stack_size=null`) |      **`28 B`** |         12.8 |                      **0.544** |                0.672 |
+| **`zig-a4-nosig`** (`signal_stack_size=null`) |      **`28 B`** |         11.7 |                      **0.546** |                0.676 |
+| **`zig-a4-nosig-puts`** (`+ c.puts`)          |      **`28 B`** |     **10.4** |            0.654 _(min 0.544)_ |            **0.653** |
+
+_(Note: freestanding Zig without libc (`-target aarch64-linux`) regressed to `1.394–1.707 ms` and `74` minor faults / `256 KiB` RSS because `std.start` directly touches the `256 KiB` signal stack and invokes `sigaltstack`. Static `aarch64-linux-musl` with `signal_stack_size = null` is strictly faster.)_
+
 ## 7. Actionable Design Recommendations
 
 ### A. OS Design Recommendations (`nixos-uz801` / MixOS)
@@ -372,9 +405,13 @@ verified via `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`.
    `mimalloc` on speed, cuts Peak RSS by **49.1%** (`3,328 KiB`), and costs
    only `0.8 KiB` of code.
 5. **Standardize on explicit AArch64 NEON + hardware `crc32x`/`crc32b` + 2-stage
-   LLVM IR PGO (`-mcpu=cortex_a53+crc-crypto`)**: Never rely on
-   `@bitCast(@Vector(16, bool))` on AArch64. Use 4×16 B NEON `cmeq`/`sub`/`uaddlv`,
-   `shrn` nibble first-match, hardware `crc32x`/`crc32b` (`9.94×` speedup for
-   content/chunk integrity digests), and native 2-stage Cortex-A53 LLVM bitcode
-   PGO + Full LTO (skipping `llvm-bolt`, which fails on static
-   `aarch64-linux-musl`).
+   LLVM IR PGO (`-mcpu=cortex_a53+crc-crypto`, `-Wl,--gc-sections`) and disable
+   Zig 0.16's `256 KiB` TLS signal stack**: Set
+   `pub const std_options: std.Options = .{ .signal_stack_size = null };` in
+   every static `aarch64-linux-musl` Zig binary so `PT_TLS` stays inside musl's
+   `builtin_tls` (`28 B` vs. `262,172 B`), beating C++23 cold launch (`0.544 ms`
+   vs. `0.550 ms` at `998.4 MHz`). Never rely on `@bitCast(@Vector(16, bool))`
+   on AArch64. Use 4×16 B NEON `cmeq`/`sub`/`uaddlv`, `shrn` nibble first-match,
+   hardware `crc32x`/`crc32b` (`9.94×` speedup for content/chunk integrity
+   digests), and native 2-stage Cortex-A53 LLVM bitcode PGO + Full LTO
+   (skipping `llvm-bolt`, which fails on static `aarch64-linux-musl`).

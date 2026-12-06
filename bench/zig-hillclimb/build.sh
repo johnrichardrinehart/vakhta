@@ -160,7 +160,7 @@ if [ -n "$PROFDATA_A3" ] && [ -f "$PROFDATA_A3" ]; then
     -O3 -flto=full -mfix-cortex-a53-835769 \
     -fprofile-use="$PROFDATA_A3" \
     -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date \
-    -static -Wl,-s \
+    -static -Wl,-s -Wl,--gc-sections \
     "$OUT_DIR/obj/zig-a3.bc" \
     -o "$OUT_DIR/bin/zig-a3-pgo"
 
@@ -171,7 +171,7 @@ if [ -n "$PROFDATA_A3" ] && [ -f "$PROFDATA_A3" ]; then
     -O3 -flto=full -mfix-cortex-a53-835769 \
     -fprofile-use="$A4_PROF" \
     -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date \
-    -static -Wl,-s \
+    -static -Wl,-s -Wl,--gc-sections \
     "$OUT_DIR/obj/zig-a4.bc" \
     -o "$OUT_DIR/bin/zig-a4"
 
