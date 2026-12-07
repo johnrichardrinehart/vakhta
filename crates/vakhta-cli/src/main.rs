@@ -167,6 +167,9 @@ enum Commands {
         /// Initial PTY columns (`--pty` mode; auto-detected from terminal or 80).
         #[arg(long)]
         cols: Option<u16>,
+        /// Show compact single-line turn summaries instead of fetching full CAS turn output.
+        #[arg(long)]
+        summary_only: bool,
     },
 
     /// Send an idempotent steering prompt to a session.
@@ -1151,16 +1154,65 @@ where
     Ok(())
 }
 
+async fn fetch_cas_text(
+    client: &VakhtaClient,
+    digest: &str,
+    auth_headers: &[(&'static str, String)],
+) -> Option<String> {
+    let mut builder = client.http().get(client.url(&format!("/v1/cas/{digest}")));
+    for (k, v) in auth_headers {
+        builder = builder.header(*k, v);
+    }
+    let resp = builder.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+fn format_attach_delta(delta: &SemanticDelta, full_text: Option<&str>) -> String {
+    let host = delta.payload.get("host_id").and_then(Value::as_str);
+    let model = delta.payload.get("model").and_then(Value::as_str);
+    let meta = match (host, model) {
+        (Some(h), Some(m)) => format!(" ({h} · {m})"),
+        (Some(h), None) => format!(" ({h})"),
+        (None, Some(m)) => format!(" ({m})"),
+        (None, None) => String::new(),
+    };
+
+    if let Some(body) = full_text {
+        let trimmed = body.trim_matches(|c| c == '\n' || c == '\r');
+        if !trimmed.is_empty() {
+            return format!(
+                "[seq={} epoch={} {:?}{meta}]\n{trimmed}\n",
+                delta.seq,
+                delta.epoch.value(),
+                delta.kind
+            );
+        }
+    }
+
+    format!(
+        "[seq={} epoch={} {:?}{meta}] {}\n",
+        delta.seq,
+        delta.epoch.value(),
+        delta.kind,
+        delta.summary
+    )
+}
+
 async fn run_attach(
     client: &VakhtaClient,
     id: &str,
     read_only: bool,
     since_seq: u64,
     by: &str,
+    summary_only: bool,
     auth_headers: &[(&'static str, String)],
 ) -> Result<(), CliError> {
     let path = format!("/v1/sessions/{id}/events?since_seq={since_seq}");
-    let resp = client.open_sse(&path, auth_headers).await?;
+    let mut resp = client.open_sse(&path, auth_headers).await?;
 
     if !read_only {
         let client_owned = client.clone();
@@ -1196,18 +1248,43 @@ async fn run_attach(
         });
     }
 
-    stream_sse_lines(resp, |payload| {
-        if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload) {
-            println!(
-                "[seq={} epoch={} {:?}] {}",
-                delta.seq,
-                delta.epoch.value(),
-                delta.kind,
-                delta.summary
-            );
+    let mut pending = String::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?
+    {
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = pending.find('\n') {
+            let line = pending[..pos].trim_end_matches('\r').to_string();
+            pending.drain(..=pos);
+            if let Some(payload) = line.strip_prefix("data:") {
+                if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
+                    let full_text = if summary_only {
+                        None
+                    } else if let Some(ref digest) = delta.cas_digest {
+                        fetch_cas_text(client, digest, auth_headers).await
+                    } else {
+                        None
+                    };
+                    print!("{}", format_attach_delta(&delta, full_text.as_deref()));
+                }
+            }
         }
-    })
-    .await
+    }
+    if let Some(payload) = pending.trim_end_matches('\r').strip_prefix("data:") {
+        if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
+            let full_text = if summary_only {
+                None
+            } else if let Some(ref digest) = delta.cas_digest {
+                fetch_cas_text(client, digest, auth_headers).await
+            } else {
+                None
+            };
+            print!("{}", format_attach_delta(&delta, full_text.as_deref()));
+        }
+    }
+    Ok(())
 }
 
 enum PtyStdinEvent {
@@ -1529,7 +1606,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if args.pty {
                 run_attach_pty(&client, created_id, false, None, None, None, &auth_headers).await?;
             } else if args.attach {
-                run_attach(&client, created_id, false, 0, "operator", &auth_headers).await?;
+                run_attach(
+                    &client,
+                    created_id,
+                    false,
+                    0,
+                    "operator",
+                    false,
+                    &auth_headers,
+                )
+                .await?;
             }
         }
         Commands::Rm { ids, json: as_json } => {
@@ -1685,11 +1771,21 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             cmd,
             rows,
             cols,
+            summary_only,
         } => {
             if pty {
                 run_attach_pty(&client, &id, read_only, cmd, rows, cols, &auth_headers).await?;
             } else {
-                run_attach(&client, &id, read_only, since_seq, &by, &auth_headers).await?;
+                run_attach(
+                    &client,
+                    &id,
+                    read_only,
+                    since_seq,
+                    &by,
+                    summary_only,
+                    &auth_headers,
+                )
+                .await?;
             }
         }
         Commands::Steer {
@@ -3034,5 +3130,27 @@ mod tests {
             format_runners_styled(&[], false, 0),
             "No runners registered.\n"
         );
+    }
+
+    #[test]
+    fn attach_delta_formatter_renders_full_cas_output_without_truncation() {
+        let delta = SemanticDelta {
+            session_id: SessionId::new("sess-1"),
+            epoch: vakhta_core::session::Epoch(1),
+            seq: 2,
+            timestamp_ms: 1_000,
+            kind: vakhta_core::session::DeltaKind::TurnDigest,
+            summary: "truncated…".to_string(),
+            cas_digest: Some("abc123".to_string()),
+            payload: json!({ "host_id": "uz801-0", "model": "claude-sonnet-5-5" }),
+        };
+
+        let full = format_attach_delta(&delta, Some("\nLine 1\nLine 2\nFull ending.\n"));
+        assert!(full.contains("[seq=2 epoch=1 TurnDigest (uz801-0 · claude-sonnet-5-5)]"));
+        assert!(full.contains("Line 1\nLine 2\nFull ending."));
+        assert!(!full.contains("truncated…"));
+
+        let fallback = format_attach_delta(&delta, None);
+        assert!(fallback.contains("truncated…"));
     }
 }
