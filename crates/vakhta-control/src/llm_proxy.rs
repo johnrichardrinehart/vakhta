@@ -2204,16 +2204,16 @@ impl LlmGateway {
             .iter()
             .any(|(_, m)| m.tier.eq_ignore_ascii_case(&target_tier));
 
-        let chosen = funded
-            .iter()
-            .find(|(_, m, _)| m.tier.eq_ignore_ascii_case(&target_tier))
-            .or_else(|| {
-                fallback_order.iter().find_map(|tier| {
-                    funded
-                        .iter()
-                        .find(|(_, m, _)| m.tier.eq_ignore_ascii_case(tier))
+        let best_in_tier = |tier: &str| {
+            funded
+                .iter()
+                .filter(|(_, m, _)| m.tier.eq_ignore_ascii_case(tier))
+                .max_by(|(_, a, _), (_, b, _)| {
+                    model_preference_rank(&a.model_id).cmp(&model_preference_rank(&b.model_id))
                 })
-            })
+        };
+        let chosen = best_in_tier(&target_tier)
+            .or_else(|| fallback_order.iter().find_map(|tier| best_in_tier(tier)))
             .or_else(|| funded.first())
             .copied();
 
@@ -2567,6 +2567,7 @@ impl LlmGateway {
         apply_header_map(&mut base_headers, &bundle.record.extra_headers)?;
 
         // 6. Attempt upstream call across ordered credentials with automatic overflow/failover.
+        let body_bytes = bundle.plugin.prepare_request_body(tail, body_bytes);
         let attempts: Vec<Option<LlmCredentialRecord>> = if keyless_fallback {
             vec![None]
         } else {
@@ -3166,6 +3167,27 @@ impl StreamUsageAccumulator {
             created_at_ms,
         }
     }
+}
+
+fn model_preference_rank(model_id: &str) -> (u8, String) {
+    let lower = model_id.to_ascii_lowercase();
+    let family_score =
+        if lower.contains("fable") || lower.contains("preview") || lower.contains("-exp") {
+            0
+        } else if lower.contains("sonnet")
+            || lower.contains("opus")
+            || lower.contains("haiku")
+            || lower.starts_with("gpt-5")
+            || lower.starts_with("gpt-4.1")
+            || lower.starts_with("o3")
+            || lower.starts_with("gemini-2.5")
+            || lower.starts_with("gemini-3")
+        {
+            2
+        } else {
+            1
+        };
+    (family_score, lower)
 }
 
 fn select_target_tier(

@@ -843,6 +843,11 @@ async fn anthropic_oauth_pkce_login_injects_claude_headers_and_auto_refreshes_ex
         assert!(beta.contains("prompt-caching-2024-07-31"));
         assert!(beta.contains("oauth-2025-04-20"));
         assert!(beta.contains("claude-code-20250219"));
+        let sent_body: Value = serde_json::from_slice(&captured[0].body).expect("json body");
+        assert_eq!(
+            sent_body["system"][0]["text"],
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
     }
 
     // 4. Re-upsert an expired OAuth credential -> next proxy call transparently refreshes tokens!

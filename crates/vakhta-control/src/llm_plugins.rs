@@ -23,6 +23,8 @@ const ANTHROPIC_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/to
 const ANTHROPIC_OAUTH_REDIRECT_URI: &str = "http://localhost:53692/callback";
 const ANTHROPIC_OAUTH_SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const ANTHROPIC_CLI_USER_AGENT: &str = "claude-cli/2.1.332";
+const CLAUDE_CODE_SYSTEM_IDENTITY: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
 const ANTHROPIC_OAUTH_BETAS: &[&str] = &[
     "claude-code-20250219",
     "oauth-2025-04-20",
@@ -124,6 +126,12 @@ pub trait LlmProviderPlugin: Send + Sync {
         secret: Option<&str>,
         headers: &mut HeaderMap,
     ) -> Result<(), LlmProxyError>;
+
+    /// Optional request-body shaping hook for subscription endpoints that require provider-specific
+    /// framing (default passes `body_bytes` through untouched).
+    fn prepare_request_body(&self, _tail: &str, body_bytes: Vec<u8>) -> Vec<u8> {
+        body_bytes
+    }
 
     /// Return a cooldown duration in seconds when an upstream status should trigger automatic
     /// failover to the next configured credential account.
@@ -945,6 +953,56 @@ impl LlmProviderPlugin for ClaudeProMaxPlugin {
         );
         merge_anthropic_betas(headers);
         Ok(())
+    }
+
+    fn prepare_request_body(&self, tail: &str, body_bytes: Vec<u8>) -> Vec<u8> {
+        let clean = tail.trim_matches('/');
+        if clean != "v1/messages" && clean != "messages" {
+            return body_bytes;
+        }
+        let Ok(mut payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+            return body_bytes;
+        };
+        let Some(obj) = payload.as_object_mut() else {
+            return body_bytes;
+        };
+
+        let identity_block = json!({
+            "type": "text",
+            "text": CLAUDE_CODE_SYSTEM_IDENTITY,
+        });
+
+        match obj.get_mut("system") {
+            Some(Value::Array(blocks)) => {
+                let already_present = blocks.first().is_some_and(|first| {
+                    first.get("text").and_then(Value::as_str) == Some(CLAUDE_CODE_SYSTEM_IDENTITY)
+                });
+                if already_present {
+                    return body_bytes;
+                }
+                blocks.insert(0, identity_block);
+            }
+            Some(Value::String(existing)) => {
+                if existing == CLAUDE_CODE_SYSTEM_IDENTITY {
+                    obj.insert("system".to_string(), Value::Array(vec![identity_block]));
+                } else {
+                    let prev = existing.clone();
+                    obj.insert(
+                        "system".to_string(),
+                        Value::Array(vec![
+                            identity_block,
+                            json!({ "type": "text", "text": prev }),
+                        ]),
+                    );
+                }
+            }
+            None | Some(Value::Null) => {
+                obj.insert("system".to_string(), Value::Array(vec![identity_block]));
+            }
+            _ => return body_bytes,
+        }
+
+        serde_json::to_vec(&payload).unwrap_or(body_bytes)
     }
 
     fn discover_models<'a>(
@@ -2147,5 +2205,24 @@ mod tests {
         assert_eq!(state2, "verifier-1");
 
         assert!(parse_anthropic_oauth_input("abc123#wrong-state", "verifier-1").is_err());
+    }
+
+    #[test]
+    fn claude_pro_max_prepends_system_identity_idempotently() {
+        let raw = br#"{"model":"claude-sonnet-4-6","system":"Be concise.","messages":[]}"#;
+        let shaped = ClaudeProMaxPlugin.prepare_request_body("v1/messages", raw.to_vec());
+        let parsed: Value = serde_json::from_slice(&shaped).expect("json");
+        let sys = parsed["system"].as_array().expect("system array");
+        assert_eq!(sys.len(), 2);
+        assert_eq!(sys[0]["text"], CLAUDE_CODE_SYSTEM_IDENTITY);
+        assert_eq!(sys[1]["text"], "Be concise.");
+
+        // Second pass is idempotent (no duplicate block).
+        let shaped_again = ClaudeProMaxPlugin.prepare_request_body("v1/messages", shaped.clone());
+        assert_eq!(shaped_again, shaped);
+
+        // Plain Anthropic Console API leaves request bytes untouched.
+        let api_bytes = AnthropicPlugin.prepare_request_body("v1/messages", raw.to_vec());
+        assert_eq!(api_bytes, raw);
     }
 }
