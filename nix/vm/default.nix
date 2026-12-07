@@ -224,21 +224,8 @@ pkgs.writeShellApplication {
     # Optional durable workflow Restate ingress:
     # VAKHTA_RESTATE_INGRESS_URL=http://127.0.0.1:8080
     #
-    # Stateless LLM credential gateway shorthands (credentials remain on control plane):
-    # VAKHTA_LLM_ANTHROPIC_API_KEY=sk-ant-...
-    # VAKHTA_LLM_ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic-api-key
-    # VAKHTA_LLM_ANTHROPIC_AUTH_TOKEN=...
-    # VAKHTA_LLM_ANTHROPIC_BUDGET_USD=25.00
-    # VAKHTA_LLM_ANTHROPIC_MAX_REQUESTS=500
-    # VAKHTA_LLM_ANTHROPIC_WINDOW_SECS=86400
-    # VAKHTA_LLM_OPENROUTER_API_KEY=sk-or-...
-    # VAKHTA_LLM_OPENROUTER_API_KEY_FILE=/run/secrets/openrouter-api-key
-    # VAKHTA_LLM_OPENAI_CODEX_TOKEN=...
-    # VAKHTA_LLM_OPENAI_CODEX_TOKEN_FILE=/run/secrets/openai-codex-token
-    # VAKHTA_LLM_OLLAMA_BASE_URL=http://10.77.0.20:11434
-    #
-    # Full declarative custom LLM routes (supports literal, env, file, openbao_kv, or none):
-    # VAKHTA_LLM_ROUTES_JSON=[{"name":"anthropic","upstream_base_url":"https://api.anthropic.com","protocol":"anthropic","base_url_env":"PSI_ANTHROPIC_BASE_URL","api_key_env":"ANTHROPIC_API_KEY","model_env":"PSI_ANTHROPIC_MODEL","auth_header_name":"x-api-key","auth_header_prefix":"","allowed_path_prefixes":["/v1/"],"secret":{"openbao_kv":{"mount":"secret","path":"llm/anthropic","field":"api_key"}}}]
+    # LLM providers, credentials, model selections, and budgets are configured
+    # dynamically in PostgreSQL via `vakhta login <provider>` and `vakhta llm`.
     EOF
       chmod 0600 "$state_dir/extra.env.example"
     fi

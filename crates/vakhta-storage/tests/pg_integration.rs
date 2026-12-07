@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -17,7 +18,10 @@ use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SteeringIntent,
 };
 use vakhta_storage::cas::StorageError;
-use vakhta_storage::pg::{EMBEDDING_DIM, HybridRrfConfig, LlmUsageRecord, PgProjectionStore};
+use vakhta_storage::pg::{
+    EMBEDDING_DIM, HybridRrfConfig, LlmCredentialRecord, LlmProviderModelRecord, LlmProviderRecord,
+    LlmUsageRecord, PgProjectionStore,
+};
 
 struct EphemeralPostgres {
     child: Child,
@@ -722,6 +726,7 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
         .record_llm_usage(&LlmUsageRecord {
             route_name: "anthropic".to_string(),
             model_id: "claude-opus-4-6".to_string(),
+            credential_id: Some("cred-1".to_string()),
             session_id: Some("sess-1".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-0".to_string(),
             input_tokens: 1_000,
@@ -738,6 +743,7 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
         .record_llm_usage(&LlmUsageRecord {
             route_name: "anthropic".to_string(),
             model_id: "claude-opus-4-6".to_string(),
+            credential_id: Some("cred-2".to_string()),
             session_id: Some("sess-2".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-1".to_string(),
             input_tokens: 2_000,
@@ -754,6 +760,7 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
         .record_llm_usage(&LlmUsageRecord {
             route_name: "openrouter".to_string(),
             model_id: "anthropic/claude-haiku-4.5".to_string(),
+            credential_id: Some("cred-or".to_string()),
             session_id: Some("sess-2".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/framie".to_string(),
             input_tokens: 4_000,
@@ -787,4 +794,155 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
     assert_eq!(recent_anthropic[0].requests, 1);
     assert_eq!(recent_anthropic[0].input_tokens, 2_000);
     assert!((recent_anthropic[0].spent_usd - 0.105).abs() < 1e-6);
+
+    let cred_aggs = store
+        .summarize_llm_credential_usage(Some("anthropic"), None)
+        .await
+        .expect("summarize credential usage");
+    assert_eq!(cred_aggs.len(), 2);
+    assert_eq!(cred_aggs[0].credential_id, "cred-1");
+    assert_eq!(cred_aggs[1].credential_id, "cred-2");
+
+    // Dynamic provider, multi-credential priority/cooldown, and model selection persistence.
+    store
+        .upsert_llm_provider(&LlmProviderRecord {
+            name: "anthropic".to_string(),
+            plugin_kind: "anthropic".to_string(),
+            upstream_base_url: "https://api.anthropic.com".to_string(),
+            enabled: true,
+            model_selection_mode: "all".to_string(),
+            budget_usd: Some(50.0),
+            max_requests: Some(1_000),
+            window_secs: Some(86_400),
+            extra_headers: BTreeMap::new(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert provider");
+
+    store
+        .upsert_llm_credential(&LlmCredentialRecord {
+            id: "cred-overflow".to_string(),
+            provider_name: "anthropic".to_string(),
+            label: "overflow".to_string(),
+            auth_kind: "api_key".to_string(),
+            priority: 20,
+            enabled: true,
+            secret_value: Some("sk-ant-overflow".to_string()),
+            openbao_mount: None,
+            openbao_path: None,
+            openbao_field: None,
+            extra_headers: BTreeMap::new(),
+            budget_usd: Some(25.0),
+            max_requests: None,
+            window_secs: None,
+            cooldown_until_ms: 0,
+            last_error: None,
+            last_used_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert overflow cred");
+
+    store
+        .upsert_llm_credential(&LlmCredentialRecord {
+            id: "cred-primary".to_string(),
+            provider_name: "anthropic".to_string(),
+            label: "primary".to_string(),
+            auth_kind: "api_key".to_string(),
+            priority: 10,
+            enabled: true,
+            secret_value: Some("sk-ant-primary".to_string()),
+            openbao_mount: None,
+            openbao_path: None,
+            openbao_field: None,
+            extra_headers: BTreeMap::new(),
+            budget_usd: Some(25.0),
+            max_requests: None,
+            window_secs: None,
+            cooldown_until_ms: 0,
+            last_error: None,
+            last_used_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert primary cred");
+
+    let creds = store
+        .list_llm_credentials(Some("anthropic"))
+        .await
+        .expect("list creds");
+    assert_eq!(creds.len(), 2);
+    assert_eq!(creds[0].label, "primary");
+    assert_eq!(creds[1].label, "overflow");
+
+    store
+        .update_llm_credential_health("cred-primary", 99_000, Some("HTTP 429"), Some(2_000), 2_000)
+        .await
+        .expect("update health");
+    let creds = store
+        .list_llm_credentials(Some("anthropic"))
+        .await
+        .expect("list creds after health");
+    assert_eq!(creds[0].cooldown_until_ms, 99_000);
+    assert_eq!(creds[0].last_error.as_deref(), Some("HTTP 429"));
+
+    store
+        .upsert_llm_provider_models(
+            &[
+                LlmProviderModelRecord {
+                    provider_name: "anthropic".to_string(),
+                    model_id: "claude-haiku-4-5".to_string(),
+                    tier: "fast".to_string(),
+                    enabled: true,
+                    default_thinking: Some("low".to_string()),
+                    max_tokens: Some(8_192),
+                    context_window: Some(200_000),
+                    input_cost_per_mtok_usd: Some(0.8),
+                    output_cost_per_mtok_usd: Some(4.0),
+                    cache_read_cost_per_mtok_usd: Some(0.08),
+                    budget_usd: None,
+                    max_requests: None,
+                    discovered_at_ms: 1_000,
+                },
+                LlmProviderModelRecord {
+                    provider_name: "anthropic".to_string(),
+                    model_id: "claude-opus-4-6".to_string(),
+                    tier: "deep".to_string(),
+                    enabled: true,
+                    default_thinking: Some("high".to_string()),
+                    max_tokens: Some(32_768),
+                    context_window: Some(200_000),
+                    input_cost_per_mtok_usd: Some(15.0),
+                    output_cost_per_mtok_usd: Some(75.0),
+                    cache_read_cost_per_mtok_usd: Some(1.5),
+                    budget_usd: None,
+                    max_requests: None,
+                    discovered_at_ms: 1_000,
+                },
+            ],
+            false,
+        )
+        .await
+        .expect("upsert models");
+
+    store
+        .set_llm_provider_model_selection(
+            "anthropic",
+            "selected",
+            Some(&["claude-haiku-4-5".to_string()]),
+            3_000,
+        )
+        .await
+        .expect("select subset");
+    let models = store
+        .list_llm_provider_models(Some("anthropic"))
+        .await
+        .expect("list models");
+    assert_eq!(models.len(), 2);
+    assert!(models[0].enabled);
+    assert!(!models[1].enabled);
 }

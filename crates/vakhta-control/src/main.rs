@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use vakhta_control::{
-    ApprovalNotifier, ControlPlane, ControlPlaneOptions, HttpNtfyNotifier, HttpTieredNotifier,
-    LlmProxyRegistry, MtlsServerConfig, OpenBaoClient, OpenBaoConfig, RecordingNotifier,
-    RestateClient, RestateWireConfig, build_router, load_llm_routes_from_env, serve_mtls,
+    ApprovalNotifier, ControlPlane, ControlPlaneOptions, DEFAULT_MODEL_REFRESH_TTL_MS,
+    HttpNtfyNotifier, HttpTieredNotifier, MtlsServerConfig, OpenBaoClient, OpenBaoConfig,
+    RecordingNotifier, RestateClient, RestateWireConfig, build_router, serve_mtls,
 };
 use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore, S3BackendConfig};
 use vakhta_storage::pg::PgProjectionStore;
@@ -209,18 +209,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
     }
 
-    let llm_routes = load_llm_routes_from_env()?;
-    let llm_registry = Arc::new(LlmProxyRegistry::with_openbao(
-        llm_routes,
-        options.openbao.as_ref().map(|c| c.address().to_string()),
-        options.openbao_ephemeral_token.clone(),
-    )?);
-    let llm_route_names = llm_registry.route_names();
-    if !llm_route_names.is_empty() {
-        eprintln!("vakhtad LLM gateway routes: {}", llm_route_names.join(", "));
-    }
-    options.llm_proxy = Some(llm_registry);
-
     if let Some(driver_sock) = non_empty_env("VAKHTA_DRIVER_SOCK") {
         options.driver_sock = Some(PathBuf::from(driver_sock));
     }
@@ -254,6 +242,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
+    {
+        let gateway = Arc::clone(cp.llm_gateway());
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let refreshed = gateway
+                    .refresh_stale_provider_models(DEFAULT_MODEL_REFRESH_TTL_MS)
+                    .await;
+                if !refreshed.is_empty() {
+                    eprintln!(
+                        "vakhtad refreshed LLM provider models (30m TTL): {}",
+                        refreshed.join(", ")
+                    );
+                }
+            }
+        });
+    }
     let router = build_router(cp);
 
     let listener = TcpListener::bind(bind_addr).await?;

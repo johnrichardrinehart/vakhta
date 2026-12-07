@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Extension, Json, Router};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
 };
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
-use vakhta_storage::pg::{LlmUsageAggregate, PgProjectionStore, TurnDigestSearchHit};
+use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::classifier_worker::{
@@ -57,8 +57,9 @@ use crate::cloud::{
 };
 use crate::compute::ComputeFabric;
 use crate::llm_proxy::{
-    LlmBudgetReport, LlmProxyError, LlmProxyRegistry, LlmUsageCallback, PublicLlmRouteView,
-    extract_model_from_request_body,
+    LlmBudgetReport, LlmGateway, LlmProvidersCatalog, LlmProxyError, LoginProviderReq,
+    LoginProviderResp, ProviderSummaryView, PublicCredentialView, PublicLlmRouteView,
+    PublicProviderModelView, UpdateCredentialReq, UpdateProviderBudgetReq, UpdateProviderModelsReq,
 };
 use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
@@ -98,8 +99,8 @@ pub struct ControlPlaneOptions {
     pub cloud_policy: Option<ProvisioningPolicy>,
     /// Optional 3-tier approval escalation policy override.
     pub escalation_policy: Option<EscalationPolicy>,
-    /// Optional stateless LLM credential gateway route registry.
-    pub llm_proxy: Option<Arc<LlmProxyRegistry>>,
+    /// Optional custom dynamic LLM gateway (defaults to built-in plugins backed by PG).
+    pub llm_gateway: Option<Arc<LlmGateway>>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -120,7 +121,7 @@ impl fmt::Debug for ControlPlaneOptions {
             .field("tiered_notifier", &self.tiered_notifier.is_some())
             .field("cloud_policy", &self.cloud_policy)
             .field("escalation_policy", &self.escalation_policy)
-            .field("llm_proxy", &self.llm_proxy.is_some())
+            .field("llm_gateway", &self.llm_gateway.is_some())
             .finish()
     }
 }
@@ -144,7 +145,7 @@ pub struct ControlPlane {
     classifier: EventDrivenClassifier,
     nixbuild_policy: NixBuildPolicy,
     runner_pool: Arc<RunnerPool>,
-    llm_proxy: Arc<LlmProxyRegistry>,
+    llm_gateway: Arc<LlmGateway>,
 }
 
 impl ControlPlane {
@@ -212,9 +213,17 @@ impl ControlPlane {
         let tiered_notifier = options
             .tiered_notifier
             .unwrap_or_else(|| Arc::new(RecordingTieredNotifier::new()));
-        let llm_proxy = options
-            .llm_proxy
-            .unwrap_or_else(|| Arc::new(LlmProxyRegistry::empty()));
+        let llm_gateway = match options.llm_gateway {
+            Some(gw) => gw,
+            None => Arc::new(
+                LlmGateway::new(
+                    options.pg.clone(),
+                    options.openbao.as_ref().map(|c| c.address().to_string()),
+                    options.openbao_ephemeral_token.clone(),
+                )
+                .map_err(|err| StorageError::Database(err.to_string()))?,
+            ),
+        };
 
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
@@ -234,7 +243,7 @@ impl ControlPlane {
             classifier,
             nixbuild_policy: options.nixbuild_policy,
             runner_pool: Arc::new(RunnerPool::new()),
-            llm_proxy,
+            llm_gateway,
         }))
     }
 
@@ -244,52 +253,8 @@ impl ControlPlane {
     }
 
     #[must_use]
-    pub fn llm_proxy(&self) -> &Arc<LlmProxyRegistry> {
-        &self.llm_proxy
-    }
-
-    async fn load_route_usage_aggregates(
-        &self,
-        route_name: &str,
-        current_ms: u64,
-    ) -> Vec<LlmUsageAggregate> {
-        let since_ms = self.llm_proxy.route_window_since_ms(route_name, current_ms);
-        if let Some(ref pg) = self.pg {
-            if let Ok(aggs) = pg.summarize_llm_usage(Some(route_name), since_ms).await {
-                return aggs;
-            }
-        }
-        self.llm_proxy
-            .summarize_memory_usage(Some(route_name), since_ms)
-    }
-
-    async fn load_llm_usage_aggregates(
-        &self,
-        current_ms: u64,
-    ) -> (BTreeMap<String, Vec<LlmUsageAggregate>>, &'static str) {
-        let mut by_route = BTreeMap::new();
-        let mut used_pg = self.pg.is_some();
-        for route_name in self.llm_proxy.route_names() {
-            let since_ms = self
-                .llm_proxy
-                .route_window_since_ms(&route_name, current_ms);
-            let aggs = if let Some(ref pg) = self.pg {
-                match pg.summarize_llm_usage(Some(&route_name), since_ms).await {
-                    Ok(rows) => rows,
-                    Err(_) => {
-                        used_pg = false;
-                        self.llm_proxy
-                            .summarize_memory_usage(Some(&route_name), since_ms)
-                    }
-                }
-            } else {
-                self.llm_proxy
-                    .summarize_memory_usage(Some(&route_name), since_ms)
-            };
-            by_route.insert(route_name, aggs);
-        }
-        let source = if used_pg { "postgres" } else { "memory" };
-        (by_route, source)
+    pub fn llm_gateway(&self) -> &Arc<LlmGateway> {
+        &self.llm_gateway
     }
 
     #[must_use]
@@ -484,16 +449,12 @@ impl ControlPlane {
             ..
         } = claimed.work
         {
-            if !self.llm_proxy.is_empty() {
-                let (usage, _) = self.load_llm_usage_aggregates(now).await;
-                if let Some(rec) = self.llm_proxy.recommend_model_with_usage(
-                    Some(prompt),
-                    steer_facet.as_deref(),
-                    None,
-                    &usage,
-                ) {
-                    *recommended_model = serde_json::to_value(rec).ok();
-                }
+            if let Ok(Some(rec)) = self
+                .llm_gateway
+                .recommend_model(Some(prompt), steer_facet.as_deref(), None)
+                .await
+            {
+                *recommended_model = serde_json::to_value(rec).ok();
             }
         }
 
@@ -660,6 +621,29 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
         .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
+        .route("/v1/llm/providers", get(list_llm_providers))
+        .route("/v1/llm/providers/{name}", delete(delete_llm_provider))
+        .route("/v1/llm/providers/{name}/login", post(login_llm_provider))
+        .route(
+            "/v1/llm/providers/{name}/budget",
+            patch(update_llm_provider_budget),
+        )
+        .route(
+            "/v1/llm/providers/{name}/credentials",
+            get(list_llm_credentials),
+        )
+        .route(
+            "/v1/llm/providers/{name}/credentials/{cred_id}",
+            patch(update_llm_credential).delete(delete_llm_credential),
+        )
+        .route(
+            "/v1/llm/providers/{name}/models",
+            get(list_llm_provider_models).put(update_llm_provider_models),
+        )
+        .route(
+            "/v1/llm/providers/{name}/models/refresh",
+            post(refresh_llm_provider_models),
+        )
         .route("/v1/llm/routes", get(list_llm_routes))
         .route("/v1/llm/budgets", get(get_llm_budgets))
         .route("/v1/llm/recommend", post(recommend_llm_model))
@@ -867,12 +851,18 @@ impl From<PtyProxyError> for ApiError {
 impl From<LlmProxyError> for ApiError {
     fn from(err: LlmProxyError) -> Self {
         let status = match err {
-            LlmProxyError::InvalidRouteConfig(_) | LlmProxyError::InvalidPath(_) => {
-                StatusCode::BAD_REQUEST
+            LlmProxyError::InvalidRouteConfig(_)
+            | LlmProxyError::UnknownPlugin(_)
+            | LlmProxyError::InvalidPath(_) => StatusCode::BAD_REQUEST,
+            LlmProxyError::RouteNotFound(_) | LlmProxyError::CredentialNotFound { .. } => {
+                StatusCode::NOT_FOUND
             }
-            LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND,
-            LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN,
+            LlmProxyError::DisallowedPath { .. } | LlmProxyError::ModelNotAllowed { .. } => {
+                StatusCode::FORBIDDEN
+            }
             LlmProxyError::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+            LlmProxyError::NoEligibleCredentials { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            LlmProxyError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
                 StatusCode::BAD_GATEWAY
             }
@@ -3807,16 +3797,205 @@ struct ListLlmRoutesResp {
     routes: Vec<PublicLlmRouteView>,
 }
 
-async fn list_llm_routes(State(cp): State<Arc<ControlPlane>>) -> Json<ListLlmRoutesResp> {
-    Json(ListLlmRoutesResp {
-        routes: cp.llm_proxy.public_routes(),
-    })
+#[derive(Debug, Serialize)]
+struct ListProviderModelsResp {
+    provider: String,
+    model_selection_mode: String,
+    models: Vec<PublicProviderModelView>,
 }
 
-async fn get_llm_budgets(State(cp): State<Arc<ControlPlane>>) -> Json<LlmBudgetReport> {
-    let ts = now_ms();
-    let (by_route, source) = cp.load_llm_usage_aggregates(ts).await;
-    Json(cp.llm_proxy.budget_report(&by_route, source, ts))
+async fn list_llm_providers(
+    State(cp): State<Arc<ControlPlane>>,
+) -> Result<Json<LlmProvidersCatalog>, ApiError> {
+    let catalog = cp.llm_gateway.list_providers_catalog().await?;
+    Ok(Json(catalog))
+}
+
+async fn login_llm_provider(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<LoginProviderReq>,
+) -> Result<Json<LoginProviderResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:login:{name}"),
+    )?;
+    let resp = cp.llm_gateway.login_provider(&name, req).await?;
+    Ok(Json(resp))
+}
+
+async fn delete_llm_provider(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:delete:{name}"),
+    )?;
+    let deleted = cp.llm_gateway.delete_provider(&name).await?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("provider '{name}' not found"),
+        ));
+    }
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "provider": name }),
+    ))
+}
+
+async fn update_llm_provider_budget(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateProviderBudgetReq>,
+) -> Result<Json<ProviderSummaryView>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:budget:{name}"),
+    )?;
+    let summary = cp.llm_gateway.update_provider_budget(&name, req).await?;
+    Ok(Json(summary))
+}
+
+async fn list_llm_credentials(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<PublicCredentialView>>, ApiError> {
+    let creds = cp.llm_gateway.list_credentials(&name).await?;
+    Ok(Json(creds))
+}
+
+async fn update_llm_credential(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path((name, cred_id)): Path<(String, String)>,
+    Json(req): Json<UpdateCredentialReq>,
+) -> Result<Json<PublicCredentialView>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:credential:{name}:{cred_id}"),
+    )?;
+    let view = cp
+        .llm_gateway
+        .update_credential(&name, &cred_id, req)
+        .await?;
+    Ok(Json(view))
+}
+
+async fn delete_llm_credential(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path((name, cred_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:credential:{name}:{cred_id}"),
+    )?;
+    let deleted = cp.llm_gateway.delete_credential(&name, &cred_id).await?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("credential '{cred_id}' for provider '{name}' not found"),
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "provider": name,
+        "credential": cred_id
+    })))
+}
+
+async fn list_llm_provider_models(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(name): Path<String>,
+) -> Result<Json<ListProviderModelsResp>, ApiError> {
+    let (mode, models) = cp.llm_gateway.list_provider_models(&name).await?;
+    Ok(Json(ListProviderModelsResp {
+        provider: name,
+        model_selection_mode: mode,
+        models,
+    }))
+}
+
+async fn refresh_llm_provider_models(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<ListProviderModelsResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &format!("llm:models:{name}"),
+    )?;
+    let _ = cp.llm_gateway.refresh_provider_models(&name).await?;
+    let (mode, models) = cp.llm_gateway.list_provider_models(&name).await?;
+    Ok(Json(ListProviderModelsResp {
+        provider: name,
+        model_selection_mode: mode,
+        models,
+    }))
+}
+
+async fn update_llm_provider_models(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateProviderModelsReq>,
+) -> Result<Json<ListProviderModelsResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:models:{name}"),
+    )?;
+    let (mode, models) = cp.llm_gateway.update_provider_models(&name, req).await?;
+    Ok(Json(ListProviderModelsResp {
+        provider: name,
+        model_selection_mode: mode,
+        models,
+    }))
+}
+
+async fn list_llm_routes(
+    State(cp): State<Arc<ControlPlane>>,
+) -> Result<Json<ListLlmRoutesResp>, ApiError> {
+    let routes = cp.llm_gateway.public_routes().await?;
+    Ok(Json(ListLlmRoutesResp { routes }))
+}
+
+async fn get_llm_budgets(
+    State(cp): State<Arc<ControlPlane>>,
+) -> Result<Json<LlmBudgetReport>, ApiError> {
+    let report = cp.llm_gateway.budget_report().await?;
+    Ok(Json(report))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3832,7 +4011,7 @@ pub struct RecommendLlmModelReq {
 async fn recommend_llm_model(
     State(cp): State<Arc<ControlPlane>>,
     body: Option<Json<RecommendLlmModelReq>>,
-) -> Json<Value> {
+) -> Result<Json<Value>, ApiError> {
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let facet = req
         .session_id
@@ -3849,20 +4028,22 @@ async fn recommend_llm_model(
             }
         });
 
-    let (usage, _) = cp.load_llm_usage_aggregates(now_ms()).await;
-    match cp.llm_proxy.recommend_model_with_usage(
-        req.prompt.as_deref(),
-        facet.as_deref(),
-        req.profile.as_deref(),
-        &usage,
-    ) {
-        Some(recommendation) => Json(serde_json::to_value(recommendation).unwrap_or_else(
+    match cp
+        .llm_gateway
+        .recommend_model(
+            req.prompt.as_deref(),
+            facet.as_deref(),
+            req.profile.as_deref(),
+        )
+        .await?
+    {
+        Some(recommendation) => Ok(Json(serde_json::to_value(recommendation).unwrap_or_else(
             |_| serde_json::json!({ "recommendation": null, "available_models": [] }),
-        )),
-        None => Json(serde_json::json!({
+        ))),
+        None => Ok(Json(serde_json::json!({
             "recommendation": null,
             "available_models": []
-        })),
+        }))),
     }
 }
 
@@ -3929,40 +4110,19 @@ async fn proxy_llm_request(
         ),
     };
 
-    let requested_model = extract_model_from_request_body(&body_bytes);
-    let ts_now = now_ms();
-    let route_aggs = cp.load_route_usage_aggregates(&route, ts_now).await;
-    let proxy_result =
-        match cp
-            .llm_proxy
-            .check_budget(&route, requested_model.as_deref(), &route_aggs)
-        {
-            Err(err) => Err(err),
-            Ok(()) => {
-                let on_usage: Option<LlmUsageCallback> = cp.pg.clone().map(|pg| {
-                    Arc::new(move |rec| {
-                        let pg = pg.clone();
-                        Box::pin(async move {
-                            let _ = pg.record_llm_usage(&rec).await;
-                        })
-                            as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-                    }) as LlmUsageCallback
-                });
-                cp.llm_proxy
-                    .proxy_request_with_usage_tracking(
-                        &route,
-                        parts.method,
-                        &tail,
-                        query.as_deref(),
-                        &parts.headers,
-                        body_bytes.to_vec(),
-                        Some(audit_session.as_str().to_string()),
-                        caller_uri.clone(),
-                        on_usage,
-                    )
-                    .await
-            }
-        };
+    let proxy_result = cp
+        .llm_gateway
+        .proxy_request(
+            &route,
+            parts.method,
+            &tail,
+            query.as_deref(),
+            &parts.headers,
+            body_bytes.to_vec(),
+            Some(audit_session.as_str().to_string()),
+            caller_uri.clone(),
+        )
+        .await;
 
     let (status_u16, outcome) = match &proxy_result {
         Ok(resp) => {
@@ -3971,12 +4131,20 @@ async fn proxy_llm_request(
         }
         Err(err) => {
             let code = match err {
-                LlmProxyError::InvalidRouteConfig(_) | LlmProxyError::InvalidPath(_) => {
-                    StatusCode::BAD_REQUEST.as_u16()
+                LlmProxyError::InvalidRouteConfig(_)
+                | LlmProxyError::UnknownPlugin(_)
+                | LlmProxyError::InvalidPath(_) => StatusCode::BAD_REQUEST.as_u16(),
+                LlmProxyError::RouteNotFound(_) | LlmProxyError::CredentialNotFound { .. } => {
+                    StatusCode::NOT_FOUND.as_u16()
                 }
-                LlmProxyError::RouteNotFound(_) => StatusCode::NOT_FOUND.as_u16(),
-                LlmProxyError::DisallowedPath { .. } => StatusCode::FORBIDDEN.as_u16(),
+                LlmProxyError::DisallowedPath { .. } | LlmProxyError::ModelNotAllowed { .. } => {
+                    StatusCode::FORBIDDEN.as_u16()
+                }
                 LlmProxyError::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                LlmProxyError::NoEligibleCredentials { .. } => {
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16()
+                }
+                LlmProxyError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
                 LlmProxyError::SecretResolution(_) | LlmProxyError::UpstreamHttp(_) => {
                     StatusCode::BAD_GATEWAY.as_u16()
                 }

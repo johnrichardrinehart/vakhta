@@ -424,17 +424,28 @@ async fn init_llm_shim(
         return Ok(None);
     }
     match fetch_public_routes(client, auth_headers).await {
-        Ok(routes) if !routes.is_empty() => {
+        Ok(Some(routes)) => {
+            if routes.is_empty() && require_llm_proxy {
+                return Err(CliError::InvalidArg(
+                    "control plane advertised no brokered LLM routes (--require-llm-proxy)"
+                        .to_string(),
+                ));
+            }
             let shim =
                 LlmLoopbackShim::start(client.clone(), auth_headers.to_vec(), routes).await?;
+            let live_routes = shim.routes();
+            let summary = if live_routes.is_empty() {
+                "none yet — awaiting `vakhta login`".to_string()
+            } else {
+                format_routes_summary(&live_routes)
+            };
             eprintln!(
-                "vakhta-runner: llm loopback shim listening on 127.0.0.1:{} routes=[{}]",
+                "vakhta-runner: llm loopback shim listening on 127.0.0.1:{} routes=[{summary}]",
                 shim.port(),
-                format_routes_summary(shim.routes()),
             );
             Ok(Some(Arc::new(shim)))
         }
-        Ok(_) => {
+        Ok(None) => {
             if require_llm_proxy {
                 return Err(CliError::InvalidArg(
                     "control plane advertised no brokered LLM routes (--require-llm-proxy)"
@@ -519,6 +530,7 @@ async fn handle_steer(
     };
 
     if let Some(ref shim) = cfg.llm_shim {
+        let _ = shim.refresh_routes().await;
         shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
     }
 

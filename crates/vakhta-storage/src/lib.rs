@@ -12,9 +12,16 @@ pub const MIGRATION_002_HYBRID_RRF: &str = include_str!("../migrations/002_hybri
 /// Distributed LLM gateway usage and budget ledger migration.
 pub const MIGRATION_003_LLM_BUDGETS: &str = include_str!("../migrations/003_llm_budgets.sql");
 
+/// Dynamic PostgreSQL-backed LLM provider, multi-credential, and model catalog migration.
+pub const MIGRATION_004_LLM_DYNAMIC_CONFIG: &str =
+    include_str!("../migrations/004_llm_dynamic_config.sql");
+
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS};
+    use super::{
+        MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
+        MIGRATION_004_LLM_DYNAMIC_CONFIG,
+    };
 
     #[test]
     fn migration_contains_all_authoritative_tables() {
@@ -48,5 +55,16 @@ mod tests {
         assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec(384)"));
         assert!(MIGRATION_002_HYBRID_RRF.contains("halfvec_cosine_ops"));
         assert!(MIGRATION_003_LLM_BUDGETS.contains("CREATE TABLE IF NOT EXISTS llm_usage_ledger"));
+        assert!(
+            MIGRATION_004_LLM_DYNAMIC_CONFIG.contains("CREATE TABLE IF NOT EXISTS llm_providers")
+        );
+        assert!(
+            MIGRATION_004_LLM_DYNAMIC_CONFIG
+                .contains("CREATE TABLE IF NOT EXISTS llm_provider_credentials")
+        );
+        assert!(
+            MIGRATION_004_LLM_DYNAMIC_CONFIG
+                .contains("CREATE TABLE IF NOT EXISTS llm_provider_models")
+        );
     }
 }

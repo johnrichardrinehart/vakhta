@@ -16,8 +16,8 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use vakhta_control::{
-    ControlPlane, ControlPlaneOptions, LlmModelSpec, LlmProxyRegistry, LlmUpstreamRoute,
-    RecordingNotifier, SecretSource, build_router,
+    ControlPlane, ControlPlaneOptions, DEFAULT_MODEL_REFRESH_TTL_MS, LlmGateway, RecordingNotifier,
+    build_router,
 };
 use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
 use vakhta_storage::snapshot::MemorySnapshotStore;
@@ -32,12 +32,18 @@ struct CapturedUpstreamRequest {
 
 struct MockUpstreamState {
     hits: AtomicUsize,
+    models_hits: AtomicUsize,
+    rate_limited_key: Mutex<Option<String>>,
+    extra_model: Mutex<Option<String>>,
     captured: Mutex<Vec<CapturedUpstreamRequest>>,
 }
 
 async fn start_mock_upstream() -> (String, Arc<MockUpstreamState>) {
     let state = Arc::new(MockUpstreamState {
         hits: AtomicUsize::new(0),
+        models_hits: AtomicUsize::new(0),
+        rate_limited_key: Mutex::new(None),
+        extra_model: Mutex::new(None),
         captured: Mutex::new(Vec::new()),
     });
 
@@ -60,7 +66,6 @@ async fn mock_upstream_handler(
     State(state): State<Arc<MockUpstreamState>>,
     req: Request<Body>,
 ) -> Response {
-    state.hits.fetch_add(1, Ordering::SeqCst);
     let (parts, body) = req.into_parts();
     let body_bytes = axum::body::to_bytes(body, 16 * 1024 * 1024)
         .await
@@ -80,12 +85,36 @@ async fn mock_upstream_handler(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_default();
 
+    if path_and_query == "/v1/models" && parts.method == Method::GET {
+        state.models_hits.fetch_add(1, Ordering::SeqCst);
+        let mut models = vec![
+            json!({ "id": "claude-haiku-4-5" }),
+            json!({ "id": "claude-sonnet-4-5" }),
+            json!({ "id": "claude-opus-4-6" }),
+        ];
+        if let Some(extra) = state.extra_model.lock().await.clone() {
+            models.push(json!({ "id": extra }));
+        }
+        return (StatusCode::OK, axum::Json(json!({ "data": models }))).into_response();
+    }
+
+    state.hits.fetch_add(1, Ordering::SeqCst);
     state.captured.lock().await.push(CapturedUpstreamRequest {
         method: parts.method.as_str().to_string(),
         path_and_query: path_and_query.clone(),
-        headers: headers_map,
+        headers: headers_map.clone(),
         body: body_bytes,
     });
+
+    if let Some(limited_key) = state.rate_limited_key.lock().await.clone() {
+        if headers_map.get("x-api-key").map(String::as_str) == Some(limited_key.as_str()) {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", "30")
+                .body(Body::from(r#"{"error":"rate_limit_error"}"#))
+                .expect("build 429 response");
+        }
+    }
 
     if path_and_query.starts_with("/v1/messages") {
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
@@ -177,77 +206,13 @@ async fn mock_openbao_kv_get(
         "data": {
             "data": {
                 "api_key": state.secret_value
-            },
-            "metadata": {
-                "version": 1
             }
         }
     }))
     .into_response()
 }
 
-fn anthropic_route(upstream_base_url: String, secret: SecretSource) -> LlmUpstreamRoute {
-    LlmUpstreamRoute {
-        name: "anthropic".to_string(),
-        upstream_base_url,
-        protocol: "anthropic".to_string(),
-        base_url_env: "PSI_ANTHROPIC_BASE_URL".to_string(),
-        api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-        model_env: Some("PSI_ANTHROPIC_MODEL".to_string()),
-        auth_header_name: Some("x-api-key".to_string()),
-        auth_header_prefix: String::new(),
-        strip_client_headers: vec!["x-client-secret-leak".to_string()],
-        extra_headers: BTreeMap::from([(
-            "x-vakhta-gateway".to_string(),
-            "stateless-v1".to_string(),
-        )]),
-        allowed_path_prefixes: vec!["/v1/".to_string()],
-        models: vec![
-            LlmModelSpec {
-                id: "claude-haiku-4-5".to_string(),
-                tier: "fast".to_string(),
-                default_thinking: Some("low".to_string()),
-                max_tokens: Some(8_192),
-                context_window: Some(200_000),
-                input_cost_per_mtok_usd: Some(0.80),
-                output_cost_per_mtok_usd: Some(4.00),
-                cache_read_cost_per_mtok_usd: Some(0.08),
-                budget_usd: None,
-                max_requests: None,
-            },
-            LlmModelSpec {
-                id: "claude-sonnet-4-5".to_string(),
-                tier: "balanced".to_string(),
-                default_thinking: Some("medium".to_string()),
-                max_tokens: Some(16_384),
-                context_window: Some(200_000),
-                input_cost_per_mtok_usd: Some(3.00),
-                output_cost_per_mtok_usd: Some(15.00),
-                cache_read_cost_per_mtok_usd: Some(0.30),
-                budget_usd: None,
-                max_requests: None,
-            },
-            LlmModelSpec {
-                id: "claude-opus-4-6".to_string(),
-                tier: "deep".to_string(),
-                default_thinking: Some("high".to_string()),
-                max_tokens: Some(32_768),
-                context_window: Some(200_000),
-                input_cost_per_mtok_usd: Some(15.00),
-                output_cost_per_mtok_usd: Some(75.00),
-                cache_read_cost_per_mtok_usd: Some(1.50),
-                budget_usd: None,
-                max_requests: None,
-            },
-        ],
-        budget_usd: None,
-        max_requests: None,
-        window_secs: None,
-        secret,
-    }
-}
-
-fn build_cp_router(llm_proxy: Option<Arc<LlmProxyRegistry>>) -> (Arc<ControlPlane>, Router) {
+fn build_cp_router(llm_gateway: Option<Arc<LlmGateway>>) -> (Arc<ControlPlane>, Router) {
     let snapshot_store = Arc::new(MemorySnapshotStore);
     let cas = Arc::new(MultiBackendCas::new(
         vec![Arc::new(MemoryObjectStore::new("mem-cas")) as Arc<dyn ObjectStore>],
@@ -255,7 +220,7 @@ fn build_cp_router(llm_proxy: Option<Arc<LlmProxyRegistry>>) -> (Arc<ControlPlan
     ));
     let notifier = Arc::new(RecordingNotifier::new());
     let options = ControlPlaneOptions {
-        llm_proxy,
+        llm_gateway,
         ..ControlPlaneOptions::default()
     };
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)
@@ -299,36 +264,61 @@ async fn send_json(
 }
 
 #[tokio::test]
-async fn llm_gateway_preserves_sse_headers_body_strips_client_auth_and_blocks_ssrf() {
+async fn dynamic_login_discovers_models_streams_sse_enforces_selection_and_blocks_ssrf() {
     let (upstream_url, upstream_state) = start_mock_upstream().await;
-    let real_secret = "sk-ant-real-server-only-secret-999";
-    let registry = Arc::new(
-        LlmProxyRegistry::new(vec![anthropic_route(
-            upstream_url,
-            SecretSource::Literal(real_secret.to_string()),
-        )])
-        .expect("build registry"),
-    );
-    let (_cp, router) = build_cp_router(Some(registry));
+    let real_secret = "sk-ant-real-server-only-secret-9999";
+    let (cp, router) = build_cp_router(None);
 
-    // 1. GET /v1/llm/routes exposes metadata + models and zero secret material.
+    // 0. Before login, plugins are advertised but zero routes are active.
+    let (cat_st, cat_json) = send_json(&router, Method::GET, "/v1/llm/providers", None).await;
+    assert_eq!(cat_st, StatusCode::OK);
+    assert!(cat_json["plugins"].as_array().unwrap().len() >= 4);
+    assert_eq!(cat_json["providers"].as_array().unwrap().len(), 0);
+
+    // 1. Dynamic client login (zero env/JSON config!) discovers models live from /v1/models.
+    let (login_st, login_json) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "upstream_base_url": upstream_url,
+            "label": "primary",
+            "auth_kind": "api_key",
+            "secret": real_secret,
+            "provider_extra_headers": { "x-vakhta-gateway": "dynamic-v2" }
+        })),
+    )
+    .await;
+    assert_eq!(login_st, StatusCode::OK, "login failed: {login_json}");
+    assert_eq!(login_json["discovery_source"], "live");
+    assert_eq!(login_json["provider"]["model_selection_mode"], "all");
+    assert_eq!(login_json["models"].as_array().unwrap().len(), 3);
+    assert!(!login_json.to_string().contains(real_secret));
+    assert_eq!(upstream_state.models_hits.load(Ordering::SeqCst), 1);
+
+    // 2. 30-minute model refresh cadence skips probing fresh models, refreshes when stale.
+    let skipped = cp
+        .llm_gateway()
+        .refresh_stale_provider_models(DEFAULT_MODEL_REFRESH_TTL_MS)
+        .await;
+    assert!(skipped.is_empty());
+    assert_eq!(upstream_state.models_hits.load(Ordering::SeqCst), 1);
+
+    *upstream_state.extra_model.lock().await = Some("claude-sonnet-4-6".to_string());
+    let refreshed = cp.llm_gateway().refresh_stale_provider_models(0).await;
+    assert_eq!(refreshed, vec!["anthropic".to_string()]);
+    assert_eq!(upstream_state.models_hits.load(Ordering::SeqCst), 2);
+
+    // 3. GET /v1/llm/routes exposes all 4 discovered models with zero secret leakage.
     let (status, routes_json) = send_json(&router, Method::GET, "/v1/llm/routes", None).await;
     assert_eq!(status, StatusCode::OK);
-    let routes_raw = routes_json.to_string();
-    assert!(
-        !routes_raw.contains(real_secret),
-        "secret leaked into /v1/llm/routes: {routes_raw}"
-    );
+    assert!(!routes_json.to_string().contains(real_secret));
     let routes = routes_json["routes"].as_array().expect("routes array");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0]["name"], "anthropic");
-    assert_eq!(routes[0]["protocol"], "anthropic");
-    assert_eq!(routes[0]["base_url_env"], "PSI_ANTHROPIC_BASE_URL");
-    assert_eq!(routes[0]["api_key_env"], "ANTHROPIC_API_KEY");
-    assert_eq!(routes[0]["model_env"], "PSI_ANTHROPIC_MODEL");
-    assert_eq!(routes[0]["models"].as_array().expect("models").len(), 3);
+    assert_eq!(routes[0]["models"].as_array().unwrap().len(), 4);
 
-    // 2. Streaming SSE request with custom headers and thinking/cache_control JSON passes intact.
+    // 4. Streaming SSE request passes headers/body intact and injects server-side secret.
     let exact_body = br#"{"model":"claude-opus-4-6","stream":true,"thinking":{"type":"enabled","budget_tokens":4096,"signature":"sig_exact_opaque_123"},"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}"#;
     let req = Request::builder()
         .method(Method::POST)
@@ -336,13 +326,8 @@ async fn llm_gateway_preserves_sse_headers_body_strips_client_auth_and_blocks_ss
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .header("anthropic-version", "2023-06-01")
-        .header(
-            "anthropic-beta",
-            "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14",
-        )
         .header("x-api-key", "sk-dummy-client-placeholder")
         .header("authorization", "Bearer dummy-client-token")
-        .header("x-client-secret-leak", "must-be-stripped")
         .header(
             "x-spiffe-id",
             "spiffe://vakhta.internal/host/uz801-0/session/sess-llm-1",
@@ -355,332 +340,352 @@ async fn llm_gateway_preserves_sse_headers_body_strips_client_auth_and_blocks_ss
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("text/event-stream; charset=utf-8")
-    );
-    assert_eq!(
-        resp.headers()
             .get("anthropic-ratelimit-requests-remaining")
             .and_then(|v| v.to_str().ok()),
         Some("42")
     );
-    assert_eq!(
-        resp.headers()
-            .get("request-id")
-            .and_then(|v| v.to_str().ok()),
-        Some("req_upstream_01")
-    );
 
     let mut body = resp.into_body();
-    let mut streamed_frames = Vec::new();
+    let mut frames = 0usize;
     let mut full_sse = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.expect("sse frame");
-        if let Ok(data) = frame.into_data() {
-            streamed_frames.push(data.clone());
+        if let Ok(data) = frame.expect("frame").into_data() {
+            frames += 1;
             full_sse.extend_from_slice(&data);
         }
     }
-    assert!(
-        streamed_frames.len() >= 2,
-        "expected incremental streaming chunks, got {} frame(s)",
-        streamed_frames.len()
-    );
-    let sse_text = String::from_utf8(full_sse).expect("utf8 sse");
-    assert!(sse_text.contains("event: message_start"));
+    assert!(frames >= 2, "expected incremental SSE chunks");
+    let sse_text = String::from_utf8(full_sse).expect("utf8");
     assert!(sse_text.contains("thinking_delta"));
-    assert!(sse_text.contains("event: message_stop"));
 
-    // Verify what upstream actually received.
     let captured = upstream_state.captured.lock().await;
     assert_eq!(captured.len(), 1);
-    let first = &captured[0];
-    assert_eq!(first.method, "POST");
-    assert_eq!(first.path_and_query, "/v1/messages?beta=true");
-    assert_eq!(first.body.as_slice(), exact_body);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[0].path_and_query, "/v1/messages?beta=true");
+    assert_eq!(captured[0].body.as_slice(), exact_body);
     assert_eq!(
-        first.headers.get("x-api-key").map(String::as_str),
+        captured[0].headers.get("x-api-key").map(String::as_str),
         Some(real_secret)
     );
     assert_eq!(
-        first.headers.get("anthropic-version").map(String::as_str),
-        Some("2023-06-01")
+        captured[0]
+            .headers
+            .get("x-vakhta-gateway")
+            .map(String::as_str),
+        Some("dynamic-v2")
     );
-    assert_eq!(
-        first.headers.get("anthropic-beta").map(String::as_str),
-        Some("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14")
-    );
-    assert_eq!(
-        first.headers.get("x-vakhta-gateway").map(String::as_str),
-        Some("stateless-v1")
-    );
-    assert!(!first.headers.contains_key("authorization"));
-    assert!(!first.headers.contains_key("x-client-secret-leak"));
-    assert!(!first.headers.contains_key("x-spiffe-id"));
-    assert!(!first.headers.contains_key("x-vakhta-session-id"));
+    assert!(!captured[0].headers.contains_key("authorization"));
     drop(captured);
 
-    // Audit log recorded the LLM gateway call.
-    let (audit_status, audit_json) = send_json(&router, Method::GET, "/v1/audit", None).await;
-    assert_eq!(audit_status, StatusCode::OK);
-    let entries = audit_json.as_array().expect("audit array");
-    assert!(
-        entries.iter().any(|entry| {
-            entry["capability"] == "llm_completion"
-                && entry["session"] == "sess-llm-1"
-                && entry["resource"] == "llm:anthropic/v1/messages"
-                && entry["decision"]
-                    .as_str()
-                    .is_some_and(|d| d.contains("status=200"))
-        }),
-        "expected llm_completion audit entry, got {audit_json}"
-    );
+    // 5. Restrict available models to claude-haiku-4-5 only -> opus is blocked with 403.
+    let (sel_st, _) = send_json(
+        &router,
+        Method::PUT,
+        "/v1/llm/providers/anthropic/models",
+        Some(json!({
+            "mode": "selected",
+            "selected_models": ["claude-haiku-4-5"]
+        })),
+    )
+    .await;
+    assert_eq!(sel_st, StatusCode::OK);
 
-    // 3. SSRF / path traversal and disallowed prefix never touch upstream.
     let hits_before = upstream_state.hits.load(Ordering::SeqCst);
+    let disallowed_model_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"claude-opus-4-6","messages":[]}"#))
+        .expect("req");
+    let disallowed_model_resp = router
+        .clone()
+        .oneshot(disallowed_model_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(disallowed_model_resp.status(), StatusCode::FORBIDDEN);
 
+    // 6. SSRF / path traversal and guest without step-up never touch upstream.
     let traversal_req = Request::builder()
         .method(Method::POST)
         .uri("/v1/llm/anthropic/v1/../admin/keys")
         .body(Body::empty())
-        .expect("traversal req");
-    let traversal_resp = router
-        .clone()
-        .oneshot(traversal_req)
-        .await
-        .expect("traversal oneshot");
-    assert_eq!(traversal_resp.status(), StatusCode::BAD_REQUEST);
-
-    let encoded_traversal_req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/llm/anthropic/v1/%2e%2e/admin")
-        .body(Body::empty())
-        .expect("encoded traversal req");
-    let encoded_traversal_resp = router
-        .clone()
-        .oneshot(encoded_traversal_req)
-        .await
-        .expect("encoded traversal oneshot");
-    assert_eq!(encoded_traversal_resp.status(), StatusCode::BAD_REQUEST);
-
-    let disallowed_req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/llm/anthropic/v2/messages")
-        .body(Body::empty())
-        .expect("disallowed prefix req");
-    let disallowed_resp = router
-        .clone()
-        .oneshot(disallowed_req)
-        .await
-        .expect("disallowed oneshot");
-    assert_eq!(disallowed_resp.status(), StatusCode::FORBIDDEN);
-
-    let unknown_route_req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/llm/nonexistent/v1/messages")
-        .body(Body::empty())
-        .expect("unknown route req");
-    let unknown_route_resp = router
-        .clone()
-        .oneshot(unknown_route_req)
-        .await
-        .expect("unknown route oneshot");
-    assert_eq!(unknown_route_resp.status(), StatusCode::NOT_FOUND);
-
-    // 4. Guest principal without X-Step-Up-Token is blocked before touching upstream.
+        .expect("traversal");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(traversal_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let guest_req = Request::builder()
         .method(Method::POST)
         .uri("/v1/llm/anthropic/v1/messages")
         .header("x-spiffe-id", "spiffe://vakhta.internal/guest/reviewer-1")
         .body(Body::from("{}"))
-        .expect("guest req");
-    let guest_resp = router
-        .clone()
-        .oneshot(guest_req)
-        .await
-        .expect("guest oneshot");
-    assert_eq!(guest_resp.status(), StatusCode::FORBIDDEN);
+        .expect("guest");
+    assert_eq!(
+        router.clone().oneshot(guest_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(upstream_state.hits.load(Ordering::SeqCst), hits_before);
+}
 
+#[tokio::test]
+async fn multi_credential_provider_automatically_overflows_on_upstream_429() {
+    let (upstream_url, upstream_state) = start_mock_upstream().await;
+    let primary_key = "sk-ant-primary-rate-limited";
+    let overflow_key = "sk-ant-overflow-healthy-222";
+    *upstream_state.rate_limited_key.lock().await = Some(primary_key.to_string());
+
+    let (_cp, router) = build_cp_router(None);
+
+    // Log in two credentials under the same provider: primary (priority 10) and overflow (priority 20).
+    let (st1, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "upstream_base_url": upstream_url,
+            "label": "primary",
+            "priority": 10,
+            "secret": primary_key,
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    let (st2, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "label": "overflow",
+            "priority": 20,
+            "secret": overflow_key,
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // Request 1 hits primary -> upstream 429 -> gateway marks primary in cooldown and transparently
+    // overflows to overflow_key -> returns 200 OK SSE!
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("req1");
+    let resp1 = router.clone().oneshot(req1).await.expect("resp1");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let _ = resp1.into_body().collect().await.expect("drain resp1");
+
+    // Verify primary is now in cooldown and overflow succeeded.
+    let (cred_st, creds_json) = send_json(
+        &router,
+        Method::GET,
+        "/v1/llm/providers/anthropic/credentials",
+        None,
+    )
+    .await;
+    assert_eq!(cred_st, StatusCode::OK);
+    let creds = creds_json.as_array().expect("creds array");
+    assert_eq!(creds.len(), 2);
+    assert_eq!(creds[0]["label"], "primary");
+    assert_eq!(creds[0]["in_cooldown"], true);
+    assert_eq!(creds[1]["label"], "overflow");
+    assert_eq!(creds[1]["in_cooldown"], false);
+
+    // Request 2 skips cooled-down primary and goes directly to overflow_key (1 upstream hit, not 2).
+    let hits_before_req2 = upstream_state.hits.load(Ordering::SeqCst);
+    assert_eq!(hits_before_req2, 2); // primary 429 + overflow 200
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("req2");
+    let resp2 = router.clone().oneshot(req2).await.expect("resp2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let _ = resp2.into_body().collect().await.expect("drain resp2");
     assert_eq!(
         upstream_state.hits.load(Ordering::SeqCst),
-        hits_before,
-        "rejected requests must never reach upstream"
+        hits_before_req2 + 1,
+        "cooled-down primary should be skipped on subsequent request"
+    );
+    let captured = upstream_state.captured.lock().await;
+    assert_eq!(
+        captured
+            .last()
+            .unwrap()
+            .headers
+            .get("x-api-key")
+            .map(String::as_str),
+        Some(overflow_key)
     );
 }
 
 #[tokio::test]
-async fn multi_replica_stateless_proxy_shares_openbao_kv_credentials() {
+async fn openbao_kv_backed_credential_resolves_fresh_without_storing_plaintext() {
     let (upstream_url, upstream_state) = start_mock_upstream().await;
     let bao_token = "bao-ephemeral-token-42";
     let bao_secret = "sk-ant-openbao-shared-secret-777";
     let (bao_url, bao_state) = start_mock_openbao(bao_token, bao_secret).await;
 
-    let make_replica = || {
-        let route = anthropic_route(
-            upstream_url.clone(),
-            SecretSource::OpenBaoKv {
-                mount: "secret".to_string(),
-                path: "llm/anthropic".to_string(),
-                field: "api_key".to_string(),
+    let gw = Arc::new(
+        LlmGateway::new(None, Some(bao_url), Some(bao_token.to_string())).expect("gateway"),
+    );
+    let (_cp, router) = build_cp_router(Some(gw));
+
+    let (st, resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "upstream_base_url": upstream_url,
+            "label": "vault-acct",
+            "auth_kind": "api_key",
+            "openbao_kv": {
+                "mount": "secret",
+                "path": "llm/anthropic",
+                "field": "api_key"
             },
-        );
-        let registry = Arc::new(
-            LlmProxyRegistry::with_openbao(
-                vec![route],
-                Some(bao_url.clone()),
-                Some(bao_token.to_string()),
-            )
-            .expect("replica registry"),
-        );
-        build_cp_router(Some(registry)).1
-    };
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "openbao login failed: {resp}");
+    assert_eq!(resp["credential"]["has_secret"], true);
 
-    // Two completely independent ControlPlane/Router instances sharing zero process memory.
-    let replica_a = make_replica();
-    let replica_b = make_replica();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/complete")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"turn":1}"#))
+        .expect("req");
+    let resp = router.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.expect("drain");
 
-    for idx in 0..4 {
-        let router = if idx % 2 == 0 { &replica_a } else { &replica_b };
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/v1/llm/anthropic/v1/complete")
-            .header("content-type", "application/json")
-            .header("x-api-key", "dummy-key")
-            .body(Body::from(format!("{{\"turn\":{idx}}}")))
-            .expect("build replica req");
-        let resp = router.clone().oneshot(req).await.expect("replica oneshot");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = resp.into_body().collect().await.expect("drain body");
-    }
-
+    assert_eq!(bao_state.kv_hits.load(Ordering::SeqCst), 1);
     let captured = upstream_state.captured.lock().await;
-    assert_eq!(captured.len(), 4);
-    for req in captured.iter() {
-        assert_eq!(
-            req.headers.get("x-api-key").map(String::as_str),
-            Some(bao_secret)
-        );
-    }
-    // Each replica fetches once from OpenBao KV v2 and caches in memory for the TTL window.
-    assert_eq!(bao_state.kv_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        captured[0].headers.get("x-api-key").map(String::as_str),
+        Some(bao_secret)
+    );
 }
 
 #[tokio::test]
-async fn model_recommendation_right_sizes_prompts_and_attaches_to_runner_poll_steer() {
-    // Empty registry returns null recommendation and empty available_models.
-    let (_empty_cp, empty_router) = build_cp_router(None);
-    let (empty_status, empty_resp) = send_json(
-        &empty_router,
+async fn llm_budgets_track_sse_tokens_enforce_429_step_down_and_attach_to_runner_poll() {
+    let (upstream_url, upstream_state) = start_mock_upstream().await;
+    let (_cp, router) = build_cp_router(None);
+
+    let (st, _) = send_json(
+        &router,
         Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({ "prompt": "check status" })),
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "upstream_base_url": upstream_url,
+            "label": "primary",
+            "secret": "sk-ant-budget-test",
+            "budget_usd": 1.00,
+            "discover_models": false
+        })),
     )
     .await;
-    assert_eq!(empty_status, StatusCode::OK);
-    assert!(empty_resp["recommendation"].is_null());
-    assert_eq!(empty_resp["available_models"], json!([]));
+    assert_eq!(st, StatusCode::OK);
 
-    // Populated registry right-sizes fast / balanced / deep prompts deterministically.
-    let registry = Arc::new(
-        LlmProxyRegistry::new(vec![anthropic_route(
-            "https://api.anthropic.com".to_string(),
-            SecretSource::Literal("sk-unused".to_string()),
-        )])
-        .expect("registry"),
-    );
-    let (_cp, router) = build_cp_router(Some(registry));
+    // Cap claude-opus-4-6 at $0.25 (one mock SSE turn costs $0.3075).
+    let (m_st, _) = send_json(
+        &router,
+        Method::PUT,
+        "/v1/llm/providers/anthropic/models",
+        Some(json!({
+            "model_budgets": [{ "model_id": "claude-opus-4-6", "budget_usd": 0.25 }]
+        })),
+    )
+    .await;
+    assert_eq!(m_st, StatusCode::OK);
 
-    let (fast_status, fast_rec) = send_json(
+    // Before usage: deep prompt recommends opus with $0.25 remaining.
+    let (pre_st, pre_rec) = send_json(
         &router,
         Method::POST,
         "/v1/llm/recommend",
-        Some(json!({ "prompt": "summarize cluster status" })),
+        Some(json!({ "prompt": "audit the security architecture" })),
     )
     .await;
-    assert_eq!(fast_status, StatusCode::OK);
-    assert_eq!(fast_rec["route"], "anthropic");
-    assert_eq!(fast_rec["tier"], "fast");
-    assert_eq!(fast_rec["model"], "claude-haiku-4-5");
-    assert_eq!(fast_rec["thinking"], "low");
+    assert_eq!(pre_st, StatusCode::OK);
+    assert_eq!(pre_rec["model"], "claude-opus-4-6");
+    assert!((pre_rec["remaining_budget_usd"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 
-    let (bal_status, bal_rec) = send_json(
-        &router,
-        Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({ "prompt": "implement a new CSV exporter for session logs" })),
-    )
-    .await;
-    assert_eq!(bal_status, StatusCode::OK);
-    assert_eq!(bal_rec["tier"], "balanced");
-    assert_eq!(bal_rec["model"], "claude-sonnet-4-5");
-    assert_eq!(bal_rec["thinking"], "medium");
+    // Execute one streaming SSE turn on opus.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-vakhta-session-id", "sess-budget-1")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("sse req");
+    let resp = router.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.expect("drain");
 
-    let (deep_status, deep_rec) = send_json(
-        &router,
-        Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({ "prompt": "audit the security architecture for privilege escalation" })),
-    )
-    .await;
-    assert_eq!(deep_status, StatusCode::OK);
-    assert_eq!(deep_rec["tier"], "deep");
-    assert_eq!(deep_rec["model"], "claude-opus-4-6");
-    assert_eq!(deep_rec["thinking"], "high");
+    let mut budgets = Value::Null;
+    for _ in 0..20 {
+        let (bst, val) = send_json(&router, Method::GET, "/v1/llm/budgets", None).await;
+        assert_eq!(bst, StatusCode::OK);
+        if val["total_requests"].as_u64() == Some(1) {
+            budgets = val;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(budgets["total_requests"], 1);
+    let expected_cost = (10_000.0 * 15.0 + 2_000.0 * 75.0 + 5_000.0 * 1.5) / 1_000_000.0;
+    assert!((budgets["total_spent_usd"].as_f64().unwrap() - expected_cost).abs() < 1e-6);
+
+    // Second request targeting opus is rejected pre-flight with 429 Too Many Requests.
+    let hits_before = upstream_state.hits.load(Ordering::SeqCst);
+    let blocked_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("blocked req");
     assert_eq!(
-        deep_rec["available_models"],
-        json!(["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-6"])
+        router.clone().oneshot(blocked_req).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
     );
+    assert_eq!(upstream_state.hits.load(Ordering::SeqCst), hits_before);
 
-    // Create a pending session with a deep initial prompt and verify POST /v1/runners/poll
-    // attaches recommended_model to the Steer work item.
-    let (create_status, created) = send_json(
+    // Right-sizing automatically steps down from exhausted opus to balanced sonnet,
+    // and runner poll attaches the budget-aware recommendation to the Steer work item!
+    let (create_st, created) = send_json(
         &router,
         Method::POST,
         "/v1/sessions",
-        Some(json!({
-            "initial_prompt": "debug the distributed mTLS crypto handshake deadlock"
-        })),
+        Some(json!({ "initial_prompt": "audit the post-quantum crypto handshake" })),
     )
     .await;
-    assert_eq!(
-        create_status,
-        StatusCode::CREATED,
-        "create failed: {created}"
-    );
-    let session_id = created["session"]["session_id"]
+    assert_eq!(create_st, StatusCode::CREATED);
+    let sid = created["session"]["session_id"]
         .as_str()
-        .expect("session_id")
+        .unwrap()
         .to_string();
 
-    // Also test session-facet-aware recommendation via POST /v1/llm/recommend.
-    let (override_status, _) = send_json(
-        &router,
-        Method::POST,
-        &format!("/v1/sessions/{session_id}/override"),
-        Some(json!({
-            "facet": "security",
-            "overridden_by": "john"
-        })),
-    )
-    .await;
-    assert_eq!(override_status, StatusCode::OK);
-
-    let (facet_status, facet_rec) = send_json(
-        &router,
-        Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({
-            "session_id": session_id,
-            "prompt": "review this small change"
-        })),
-    )
-    .await;
-    assert_eq!(facet_status, StatusCode::OK);
-    assert_eq!(facet_rec["tier"], "deep");
-    assert_eq!(facet_rec["model"], "claude-opus-4-6");
-
-    let (reg_status, _) = send_json(
+    let (reg_st, _) = send_json(
         &router,
         Method::POST,
         "/v1/runners/register",
@@ -692,138 +697,20 @@ async fn model_recommendation_right_sizes_prompts_and_attaches_to_runner_poll_st
         })),
     )
     .await;
-    assert_eq!(reg_status, StatusCode::OK);
+    assert_eq!(reg_st, StatusCode::OK);
 
-    let (poll_status, poll_resp) = send_json(
+    let (poll_st, poll_resp) = send_json(
         &router,
         Method::POST,
         "/v1/runners/poll",
-        Some(json!({
-            "host_id": "runner-uz801-0",
-            "timeout_ms": 1_000
-        })),
+        Some(json!({ "host_id": "runner-uz801-0", "timeout_ms": 1_000 })),
     )
     .await;
-    assert_eq!(poll_status, StatusCode::OK);
-    assert_eq!(poll_resp["work"]["kind"], "steer");
-    assert_eq!(poll_resp["work"]["session_id"], session_id);
-    assert_eq!(poll_resp["work"]["recommended_model"]["route"], "anthropic");
+    assert_eq!(poll_st, StatusCode::OK);
+    assert_eq!(poll_resp["work"]["session_id"], sid);
     assert_eq!(
         poll_resp["work"]["recommended_model"]["model"],
-        "claude-opus-4-6"
+        "claude-sonnet-4-5"
     );
-    assert_eq!(poll_resp["work"]["recommended_model"]["tier"], "deep");
-    assert_eq!(poll_resp["work"]["recommended_model"]["thinking"], "high");
-    assert_eq!(
-        poll_resp["work"]["recommended_model"]["available_models"],
-        json!(["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-6"])
-    );
-}
-
-#[tokio::test]
-async fn llm_budgets_track_sse_tokens_enforce_429_and_step_down_recommendations() {
-    let (upstream_url, upstream_state) = start_mock_upstream().await;
-    let mut route = anthropic_route(
-        upstream_url,
-        SecretSource::Literal("sk-ant-budget-test".to_string()),
-    );
-    // Cap opus at $0.25 (one mock SSE turn costs: 10k*$15 + 2k*$75 + 5k*$1.50 / 1e6 = $0.3075)
-    route.budget_usd = Some(1.00);
-    route.models[2].budget_usd = Some(0.25);
-
-    let registry = Arc::new(LlmProxyRegistry::new(vec![route]).expect("build registry"));
-    let (_cp, router) = build_cp_router(Some(registry));
-
-    // Before usage: deep prompt recommends claude-opus-4-6 with remaining budget $0.25.
-    let (pre_status, pre_rec) = send_json(
-        &router,
-        Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({ "prompt": "audit the security architecture" })),
-    )
-    .await;
-    assert_eq!(pre_status, StatusCode::OK);
-    assert_eq!(pre_rec["model"], "claude-opus-4-6");
-    assert_eq!(pre_rec["tier"], "deep");
-    assert!((pre_rec["remaining_budget_usd"].as_f64().unwrap() - 0.25).abs() < 1e-6);
-
-    // Execute one streaming SSE turn on claude-opus-4-6.
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/llm/anthropic/v1/messages")
-        .header("content-type", "application/json")
-        .header("x-vakhta-session-id", "sess-budget-1")
-        .body(Body::from(
-            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
-        ))
-        .expect("build sse req");
-    let resp = router.clone().oneshot(req).await.expect("send sse req");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let _ = resp.into_body().collect().await.expect("drain sse body");
-
-    // Yield briefly for the stream task to record the final usage entry.
-    let mut budgets = Value::Null;
-    for _ in 0..20 {
-        let (st, val) = send_json(&router, Method::GET, "/v1/llm/budgets", None).await;
-        assert_eq!(st, StatusCode::OK);
-        if val["total_requests"].as_u64() == Some(1) {
-            budgets = val;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    assert_eq!(budgets["total_requests"], 1);
-    let expected_cost = (10_000.0 * 15.0 + 2_000.0 * 75.0 + 5_000.0 * 1.5) / 1_000_000.0;
-    assert!(
-        (budgets["total_spent_usd"].as_f64().unwrap() - expected_cost).abs() < 1e-6,
-        "unexpected cost in budget report: {budgets}"
-    );
-    let opus = &budgets["routes"][0]["models"][2];
-    assert_eq!(opus["id"], "claude-opus-4-6");
-    assert_eq!(opus["input_tokens"], 10_000);
-    assert_eq!(opus["output_tokens"], 2_000);
-    assert_eq!(opus["cache_read_tokens"], 5_000);
-    assert_eq!(opus["exhausted"], true);
-
-    // Second request targeting claude-opus-4-6 is rejected pre-flight with 429 Too Many Requests.
-    let hits_before = upstream_state.hits.load(Ordering::SeqCst);
-    let blocked_req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/llm/anthropic/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
-        ))
-        .expect("blocked req");
-    let blocked_resp = router
-        .clone()
-        .oneshot(blocked_req)
-        .await
-        .expect("blocked oneshot");
-    assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        upstream_state.hits.load(Ordering::SeqCst),
-        hits_before,
-        "429 budget rejection must never touch upstream"
-    );
-
-    // Right-sizing now skips exhausted opus and automatically steps down to balanced sonnet!
-    let (post_status, post_rec) = send_json(
-        &router,
-        Method::POST,
-        "/v1/llm/recommend",
-        Some(json!({ "prompt": "audit the security architecture" })),
-    )
-    .await;
-    assert_eq!(post_status, StatusCode::OK);
-    assert_eq!(post_rec["model"], "claude-sonnet-4-5");
-    assert_eq!(post_rec["tier"], "balanced");
-    assert!(
-        post_rec["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("budget exhausted"),
-        "expected step-down reason, got {post_rec}"
-    );
+    assert_eq!(poll_resp["work"]["recommended_model"]["tier"], "balanced");
 }

@@ -1,3 +1,4 @@
+mod llm_cli;
 mod llm_shim;
 mod raw_tty;
 mod runner;
@@ -112,6 +113,15 @@ enum Commands {
 
     /// Run a live vakhta runner daemon bridging local agents and vakhta-driver to vakhtad.
     Runner(runner::RunnerArgs),
+
+    /// Log into an LLM provider plugin (or add an overflow account) and select available models.
+    Login(llm_cli::LoginArgs),
+
+    /// Manage dynamic LLM provider plugins, credentials, model selections, and budgets.
+    Llm {
+        #[command(subcommand)]
+        action: llm_cli::LlmCommands,
+    },
 
     /// List brokered LLM routes and available models advertised by vakhtad.
     LlmRoutes {
@@ -1022,7 +1032,7 @@ fn generate_ephemeral_csr(identity: &SpiffeIdentity) -> Result<String, CliError>
         .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))
 }
 
-fn use_color() -> bool {
+pub(crate) fn use_color() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
@@ -1783,6 +1793,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Runner(args) => {
             runner::run_runner(&client, args, &auth_headers).await?;
+        }
+        Commands::Login(args) => {
+            llm_cli::run_login(&client, args, &auth_headers).await?;
+        }
+        Commands::Llm { action } => {
+            llm_cli::run_llm_command(&client, action, &auth_headers).await?;
         }
         Commands::LlmRoutes { json: as_json } => {
             let val = send_json_request_with_headers(

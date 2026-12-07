@@ -2,6 +2,7 @@ pub mod api;
 pub mod classifier_worker;
 pub mod cloud;
 pub mod compute;
+pub mod llm_plugins;
 pub mod llm_proxy;
 pub mod mtls;
 pub mod nixbuild;
@@ -22,11 +23,16 @@ pub use cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 pub use compute::ComputeFabric;
+pub use llm_plugins::{
+    AnthropicPlugin, LlmPluginRegistry, LlmProviderPlugin, OllamaPlugin, OpenAiCodexPlugin,
+    OpenAiCompatPlugin, OpenRouterPlugin, ProviderAuthMethodSpec, ProviderPluginMetadata,
+};
 pub use llm_proxy::{
-    LlmBudgetReport, LlmModelBudgetStatus, LlmModelSpec, LlmProxyError, LlmProxyRegistry,
-    LlmRouteBudgetStatus, LlmUpstreamRoute, LlmUsageCallback, ModelRecommendation,
-    PublicLlmRouteView, SecretSource, extract_model_from_request_body, load_llm_routes_from_env,
-    load_llm_routes_from_lookup,
+    DEFAULT_MODEL_REFRESH_TTL_MS, LlmBudgetReport, LlmGateway, LlmModelBudgetStatus, LlmModelSpec,
+    LlmProvidersCatalog, LlmProxyError, LlmRouteBudgetStatus, LoginProviderReq, LoginProviderResp,
+    ModelBudgetPatch, ModelRecommendation, OpenBaoKvRef, ProviderSummaryView, PublicCredentialView,
+    PublicLlmRouteView, PublicProviderModelView, UpdateCredentialReq, UpdateProviderBudgetReq,
+    UpdateProviderModelsReq, extract_model_from_request_body,
 };
 pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,

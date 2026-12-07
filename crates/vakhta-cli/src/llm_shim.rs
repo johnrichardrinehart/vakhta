@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -171,23 +171,26 @@ pub(crate) struct LlmBudgetReport {
 struct ShimState {
     client: VakhtaClient,
     auth_headers: Vec<(&'static str, String)>,
-    routes: Vec<PublicLlmRoute>,
+    routes: Arc<RwLock<Vec<PublicLlmRoute>>>,
     local_token: String,
 }
 
 pub(crate) struct LlmLoopbackShim {
     port: u16,
     local_token: String,
-    routes: Vec<PublicLlmRoute>,
+    client: VakhtaClient,
+    auth_headers: Vec<(&'static str, String)>,
+    routes: Arc<RwLock<Vec<PublicLlmRoute>>>,
     server_handle: JoinHandle<()>,
 }
 
 impl fmt::Debug for LlmLoopbackShim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let routes_snapshot = self.routes.read().map(|g| g.clone()).unwrap_or_default();
         f.debug_struct("LlmLoopbackShim")
             .field("port", &self.port)
             .field("local_token", &"<redacted>")
-            .field("routes", &self.routes)
+            .field("routes", &routes_snapshot)
             .finish()
     }
 }
@@ -280,7 +283,7 @@ fn should_strip_response_header(name: &str) -> bool {
 pub(crate) async fn fetch_public_routes(
     client: &VakhtaClient,
     auth_headers: &[(&'static str, String)],
-) -> Result<Vec<PublicLlmRoute>, CliError> {
+) -> Result<Option<Vec<PublicLlmRoute>>, CliError> {
     match send_json_request_with_headers(
         client,
         reqwest::Method::GET,
@@ -292,9 +295,9 @@ pub(crate) async fn fetch_public_routes(
     {
         Ok(val) => {
             let parsed: PublicLlmRoutesResponse = serde_json::from_value(val)?;
-            Ok(parsed.routes)
+            Ok(Some(parsed.routes))
         }
-        Err(CliError::Server { status: 404, .. }) => Ok(Vec::new()),
+        Err(CliError::Server { status: 404, .. }) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -308,11 +311,12 @@ impl LlmLoopbackShim {
         let local_token = generate_local_token()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let shared_routes = Arc::new(RwLock::new(routes));
 
         let state = Arc::new(ShimState {
-            client,
-            auth_headers,
-            routes: routes.clone(),
+            client: client.clone(),
+            auth_headers: auth_headers.clone(),
+            routes: Arc::clone(&shared_routes),
             local_token: local_token.clone(),
         });
 
@@ -332,7 +336,9 @@ impl LlmLoopbackShim {
         Ok(Self {
             port,
             local_token,
-            routes,
+            client,
+            auth_headers,
+            routes: shared_routes,
             server_handle,
         })
     }
@@ -341,8 +347,20 @@ impl LlmLoopbackShim {
         self.port
     }
 
-    pub(crate) fn routes(&self) -> &[PublicLlmRoute] {
-        &self.routes
+    pub(crate) fn routes(&self) -> Vec<PublicLlmRoute> {
+        self.routes.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Refresh the live route snapshot from `vakhtad` (`GET /v1/llm/routes`) so providers added
+    /// dynamically via `vakhta login` take effect immediately without restarting the runner.
+    pub(crate) async fn refresh_routes(&self) -> Vec<PublicLlmRoute> {
+        if let Ok(Some(live)) = fetch_public_routes(&self.client, &self.auth_headers).await {
+            if let Ok(mut guard) = self.routes.write() {
+                *guard = live.clone();
+            }
+            return live;
+        }
+        self.routes()
     }
 
     #[cfg(test)]
@@ -352,7 +370,8 @@ impl LlmLoopbackShim {
 
     pub(crate) fn env_removals(&self) -> Vec<&'static str> {
         let mut removals = Vec::new();
-        let has_anthropic = self.routes.iter().any(|route| {
+        let routes = self.routes();
+        let has_anthropic = routes.iter().any(|route| {
             route.protocol.eq_ignore_ascii_case("anthropic")
                 || route.api_key_env.as_deref() == Some("ANTHROPIC_API_KEY")
         });
@@ -367,8 +386,9 @@ impl LlmLoopbackShim {
         session_id: &str,
         rec: Option<&ModelRecommendation>,
     ) -> Vec<(String, String)> {
+        let routes = self.routes();
         let mut envs = Vec::new();
-        for route in &self.routes {
+        for route in &routes {
             if !route.base_url_env.is_empty() {
                 envs.push((
                     route.base_url_env.clone(),
@@ -404,11 +424,7 @@ impl LlmLoopbackShim {
                     max_tokens.to_string(),
                 ));
             }
-            if let Some(route) = self
-                .routes
-                .iter()
-                .find(|candidate| candidate.name == r.route)
-            {
+            if let Some(route) = routes.iter().find(|candidate| candidate.name == r.route) {
                 if let Some(ref model_env) = route.model_env {
                     if !model_env.is_empty() {
                         envs.push((model_env.clone(), r.model.clone()));
@@ -446,8 +462,13 @@ async fn handle_models_discovery(
     Query(query): Query<ModelsQuery>,
 ) -> Response {
     let routes = match fetch_public_routes(&state.client, &state.auth_headers).await {
-        Ok(live) if !live.is_empty() => live,
-        _ => state.routes.clone(),
+        Ok(Some(live)) => {
+            if let Ok(mut guard) = state.routes.write() {
+                *guard = live.clone();
+            }
+            live
+        }
+        _ => state.routes.read().map(|g| g.clone()).unwrap_or_default(),
     };
 
     let mut payload = json!({
@@ -530,7 +551,20 @@ async fn proxy_llm_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(route_spec) = state.routes.iter().find(|r| r.name == route_name) else {
+    let mut route_spec = state
+        .routes
+        .read()
+        .ok()
+        .and_then(|g| g.iter().find(|r| r.name == route_name).cloned());
+    if route_spec.is_none() {
+        if let Ok(Some(live)) = fetch_public_routes(&state.client, &state.auth_headers).await {
+            if let Ok(mut guard) = state.routes.write() {
+                *guard = live.clone();
+            }
+            route_spec = live.into_iter().find(|r| r.name == route_name);
+        }
+    }
+    let Some(route_spec) = route_spec else {
         return (StatusCode::NOT_FOUND, "unknown llm route").into_response();
     };
 
@@ -1081,7 +1115,8 @@ mod tests {
         )];
         let discovered = fetch_public_routes(&client, &auth_headers)
             .await
-            .expect("fetch routes");
+            .expect("fetch routes")
+            .expect("routes endpoint available");
         assert_eq!(discovered.len(), 2);
 
         let shim = LlmLoopbackShim::start(client, auth_headers, discovered)

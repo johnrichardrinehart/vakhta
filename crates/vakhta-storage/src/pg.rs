@@ -21,7 +21,10 @@ use vakhta_core::session::{
 };
 
 use crate::cas::StorageError;
-use crate::{MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS};
+use crate::{
+    MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
+    MIGRATION_004_LLM_DYNAMIC_CONFIG,
+};
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
 pub const EMBEDDING_DIM: usize = 384;
@@ -69,6 +72,8 @@ pub struct LlmUsageRecord {
     pub route_name: String,
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub caller_spiffe_id: String,
     pub input_tokens: u64,
@@ -89,6 +94,122 @@ pub struct LlmUsageAggregate {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub spent_usd: f64,
+}
+
+/// Aggregated LLM usage and spend per `(route_name, credential_id)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmCredentialUsageAggregate {
+    pub route_name: String,
+    pub credential_id: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub spent_usd: f64,
+}
+
+/// Dynamic provider configuration stored in PostgreSQL `llm_providers`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmProviderRecord {
+    pub name: String,
+    pub plugin_kind: String,
+    pub upstream_base_url: String,
+    pub enabled: bool,
+    /// `"all"` (default: expose all discovered/enabled models) or `"selected"` (explicit allowlist).
+    pub model_selection_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_secs: Option<u64>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Dynamic provider credential account stored in PostgreSQL `llm_provider_credentials`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmCredentialRecord {
+    pub id: String,
+    pub provider_name: String,
+    pub label: String,
+    pub auth_kind: String,
+    pub priority: i32,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openbao_mount: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openbao_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openbao_field: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_secs: Option<u64>,
+    pub cooldown_until_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl std::fmt::Debug for LlmCredentialRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmCredentialRecord")
+            .field("id", &self.id)
+            .field("provider_name", &self.provider_name)
+            .field("label", &self.label)
+            .field("auth_kind", &self.auth_kind)
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .field(
+                "secret_value",
+                &self.secret_value.as_ref().map(|_| "<redacted>"),
+            )
+            .field("openbao_mount", &self.openbao_mount)
+            .field("openbao_path", &self.openbao_path)
+            .field("openbao_field", &self.openbao_field)
+            .field("budget_usd", &self.budget_usd)
+            .field("max_requests", &self.max_requests)
+            .field("cooldown_until_ms", &self.cooldown_until_ms)
+            .finish()
+    }
+}
+
+/// Discovered or configured model entry stored in PostgreSQL `llm_provider_models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmProviderModelRecord {
+    pub provider_name: String,
+    pub model_id: String,
+    pub tier: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_mtok_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_mtok_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_cost_per_mtok_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
+    pub discovered_at_ms: u64,
 }
 
 /// Encode a dense `f32` embedding as a pgvector `halfvec(384)` text literal.
@@ -639,6 +760,10 @@ impl PgProjectionStore {
             .map_err(pg_err)?;
         client
             .batch_execute(MIGRATION_003_LLM_BUDGETS)
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_004_LLM_DYNAMIC_CONFIG)
             .await
             .map_err(pg_err)?;
         Ok(())
@@ -2254,15 +2379,16 @@ impl PgProjectionStore {
             .execute(
                 r#"
                 INSERT INTO llm_usage_ledger (
-                    route_name, model_id, session_id, caller_spiffe_id,
+                    route_name, model_id, credential_id, session_id, caller_spiffe_id,
                     input_tokens, output_tokens, cache_read_tokens,
                     estimated_cost_usd, http_status, created_at_ms
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 "#,
                 &[
                     &rec.route_name,
                     &rec.model_id,
+                    &rec.credential_id,
                     &rec.session_id,
                     &rec.caller_spiffe_id,
                     &to_i64(rec.input_tokens)?,
@@ -2324,6 +2450,551 @@ impl PgProjectionStore {
         }
         Ok(out)
     }
+
+    /// Summarize aggregated LLM gateway usage and spend grouped by `(route_name, credential_id)`.
+    pub async fn summarize_llm_credential_usage(
+        &self,
+        route_name: Option<&str>,
+        since_ms: Option<u64>,
+    ) -> Result<Vec<LlmCredentialUsageAggregate>, StorageError> {
+        let since_i64 = since_ms.map(to_i64).transpose()?;
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT
+                    route_name,
+                    credential_id,
+                    COUNT(*)::BIGINT AS requests,
+                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0)::DOUBLE PRECISION AS spent_usd
+                FROM llm_usage_ledger
+                WHERE credential_id IS NOT NULL
+                  AND ($1::TEXT IS NULL OR route_name = $1)
+                  AND ($2::BIGINT IS NULL OR created_at_ms >= $2)
+                GROUP BY route_name, credential_id
+                ORDER BY route_name ASC, credential_id ASC
+                "#,
+                &[&route_name, &since_i64],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(LlmCredentialUsageAggregate {
+                route_name: row.get(0),
+                credential_id: row.get(1),
+                requests: to_u64(row.get(2))?,
+                input_tokens: to_u64(row.get(3))?,
+                output_tokens: to_u64(row.get(4))?,
+                cache_read_tokens: to_u64(row.get(5))?,
+                spent_usd: row.get(6),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Insert or update a dynamic LLM provider record.
+    pub async fn upsert_llm_provider(&self, rec: &LlmProviderRecord) -> Result<(), StorageError> {
+        let headers_json = serde_json::to_value(&rec.extra_headers)?;
+        let max_req = rec.max_requests.map(to_i64).transpose()?;
+        let win_secs = rec.window_secs.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO llm_providers (
+                    name, plugin_kind, upstream_base_url, enabled, model_selection_mode,
+                    budget_usd, max_requests, window_secs, extra_headers_json,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (name) DO UPDATE SET
+                    plugin_kind = EXCLUDED.plugin_kind,
+                    upstream_base_url = EXCLUDED.upstream_base_url,
+                    enabled = EXCLUDED.enabled,
+                    model_selection_mode = EXCLUDED.model_selection_mode,
+                    budget_usd = EXCLUDED.budget_usd,
+                    max_requests = EXCLUDED.max_requests,
+                    window_secs = EXCLUDED.window_secs,
+                    extra_headers_json = EXCLUDED.extra_headers_json,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.name,
+                    &rec.plugin_kind,
+                    &rec.upstream_base_url,
+                    &rec.enabled,
+                    &rec.model_selection_mode,
+                    &rec.budget_usd,
+                    &max_req,
+                    &win_secs,
+                    &headers_json,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Fetch a single LLM provider record by name.
+    pub async fn get_llm_provider(
+        &self,
+        name: &str,
+    ) -> Result<Option<LlmProviderRecord>, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_opt(
+                r#"
+                SELECT name, plugin_kind, upstream_base_url, enabled, model_selection_mode,
+                       budget_usd, max_requests, window_secs, extra_headers_json,
+                       created_at_ms, updated_at_ms
+                FROM llm_providers
+                WHERE name = $1
+                "#,
+                &[&name],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.as_ref().map(row_to_llm_provider).transpose()
+    }
+
+    /// List all dynamic LLM providers ordered by name.
+    pub async fn list_llm_providers(&self) -> Result<Vec<LlmProviderRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT name, plugin_kind, upstream_base_url, enabled, model_selection_mode,
+                       budget_usd, max_requests, window_secs, extra_headers_json,
+                       created_at_ms, updated_at_ms
+                FROM llm_providers
+                ORDER BY name ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(row_to_llm_provider).collect()
+    }
+
+    /// Delete an LLM provider and cascade-delete its credentials and models.
+    pub async fn delete_llm_provider(&self, name: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute("DELETE FROM llm_providers WHERE name = $1", &[&name])
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Insert or update a provider credential account (keyed by `(provider_name, label)` or `id`).
+    pub async fn upsert_llm_credential(
+        &self,
+        rec: &LlmCredentialRecord,
+    ) -> Result<(), StorageError> {
+        let headers_json = serde_json::to_value(&rec.extra_headers)?;
+        let max_req = rec.max_requests.map(to_i64).transpose()?;
+        let win_secs = rec.window_secs.map(to_i64).transpose()?;
+        let last_used = rec.last_used_at_ms.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO llm_provider_credentials (
+                    id, provider_name, label, auth_kind, priority, enabled,
+                    secret_value, openbao_mount, openbao_path, openbao_field,
+                    extra_headers_json, budget_usd, max_requests, window_secs,
+                    cooldown_until_ms, last_error, last_used_at_ms,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10,
+                    $11, $12, $13, $14,
+                    $15, $16, $17,
+                    $18, $19
+                )
+                ON CONFLICT (provider_name, label) DO UPDATE SET
+                    auth_kind = EXCLUDED.auth_kind,
+                    priority = EXCLUDED.priority,
+                    enabled = EXCLUDED.enabled,
+                    secret_value = COALESCE(EXCLUDED.secret_value, llm_provider_credentials.secret_value),
+                    openbao_mount = EXCLUDED.openbao_mount,
+                    openbao_path = EXCLUDED.openbao_path,
+                    openbao_field = EXCLUDED.openbao_field,
+                    extra_headers_json = EXCLUDED.extra_headers_json,
+                    budget_usd = EXCLUDED.budget_usd,
+                    max_requests = EXCLUDED.max_requests,
+                    window_secs = EXCLUDED.window_secs,
+                    cooldown_until_ms = EXCLUDED.cooldown_until_ms,
+                    last_error = EXCLUDED.last_error,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.id,
+                    &rec.provider_name,
+                    &rec.label,
+                    &rec.auth_kind,
+                    &rec.priority,
+                    &rec.enabled,
+                    &rec.secret_value,
+                    &rec.openbao_mount,
+                    &rec.openbao_path,
+                    &rec.openbao_field,
+                    &headers_json,
+                    &rec.budget_usd,
+                    &max_req,
+                    &win_secs,
+                    &to_i64(rec.cooldown_until_ms)?,
+                    &rec.last_error,
+                    &last_used,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List credentials for one provider (or all providers) ordered by `(priority ASC, id ASC)`.
+    pub async fn list_llm_credentials(
+        &self,
+        provider_name: Option<&str>,
+    ) -> Result<Vec<LlmCredentialRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT id, provider_name, label, auth_kind, priority, enabled,
+                       secret_value, openbao_mount, openbao_path, openbao_field,
+                       extra_headers_json, budget_usd, max_requests, window_secs,
+                       cooldown_until_ms, last_error, last_used_at_ms,
+                       created_at_ms, updated_at_ms
+                FROM llm_provider_credentials
+                WHERE ($1::TEXT IS NULL OR provider_name = $1)
+                ORDER BY provider_name ASC, priority ASC, id ASC
+                "#,
+                &[&provider_name],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(row_to_llm_credential).collect()
+    }
+
+    /// Delete a credential by `id` or `label` within `provider_name`.
+    pub async fn delete_llm_credential(
+        &self,
+        provider_name: &str,
+        id_or_label: &str,
+    ) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                r#"
+                DELETE FROM llm_provider_credentials
+                WHERE provider_name = $1 AND (id = $2 OR label = $2)
+                "#,
+                &[&provider_name, &id_or_label],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Update a credential's failover cooldown, last error, and last-used timestamp.
+    pub async fn update_llm_credential_health(
+        &self,
+        cred_id: &str,
+        cooldown_until_ms: u64,
+        last_error: Option<&str>,
+        last_used_at_ms: Option<u64>,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        let last_used = last_used_at_ms.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                UPDATE llm_provider_credentials
+                SET cooldown_until_ms = $2,
+                    last_error = $3,
+                    last_used_at_ms = COALESCE($4, last_used_at_ms),
+                    updated_at_ms = $5
+                WHERE id = $1
+                "#,
+                &[
+                    &cred_id,
+                    &to_i64(cooldown_until_ms)?,
+                    &last_error,
+                    &last_used,
+                    &to_i64(updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Upsert discovered or configured models for a provider while preserving user overrides
+    /// (`enabled`, `budget_usd`, `max_requests`) when a model already exists.
+    pub async fn upsert_llm_provider_models(
+        &self,
+        models: &[LlmProviderModelRecord],
+        overwrite_flags: bool,
+    ) -> Result<(), StorageError> {
+        let client = self.client.lock().await;
+        let sql = if overwrite_flags {
+            r#"
+            INSERT INTO llm_provider_models (
+                provider_name, model_id, tier, enabled, default_thinking,
+                max_tokens, context_window,
+                input_cost_per_mtok_usd, output_cost_per_mtok_usd, cache_read_cost_per_mtok_usd,
+                budget_usd, max_requests, discovered_at_ms
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (provider_name, model_id) DO UPDATE SET
+                tier = EXCLUDED.tier,
+                enabled = EXCLUDED.enabled,
+                default_thinking = COALESCE(EXCLUDED.default_thinking, llm_provider_models.default_thinking),
+                max_tokens = COALESCE(EXCLUDED.max_tokens, llm_provider_models.max_tokens),
+                context_window = COALESCE(EXCLUDED.context_window, llm_provider_models.context_window),
+                input_cost_per_mtok_usd = COALESCE(EXCLUDED.input_cost_per_mtok_usd, llm_provider_models.input_cost_per_mtok_usd),
+                output_cost_per_mtok_usd = COALESCE(EXCLUDED.output_cost_per_mtok_usd, llm_provider_models.output_cost_per_mtok_usd),
+                cache_read_cost_per_mtok_usd = COALESCE(EXCLUDED.cache_read_cost_per_mtok_usd, llm_provider_models.cache_read_cost_per_mtok_usd),
+                budget_usd = EXCLUDED.budget_usd,
+                max_requests = EXCLUDED.max_requests,
+                discovered_at_ms = EXCLUDED.discovered_at_ms
+            "#
+        } else {
+            r#"
+            INSERT INTO llm_provider_models (
+                provider_name, model_id, tier, enabled, default_thinking,
+                max_tokens, context_window,
+                input_cost_per_mtok_usd, output_cost_per_mtok_usd, cache_read_cost_per_mtok_usd,
+                budget_usd, max_requests, discovered_at_ms
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (provider_name, model_id) DO UPDATE SET
+                tier = EXCLUDED.tier,
+                default_thinking = COALESCE(EXCLUDED.default_thinking, llm_provider_models.default_thinking),
+                max_tokens = COALESCE(EXCLUDED.max_tokens, llm_provider_models.max_tokens),
+                context_window = COALESCE(EXCLUDED.context_window, llm_provider_models.context_window),
+                input_cost_per_mtok_usd = COALESCE(EXCLUDED.input_cost_per_mtok_usd, llm_provider_models.input_cost_per_mtok_usd),
+                output_cost_per_mtok_usd = COALESCE(EXCLUDED.output_cost_per_mtok_usd, llm_provider_models.output_cost_per_mtok_usd),
+                cache_read_cost_per_mtok_usd = COALESCE(EXCLUDED.cache_read_cost_per_mtok_usd, llm_provider_models.cache_read_cost_per_mtok_usd),
+                discovered_at_ms = EXCLUDED.discovered_at_ms
+            "#
+        };
+
+        for m in models {
+            let max_tok = m.max_tokens.map(|v| v as i32);
+            let ctx_win = m.context_window.map(|v| v as i32);
+            let max_req = m.max_requests.map(to_i64).transpose()?;
+            client
+                .execute(
+                    sql,
+                    &[
+                        &m.provider_name,
+                        &m.model_id,
+                        &m.tier,
+                        &m.enabled,
+                        &m.default_thinking,
+                        &max_tok,
+                        &ctx_win,
+                        &m.input_cost_per_mtok_usd,
+                        &m.output_cost_per_mtok_usd,
+                        &m.cache_read_cost_per_mtok_usd,
+                        &m.budget_usd,
+                        &max_req,
+                        &to_i64(m.discovered_at_ms)?,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    /// List models for one provider (or all providers) ordered by `(provider_name, model_id)`.
+    pub async fn list_llm_provider_models(
+        &self,
+        provider_name: Option<&str>,
+    ) -> Result<Vec<LlmProviderModelRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT provider_name, model_id, tier, enabled, default_thinking,
+                       max_tokens, context_window,
+                       input_cost_per_mtok_usd, output_cost_per_mtok_usd, cache_read_cost_per_mtok_usd,
+                       budget_usd, max_requests, discovered_at_ms
+                FROM llm_provider_models
+                WHERE ($1::TEXT IS NULL OR provider_name = $1)
+                ORDER BY provider_name ASC, model_id ASC
+                "#,
+                &[&provider_name],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(row_to_llm_provider_model).collect()
+    }
+
+    /// Set model selection mode (`"all"` or `"selected"`) and update enabled model flags.
+    pub async fn set_llm_provider_model_selection(
+        &self,
+        provider_name: &str,
+        mode: &str,
+        selected_model_ids: Option<&[String]>,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        let client = self.client.lock().await;
+        client
+            .execute(
+                r#"
+                UPDATE llm_providers
+                SET model_selection_mode = $2, updated_at_ms = $3
+                WHERE name = $1
+                "#,
+                &[&provider_name, &mode, &to_i64(updated_at_ms)?],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        if mode == "all" {
+            client
+                .execute(
+                    "UPDATE llm_provider_models SET enabled = TRUE WHERE provider_name = $1",
+                    &[&provider_name],
+                )
+                .await
+                .map_err(pg_err)?;
+        } else if let Some(ids) = selected_model_ids {
+            client
+                .execute(
+                    "UPDATE llm_provider_models SET enabled = FALSE WHERE provider_name = $1",
+                    &[&provider_name],
+                )
+                .await
+                .map_err(pg_err)?;
+            for model_id in ids {
+                let updated = client
+                    .execute(
+                        r#"
+                        UPDATE llm_provider_models
+                        SET enabled = TRUE
+                        WHERE provider_name = $1 AND model_id = $2
+                        "#,
+                        &[&provider_name, model_id],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if updated == 0 {
+                    client
+                        .execute(
+                            r#"
+                            INSERT INTO llm_provider_models (
+                                provider_name, model_id, tier, enabled, discovered_at_ms
+                            )
+                            VALUES ($1, $2, 'balanced', TRUE, $3)
+                            ON CONFLICT (provider_name, model_id) DO UPDATE SET enabled = TRUE
+                            "#,
+                            &[&provider_name, model_id, &to_i64(updated_at_ms)?],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn row_to_llm_provider(row: &Row) -> Result<LlmProviderRecord, StorageError> {
+    let headers_val: Value = row.get(8);
+    let extra_headers: BTreeMap<String, String> =
+        serde_json::from_value(headers_val).unwrap_or_default();
+    Ok(LlmProviderRecord {
+        name: row.get(0),
+        plugin_kind: row.get(1),
+        upstream_base_url: row.get(2),
+        enabled: row.get(3),
+        model_selection_mode: row.get(4),
+        budget_usd: row.get(5),
+        max_requests: row.get::<_, Option<i64>>(6).map(to_u64).transpose()?,
+        window_secs: row.get::<_, Option<i64>>(7).map(to_u64).transpose()?,
+        extra_headers,
+        created_at_ms: to_u64(row.get(9))?,
+        updated_at_ms: to_u64(row.get(10))?,
+    })
+}
+
+fn row_to_llm_credential(row: &Row) -> Result<LlmCredentialRecord, StorageError> {
+    let headers_val: Value = row.get(10);
+    let extra_headers: BTreeMap<String, String> =
+        serde_json::from_value(headers_val).unwrap_or_default();
+    Ok(LlmCredentialRecord {
+        id: row.get(0),
+        provider_name: row.get(1),
+        label: row.get(2),
+        auth_kind: row.get(3),
+        priority: row.get(4),
+        enabled: row.get(5),
+        secret_value: row.get(6),
+        openbao_mount: row.get(7),
+        openbao_path: row.get(8),
+        openbao_field: row.get(9),
+        extra_headers,
+        budget_usd: row.get(11),
+        max_requests: row.get::<_, Option<i64>>(12).map(to_u64).transpose()?,
+        window_secs: row.get::<_, Option<i64>>(13).map(to_u64).transpose()?,
+        cooldown_until_ms: to_u64(row.get(14))?,
+        last_error: row.get(15),
+        last_used_at_ms: row.get::<_, Option<i64>>(16).map(to_u64).transpose()?,
+        created_at_ms: to_u64(row.get(17))?,
+        updated_at_ms: to_u64(row.get(18))?,
+    })
+}
+
+fn row_to_llm_provider_model(row: &Row) -> Result<LlmProviderModelRecord, StorageError> {
+    Ok(LlmProviderModelRecord {
+        provider_name: row.get(0),
+        model_id: row.get(1),
+        tier: row.get(2),
+        enabled: row.get(3),
+        default_thinking: row.get(4),
+        max_tokens: row.get::<_, Option<i32>>(5).map(|v| v.max(0) as u32),
+        context_window: row.get::<_, Option<i32>>(6).map(|v| v.max(0) as u32),
+        input_cost_per_mtok_usd: row.get(7),
+        output_cost_per_mtok_usd: row.get(8),
+        cache_read_cost_per_mtok_usd: row.get(9),
+        budget_usd: row.get(10),
+        max_requests: row.get::<_, Option<i64>>(11).map(to_u64).transpose()?,
+        discovered_at_ms: to_u64(row.get(12))?,
+    })
 }
 
 fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
