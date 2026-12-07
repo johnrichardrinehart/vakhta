@@ -728,8 +728,13 @@ pub(crate) async fn run_login(
     } else {
         let cred = &resp["credential"];
         let prov = &resp["provider"];
+        let verb = if resp["deduplicated"].as_bool().unwrap_or(false) {
+            "Updated existing account on"
+        } else {
+            "Logged into"
+        };
         println!(
-            "Logged into {} (plugin={}, account={}, priority={}, secret={}, models={}, mode={})",
+            "{verb} {} (plugin={}, account={}, priority={}, secret={}, models={}, mode={})",
             prov["name"].as_str().unwrap_or(&provider_name),
             prov["plugin_kind"].as_str().unwrap_or(&plugin_kind),
             cred["label"].as_str().unwrap_or("default"),

@@ -73,6 +73,7 @@ pub struct OAuthTokenBundle {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_ms: u64,
+    pub account_id: Option<String>,
 }
 
 impl std::fmt::Debug for OAuthTokenBundle {
@@ -81,6 +82,7 @@ impl std::fmt::Debug for OAuthTokenBundle {
             .field("access_token", &"<redacted>")
             .field("refresh_token", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("account_id", &self.account_id)
             .finish()
     }
 }
@@ -846,6 +848,14 @@ impl LlmProviderPlugin for ClaudeProMaxPlugin {
                     )
                 })?
                 .to_string();
+            let account_id = payload
+                .get("account")
+                .and_then(|a| a.get("uuid").or_else(|| a.get("email_address")))
+                .or_else(|| payload.get("organization").and_then(|o| o.get("uuid")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("claude-acct:{id}"));
             let expires_in = payload
                 .get("expires_in")
                 .and_then(Value::as_u64)
@@ -855,6 +865,7 @@ impl LlmProviderPlugin for ClaudeProMaxPlugin {
                 access_token,
                 refresh_token,
                 expires_at_ms,
+                account_id,
             })
         })
     }
@@ -922,6 +933,7 @@ impl LlmProviderPlugin for ClaudeProMaxPlugin {
                 access_token,
                 refresh_token: next_refresh,
                 expires_at_ms,
+                account_id: None,
             })
         })
     }
@@ -1328,11 +1340,11 @@ impl LlmProviderPlugin for OpenAiCodexPlugin {
                     )
                 })?
                 .to_string();
-            if extract_openai_codex_account_id(&access_token).is_none() {
+            let Some(codex_account_id) = extract_openai_codex_account_id(&access_token) else {
                 return Err(LlmProxyError::UpstreamHttp(
                     "openai-codex access_token JWT did not contain chatgpt_account_id".into(),
                 ));
-            }
+            };
             let expires_in = payload
                 .get("expires_in")
                 .and_then(Value::as_u64)
@@ -1342,6 +1354,7 @@ impl LlmProviderPlugin for OpenAiCodexPlugin {
                 access_token,
                 refresh_token,
                 expires_at_ms,
+                account_id: Some(format!("codex-acct:{codex_account_id}")),
             })
         })
     }
@@ -1412,6 +1425,7 @@ impl LlmProviderPlugin for OpenAiCodexPlugin {
                 access_token,
                 refresh_token: next_refresh,
                 expires_at_ms,
+                account_id: None,
             })
         })
     }

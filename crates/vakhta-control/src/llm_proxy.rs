@@ -10,6 +10,7 @@ use axum::response::Response;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -21,6 +22,7 @@ use vakhta_storage::pg::{
 
 use crate::llm_plugins::{
     LlmPluginRegistry, LlmProviderPlugin, OAuthStartSpec, ProviderPluginMetadata,
+    extract_openai_codex_account_id,
 };
 
 /// Default TCP/TLS connect timeout for upstream LLM requests (no overall timeout so long SSE
@@ -358,6 +360,8 @@ pub struct LoginProviderReq {
 pub struct LoginProviderResp {
     pub provider: ProviderSummaryView,
     pub credential: PublicCredentialView,
+    #[serde(default)]
+    pub deduplicated: bool,
     pub models: Vec<PublicProviderModelView>,
     pub discovery_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,6 +740,9 @@ impl LlmGateway {
             }
             if merged.expires_at_ms.is_none() {
                 merged.expires_at_ms = old.expires_at_ms;
+            }
+            if merged.account_fingerprint.is_none() {
+                merged.account_fingerprint = old.account_fingerprint;
             }
             guard.credentials.insert(old.id, merged);
         } else {
@@ -1365,6 +1372,7 @@ impl LlmGateway {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let mut expires_at_ms = req.expires_at_ms;
+        let mut oauth_account_id: Option<String> = None;
 
         if method_spec.flow == "oauth_pkce" {
             if let Some(ref code_input) = oauth_code {
@@ -1390,6 +1398,7 @@ impl LlmGateway {
                 secret_trimmed = Some(bundle.access_token);
                 refresh_token = Some(bundle.refresh_token);
                 expires_at_ms = Some(bundle.expires_at_ms);
+                oauth_account_id = bundle.account_id;
             } else if secret_trimmed.is_none() && req.openbao_kv.is_none() {
                 return Err(LlmProxyError::InvalidRouteConfig(format!(
                     "provider '{name}' auth_kind '{auth_kind}' requires an OAuth code exchange (call /v1/llm/providers/{name}/oauth/start first)"
@@ -1474,20 +1483,58 @@ impl LlmGateway {
         };
         self.db_upsert_provider(&provider_rec).await?;
 
+        let account_fingerprint = oauth_account_id
+            .or_else(|| {
+                if plugin.kind() == "openai-codex" {
+                    secret_trimmed
+                        .as_deref()
+                        .and_then(extract_openai_codex_account_id)
+                        .map(|id| format!("codex-acct:{id}"))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                req.openbao_kv
+                    .as_ref()
+                    .map(|r| format!("openbao:{}/{}#{}", r.mount, r.path, r.field))
+            })
+            .or_else(|| {
+                if method_spec.flow != "oauth_pkce" {
+                    secret_trimmed
+                        .as_deref()
+                        .map(|s| format!("secret-sha256:{}", sha256_hex(s)))
+                } else {
+                    None
+                }
+            });
+
         let existing_creds = self.db_list_credentials(Some(name)).await?;
-        let label = req
+        let explicit_label = req
             .label
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if existing_creds.is_empty() {
-                    "default".to_string()
-                } else {
-                    format!("account-{}", existing_creds.len() + 1)
-                }
-            });
+            .map(str::to_string);
+
+        let matched_by_fingerprint = account_fingerprint.as_deref().and_then(|fp| {
+            existing_creds
+                .iter()
+                .find(|c| c.account_fingerprint.as_deref() == Some(fp))
+        });
+
+        let (label, deduplicated) = if let Some(prev) = matched_by_fingerprint {
+            // Same upstream account or identical API key: update the existing account in place
+            // instead of spawning a redundant overflow slot.
+            (prev.label.clone(), true)
+        } else if let Some(lbl) = explicit_label {
+            let existed = existing_creds.iter().any(|c| c.label == lbl);
+            (lbl, existed)
+        } else if existing_creds.is_empty() {
+            ("default".to_string(), false)
+        } else {
+            (format!("account-{}", existing_creds.len() + 1), false)
+        };
 
         let priority = req.priority.unwrap_or_else(|| {
             if let Some(prev) = existing_creds.iter().find(|c| c.label == label) {
@@ -1514,6 +1561,7 @@ impl LlmGateway {
             secret_value: secret_trimmed,
             refresh_token,
             expires_at_ms,
+            account_fingerprint,
             openbao_mount: req.openbao_kv.as_ref().map(|r| r.mount.clone()),
             openbao_path: req.openbao_kv.as_ref().map(|r| r.path.clone()),
             openbao_field: req.openbao_kv.as_ref().map(|r| r.field.clone()),
@@ -1633,6 +1681,7 @@ impl LlmGateway {
         Ok(LoginProviderResp {
             provider: build_provider_summary(&bundle, now),
             credential: cred_view,
+            deduplicated,
             models,
             discovery_source,
             discovery_warning,
@@ -2772,6 +2821,16 @@ impl LlmGateway {
 }
 
 // ---- Helpers ----
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 fn validate_route_name(name: &str) -> Result<(), LlmProxyError> {
     if name.is_empty()

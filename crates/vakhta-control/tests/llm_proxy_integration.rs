@@ -1260,3 +1260,130 @@ async fn openai_codex_pkce_and_gemini_api_key_work_end_to_end() {
     assert_eq!(gem_resp.status(), StatusCode::OK);
     let _ = gem_resp.into_body().collect().await.expect("drain gem");
 }
+
+#[tokio::test]
+async fn login_deduplicates_identical_api_keys_and_oauth_accounts_server_side() {
+    let (_cp, router) = build_cp_router(None);
+
+    // 1. Same API key logged in twice without --label updates `default` in place (1 cred total).
+    let (st1, r1) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "secret": "sk-ant-same-account-key-111",
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(r1["credential"]["label"], "default");
+    assert_eq!(r1["deduplicated"], false);
+
+    let (st2, r2) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "secret": "sk-ant-same-account-key-111",
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(r2["credential"]["label"], "default");
+    assert_eq!(r2["deduplicated"], true);
+
+    // 2. A distinct API key without --label creates overflow `account-2` (2 creds total).
+    let (st3, r3) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/anthropic/login",
+        Some(json!({
+            "secret": "sk-ant-second-account-key-222",
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(r3["credential"]["label"], "account-2");
+    assert_eq!(r3["deduplicated"], false);
+
+    let (_, creds) = send_json(
+        &router,
+        Method::GET,
+        "/v1/llm/providers/anthropic/credentials",
+        None,
+    )
+    .await;
+    assert_eq!(creds.as_array().unwrap().len(), 2);
+
+    // 3. Same OAuth account (claude-pro-max) with newly minted tokens deduplicates by account.uuid.
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_clone = Arc::clone(&token_seq);
+    let token_app = Router::new().route(
+        "/v1/oauth/token",
+        axum::routing::post(move || {
+            let seq = Arc::clone(&token_seq_clone);
+            async move {
+                let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "access_token": format!("claude-access-token-{n}"),
+                        "refresh_token": format!("claude-refresh-token-{n}"),
+                        "expires_in": 3600,
+                        "account": { "uuid": "acct-uuid-same-user" }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, token_app).await;
+    });
+    let gw = Arc::new(
+        LlmGateway::new(None, None, None)
+            .expect("gw")
+            .with_oauth_token_url_override(format!("http://{addr}/v1/oauth/token")),
+    );
+    let (_cp2, router2) = build_cp_router(Some(gw));
+
+    for attempt in 1..=2 {
+        let (_, start) = send_json(
+            &router2,
+            Method::POST,
+            "/v1/llm/providers/claude-pro-max/oauth/start",
+            Some(json!({})),
+        )
+        .await;
+        let verifier = start["code_verifier"].as_str().unwrap();
+        let state = start["state"].as_str().unwrap();
+        let (st, resp) = send_json(
+            &router2,
+            Method::POST,
+            "/v1/llm/providers/claude-pro-max/login",
+            Some(json!({
+                "oauth_code": format!("code-{attempt}#{state}"),
+                "oauth_code_verifier": verifier,
+                "oauth_state": state,
+                "discover_models": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "attempt {attempt} failed: {resp}");
+        assert_eq!(resp["credential"]["label"], "default");
+        assert_eq!(resp["deduplicated"], attempt == 2);
+    }
+
+    let (_, claude_creds) = send_json(
+        &router2,
+        Method::GET,
+        "/v1/llm/providers/claude-pro-max/credentials",
+        None,
+    )
+    .await;
+    assert_eq!(claude_creds.as_array().unwrap().len(), 1);
+}

@@ -24,6 +24,7 @@ use crate::cas::StorageError;
 use crate::{
     MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
     MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
+    MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT,
 };
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
@@ -145,6 +146,8 @@ pub struct LlmCredentialRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openbao_mount: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openbao_path: Option<String>,
@@ -185,6 +188,7 @@ impl std::fmt::Debug for LlmCredentialRecord {
                 &self.refresh_token.as_ref().map(|_| "<redacted>"),
             )
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("account_fingerprint", &self.account_fingerprint)
             .field("openbao_mount", &self.openbao_mount)
             .field("openbao_path", &self.openbao_path)
             .field("openbao_field", &self.openbao_field)
@@ -777,6 +781,10 @@ impl PgProjectionStore {
             .map_err(pg_err)?;
         client
             .batch_execute(MIGRATION_005_LLM_OAUTH_TOKENS)
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT)
             .await
             .map_err(pg_err)?;
         Ok(())
@@ -2632,7 +2640,7 @@ impl PgProjectionStore {
                 r#"
                 INSERT INTO llm_provider_credentials (
                     id, provider_name, label, auth_kind, priority, enabled,
-                    secret_value, refresh_token, expires_at_ms,
+                    secret_value, refresh_token, expires_at_ms, account_fingerprint,
                     openbao_mount, openbao_path, openbao_field,
                     extra_headers_json, budget_usd, max_requests, window_secs,
                     cooldown_until_ms, last_error, last_used_at_ms,
@@ -2640,11 +2648,11 @@ impl PgProjectionStore {
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6,
-                    $7, $8, $9,
-                    $10, $11, $12,
-                    $13, $14, $15, $16,
-                    $17, $18, $19,
-                    $20, $21
+                    $7, $8, $9, $10,
+                    $11, $12, $13,
+                    $14, $15, $16, $17,
+                    $18, $19, $20,
+                    $21, $22
                 )
                 ON CONFLICT (provider_name, label) DO UPDATE SET
                     auth_kind = EXCLUDED.auth_kind,
@@ -2653,6 +2661,7 @@ impl PgProjectionStore {
                     secret_value = COALESCE(EXCLUDED.secret_value, llm_provider_credentials.secret_value),
                     refresh_token = COALESCE(EXCLUDED.refresh_token, llm_provider_credentials.refresh_token),
                     expires_at_ms = COALESCE(EXCLUDED.expires_at_ms, llm_provider_credentials.expires_at_ms),
+                    account_fingerprint = COALESCE(EXCLUDED.account_fingerprint, llm_provider_credentials.account_fingerprint),
                     openbao_mount = EXCLUDED.openbao_mount,
                     openbao_path = EXCLUDED.openbao_path,
                     openbao_field = EXCLUDED.openbao_field,
@@ -2674,6 +2683,7 @@ impl PgProjectionStore {
                     &rec.secret_value,
                     &rec.refresh_token,
                     &expires_at,
+                    &rec.account_fingerprint,
                     &rec.openbao_mount,
                     &rec.openbao_path,
                     &rec.openbao_field,
@@ -2705,7 +2715,7 @@ impl PgProjectionStore {
             .query(
                 r#"
                 SELECT id, provider_name, label, auth_kind, priority, enabled,
-                       secret_value, refresh_token, expires_at_ms,
+                       secret_value, refresh_token, expires_at_ms, account_fingerprint,
                        openbao_mount, openbao_path, openbao_field,
                        extra_headers_json, budget_usd, max_requests, window_secs,
                        cooldown_until_ms, last_error, last_used_at_ms,
@@ -3008,7 +3018,7 @@ fn row_to_llm_provider(row: &Row) -> Result<LlmProviderRecord, StorageError> {
 }
 
 fn row_to_llm_credential(row: &Row) -> Result<LlmCredentialRecord, StorageError> {
-    let headers_val: Value = row.get(12);
+    let headers_val: Value = row.get(13);
     let extra_headers: BTreeMap<String, String> =
         serde_json::from_value(headers_val).unwrap_or_default();
     Ok(LlmCredentialRecord {
@@ -3021,18 +3031,19 @@ fn row_to_llm_credential(row: &Row) -> Result<LlmCredentialRecord, StorageError>
         secret_value: row.get(6),
         refresh_token: row.get(7),
         expires_at_ms: row.get::<_, Option<i64>>(8).map(to_u64).transpose()?,
-        openbao_mount: row.get(9),
-        openbao_path: row.get(10),
-        openbao_field: row.get(11),
+        account_fingerprint: row.get(9),
+        openbao_mount: row.get(10),
+        openbao_path: row.get(11),
+        openbao_field: row.get(12),
         extra_headers,
-        budget_usd: row.get(13),
-        max_requests: row.get::<_, Option<i64>>(14).map(to_u64).transpose()?,
-        window_secs: row.get::<_, Option<i64>>(15).map(to_u64).transpose()?,
-        cooldown_until_ms: to_u64(row.get(16))?,
-        last_error: row.get(17),
-        last_used_at_ms: row.get::<_, Option<i64>>(18).map(to_u64).transpose()?,
-        created_at_ms: to_u64(row.get(19))?,
-        updated_at_ms: to_u64(row.get(20))?,
+        budget_usd: row.get(14),
+        max_requests: row.get::<_, Option<i64>>(15).map(to_u64).transpose()?,
+        window_secs: row.get::<_, Option<i64>>(16).map(to_u64).transpose()?,
+        cooldown_until_ms: to_u64(row.get(17))?,
+        last_error: row.get(18),
+        last_used_at_ms: row.get::<_, Option<i64>>(19).map(to_u64).transpose()?,
+        created_at_ms: to_u64(row.get(20))?,
+        updated_at_ms: to_u64(row.get(21))?,
     })
 }
 

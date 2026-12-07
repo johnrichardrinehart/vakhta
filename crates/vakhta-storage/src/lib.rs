@@ -20,11 +20,16 @@ pub const MIGRATION_004_LLM_DYNAMIC_CONFIG: &str =
 pub const MIGRATION_005_LLM_OAUTH_TOKENS: &str =
     include_str!("../migrations/005_llm_oauth_tokens.sql");
 
+/// Deduplication account fingerprint column on `llm_provider_credentials`.
+pub const MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT: &str =
+    include_str!("../migrations/006_llm_credential_account_fingerprint.sql");
+
 #[cfg(test)]
 mod tests {
     use super::{
         MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
         MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
+        MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT,
     };
 
     #[test]
@@ -71,5 +76,6 @@ mod tests {
                 .contains("CREATE TABLE IF NOT EXISTS llm_provider_models")
         );
         assert!(MIGRATION_005_LLM_OAUTH_TOKENS.contains("refresh_token"));
+        assert!(MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT.contains("account_fingerprint"));
     }
 }
