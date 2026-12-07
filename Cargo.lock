@@ -1930,20 +1930,28 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "vakhta-cli"
 version = "0.1.0"
 dependencies = [
- "axum",
  "clap",
- "http",
  "libc",
  "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vakhta-client",
+ "vakhta-core",
+]
+
+[[package]]
+name = "vakhta-client"
+version = "0.1.0"
+dependencies = [
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "vakhta-core",
 ]
 
 [[package]]
@@ -1963,6 +1971,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1997,6 +2006,24 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "vakhta-core",
+]
+
+[[package]]
+name = "vakhta-runner"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "http",
+ "libc",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "vakhta-client",
  "vakhta-core",
 ]
 

@@ -830,6 +830,8 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             priority: 20,
             enabled: true,
             secret_value: Some("sk-ant-overflow".to_string()),
+            refresh_token: None,
+            expires_at_ms: None,
             openbao_mount: None,
             openbao_path: None,
             openbao_field: None,
@@ -855,6 +857,8 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             priority: 10,
             enabled: true,
             secret_value: Some("sk-ant-primary".to_string()),
+            refresh_token: None,
+            expires_at_ms: None,
             openbao_mount: None,
             openbao_path: None,
             openbao_field: None,
@@ -889,6 +893,24 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
         .expect("list creds after health");
     assert_eq!(creds[0].cooldown_until_ms, 99_000);
     assert_eq!(creds[0].last_error.as_deref(), Some("HTTP 429"));
+
+    store
+        .update_llm_credential_oauth_tokens(
+            "cred-primary",
+            "access-fresh-1",
+            "refresh-fresh-1",
+            500_000,
+            4_000,
+        )
+        .await
+        .expect("update oauth tokens");
+    let creds = store
+        .list_llm_credentials(Some("anthropic"))
+        .await
+        .expect("list creds after oauth refresh");
+    assert_eq!(creds[0].secret_value.as_deref(), Some("access-fresh-1"));
+    assert_eq!(creds[0].refresh_token.as_deref(), Some("refresh-fresh-1"));
+    assert_eq!(creds[0].expires_at_ms, Some(500_000));
 
     store
         .upsert_llm_provider_models(

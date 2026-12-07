@@ -10,17 +10,13 @@ name = "vakhta"
 path = "src/main.rs"
 
 [dependencies]
+vakhta-client = { path = "../vakhta-client" }
 vakhta-core = { path = "../vakhta-core" }
-axum.workspace = true
 clap.workspace = true
-http.workspace = true
 libc.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true

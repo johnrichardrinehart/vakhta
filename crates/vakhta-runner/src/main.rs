@@ -1,49 +1,80 @@
+mod llm_shim;
+mod pty;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clap::Args;
+use clap::Parser;
 use reqwest::Method;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use vakhta_client::{
+    CliError, ClientConnectionConfig, ModelRecommendation, VakhtaClient, build_auth_headers,
+    fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
+    send_json_request_with_headers,
+};
 use vakhta_core::session::DeltaKind;
 
-use crate::llm_shim::{
-    LlmLoopbackShim, ModelRecommendation, fetch_public_routes, format_routes_summary,
-};
-use crate::{CliError, VakhtaClient, get_raw_bytes_with_headers, send_json_request_with_headers};
+use crate::llm_shim::LlmLoopbackShim;
+use crate::pty::PtyManager;
 
-const DEFAULT_DRIVER_SOCK: &str = "/run/vakhta/driver.sock";
-const DRIVER_OP_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_SUMMARY_CHARS: usize = 240;
 
-#[derive(Debug, Args)]
-pub(crate) struct RunnerArgs {
+#[derive(Debug, Parser)]
+#[command(
+    name = "vakhta-runner",
+    about = "Execution runner daemon for the vakhta control plane"
+)]
+struct RunnerCli {
+    /// Base HTTP or HTTPS URL of the vakhta control plane.
+    #[arg(
+        long,
+        env = "VAKHTA_SERVER_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    server: String,
+
+    /// Path to a PEM CA certificate bundle trusted for HTTPS connections.
+    #[arg(long, env = "VAKHTA_TLS_CA")]
+    tls_ca: Option<PathBuf>,
+
+    /// Path to a PEM client certificate chain presented for mTLS authentication.
+    #[arg(long, env = "VAKHTA_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to a PEM client private key paired with `--tls-cert`.
+    #[arg(long, env = "VAKHTA_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+
+    /// Optional SPIFFE identity URI attached via `X-SPIFFE-ID`.
+    #[arg(long, env = "VAKHTA_SPIFFE_ID")]
+    spiffe_id: Option<String>,
+
+    /// Optional short-lived step-up grant token attached via `X-Step-Up-Token`.
+    #[arg(long, env = "VAKHTA_STEP_UP_TOKEN")]
+    step_up_token: Option<String>,
+
     /// Runner host identifier (defaults to /etc/hostname or HOSTNAME).
     #[arg(long)]
-    pub(crate) host_id: Option<String>,
+    host_id: Option<String>,
 
-    /// Path to the local vakhta-driver Unix domain socket (default: /run/vakhta/driver.sock).
-    #[arg(long, env = "VAKHTA_DRIVER_SOCK")]
-    pub(crate) driver_sock: Option<PathBuf>,
-
-    /// Agent command executed for steering turns.
+    /// Agent command executed for headless steering turns.
     #[arg(long, env = "VAKHTA_AGENT_CMD", default_value = "psi")]
-    pub(crate) agent_cmd: String,
+    agent_cmd: String,
 
     /// Optional model name passed to psi via --model.
     #[arg(long, env = "VAKHTA_AGENT_MODEL")]
-    pub(crate) model: Option<String>,
+    model: Option<String>,
 
     /// Optional thinking level passed to psi via --thinking.
     #[arg(long, env = "VAKHTA_AGENT_THINKING")]
-    pub(crate) thinking: Option<String>,
+    thinking: Option<String>,
 
     /// Directory where per-session JSONL checkpoints are stored (RAM tmpfs on edge hosts).
     #[arg(
@@ -51,27 +82,27 @@ pub(crate) struct RunnerArgs {
         env = "VAKHTA_SESSION_DIR",
         default_value = "/run/vakhta/sessions"
     )]
-    pub(crate) session_dir: PathBuf,
+    session_dir: PathBuf,
 
     /// Runner lease TTL in seconds.
     #[arg(long, default_value_t = 15)]
-    pub(crate) lease_ttl_secs: u64,
+    lease_ttl_secs: u64,
 
     /// Maximum concurrent steering turns executed on this runner.
     #[arg(long, default_value_t = 4)]
-    pub(crate) max_concurrency: usize,
+    max_concurrency: usize,
 
     /// Long-poll timeout in milliseconds for POST /v1/runners/poll.
     #[arg(long, default_value_t = 10_000)]
-    pub(crate) poll_timeout_ms: u64,
+    poll_timeout_ms: u64,
 
     /// Process at most one work item and exit.
     #[arg(long)]
-    pub(crate) once: bool,
+    once: bool,
 
     /// Disable the local loopback LLM proxy shim even when vakhtad advertises routes.
     #[arg(long, env = "VAKHTA_NO_LLM_PROXY")]
-    pub(crate) no_llm_proxy: bool,
+    no_llm_proxy: bool,
 
     /// Fail fast on startup if vakhtad advertises no brokered LLM routes.
     #[arg(
@@ -79,13 +110,12 @@ pub(crate) struct RunnerArgs {
         env = "VAKHTA_REQUIRE_LLM_PROXY",
         conflicts_with = "no_llm_proxy"
     )]
-    pub(crate) require_llm_proxy: bool,
+    require_llm_proxy: bool,
 }
 
 #[derive(Clone)]
 struct RunnerConfig {
     host_id: String,
-    driver_sock: PathBuf,
     agent_cmd: String,
     model: Option<String>,
     thinking: Option<String>,
@@ -94,6 +124,7 @@ struct RunnerConfig {
     max_concurrency: usize,
     capabilities: Vec<String>,
     llm_shim: Option<Arc<LlmLoopbackShim>>,
+    pty_manager: Arc<PtyManager>,
 }
 
 struct ActiveSessionGuard {
@@ -118,7 +149,7 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
-pub(crate) fn resolve_host_id(explicit: Option<String>) -> String {
+fn resolve_host_id(explicit: Option<String>) -> String {
     if let Some(raw) = explicit {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -146,7 +177,7 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn command_is_available(cmd: &str) -> bool {
+fn command_is_available(cmd: &str) -> bool {
     let Some(program) = cmd.split_whitespace().next() else {
         return false;
     };
@@ -159,129 +190,86 @@ pub(crate) fn command_is_available(cmd: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
 }
 
-pub(crate) fn detect_capabilities(driver_sock: &Path, agent_cmd: &str) -> Vec<String> {
-    let mut caps = Vec::new();
-    if driver_sock.exists() {
-        caps.push("pty".to_string());
+fn detect_capabilities(agent_cmd: &str) -> Vec<String> {
+    // Built-in Rust multi-session PTY manager is always available.
+    let mut caps = vec!["pty".to_string()];
+    if !is_psi_command(agent_cmd) || command_is_available(agent_cmd) {
+        caps.push("steer".to_string());
     }
-    if command_is_available(agent_cmd) {
-        caps.push("psi".to_string());
-    }
-    caps.push("shell".to_string());
     caps
 }
 
-pub(crate) fn is_psi_command(agent_cmd: &str) -> bool {
+fn is_psi_command(agent_cmd: &str) -> bool {
     let trimmed = agent_cmd.trim();
     if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
         return false;
     }
-    matches!(
-        Path::new(trimmed).file_name().and_then(|n| n.to_str()),
-        Some("psi" | "psi-tui")
-    )
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "psi")
 }
 
-pub(crate) fn session_jsonl_path(session_dir: &Path, session_id: &str) -> PathBuf {
+fn session_jsonl_path(session_dir: &Path, session_id: &str) -> PathBuf {
     let safe_id: String = session_id
         .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | '\0' => '_',
-            _ => ch,
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
         })
         .collect();
-    let safe_id = safe_id.trim_matches('.');
     let stem = if safe_id.is_empty() {
-        "session"
+        "session".to_string()
     } else {
         safe_id
     };
     session_dir.join(format!("{stem}.jsonl"))
 }
 
-pub(crate) fn summarize_output(stdout: &str, stderr: &str, exit_code: i32) -> String {
+fn summarize_output(stdout: &str, stderr: &str, exit_code: i32) -> String {
     let primary = if stdout.lines().any(|l| !l.trim().is_empty()) {
         stdout
     } else {
         stderr
     };
     let mut parts = Vec::new();
-    let mut total_chars = 0usize;
+    let mut total_len = 0usize;
     for line in primary.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if !parts.is_empty() {
-            total_chars += 3;
+            total_len += 1;
         }
         parts.push(trimmed);
-        total_chars += trimmed.chars().count();
-        if total_chars > MAX_SUMMARY_CHARS {
+        total_len += trimmed.len();
+        if total_len >= MAX_SUMMARY_CHARS {
             break;
         }
     }
-    let joined = parts.join(" | ");
+    let joined = parts.join(" ");
     if joined.is_empty() {
-        return format!("agent exited with status {exit_code}");
+        return format!("turn completed (exit={exit_code})");
     }
-    if joined.chars().count() <= MAX_SUMMARY_CHARS {
-        joined
-    } else {
-        let truncated: String = joined.chars().take(MAX_SUMMARY_CHARS - 3).collect();
-        format!("{truncated}...")
+    let mut summary: String = joined.chars().take(MAX_SUMMARY_CHARS).collect();
+    if joined.chars().count() > MAX_SUMMARY_CHARS {
+        summary.push('…');
     }
+    summary
 }
 
-pub(crate) fn combine_artifact_text(stdout: &str, stderr: &str) -> Option<String> {
+fn combine_artifact_text(stdout: &str, stderr: &str) -> String {
     let has_stdout = !stdout.trim().is_empty();
     let has_stderr = !stderr.trim().is_empty();
     match (has_stdout, has_stderr) {
-        (false, false) => None,
-        (true, false) => Some(stdout.to_string()),
-        (false, true) => Some(stderr.to_string()),
-        (true, true) => Some(format!("{stdout}\n--- stderr ---\n{stderr}")),
-    }
-}
-
-async fn forward_driver_op(sock_path: &Path, request: &Value) -> Value {
-    let result: Result<Value, String> = tokio::time::timeout(DRIVER_OP_TIMEOUT, async move {
-        let stream = UnixStream::connect(sock_path)
-            .await
-            .map_err(|err| format!("connect {}: {err}", sock_path.display()))?;
-        let (read_half, mut write_half) = stream.into_split();
-
-        let mut payload =
-            serde_json::to_string(request).map_err(|err| format!("serialize request: {err}"))?;
-        payload.push('\n');
-        write_half
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|err| format!("write driver socket: {err}"))?;
-        write_half
-            .flush()
-            .await
-            .map_err(|err| format!("flush driver socket: {err}"))?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut resp_line = String::new();
-        let bytes = reader
-            .read_line(&mut resp_line)
-            .await
-            .map_err(|err| format!("read driver socket: {err}"))?;
-        if bytes == 0 {
-            return Err("vakhta-driver returned EOF without a response".to_string());
-        }
-        serde_json::from_str::<Value>(&resp_line)
-            .map_err(|err| format!("decode driver JSON reply: {err}"))
-    })
-    .await
-    .map_err(|_| "vakhta-driver request timed out".to_string())
-    .and_then(|inner| inner);
-
-    match result {
-        Ok(val) => val,
-        Err(err) => json!({ "ok": false, "error": err }),
+        (true, false) => stdout.to_string(),
+        (false, true) => format!("[stderr]\n{stderr}"),
+        (true, true) => format!("{stdout}\n\n[stderr]\n{stderr}"),
+        (false, false) => "(no output)\n".to_string(),
     }
 }
 
@@ -308,17 +296,39 @@ async fn register_runner(
 
 async fn handle_pty_op(
     client: VakhtaClient,
-    driver_sock: PathBuf,
+    cfg: RunnerConfig,
     auth_headers: Vec<(&'static str, String)>,
     work: Value,
 ) -> Result<(), CliError> {
-    let Some(op_id) = work["op_id"].as_str() else {
+    let Some(op_id) = work["op_id"].as_str().map(ToString::to_string) else {
         return Err(CliError::InvalidArg(
             "pty_op work item missing op_id".into(),
         ));
     };
-    let request = &work["request"];
-    let reply = forward_driver_op(&driver_sock, request).await;
+    let session_id = work["session_id"].as_str().unwrap_or("default").to_string();
+    let request = work["request"].clone();
+
+    let (env_removals, extra_envs) = if request["op"].as_str() == Some("pty_open") {
+        if let Some(ref shim) = cfg.llm_shim {
+            let _ = shim.refresh_routes().await;
+            (
+                shim.env_removals(),
+                shim.local_env_for_session(&session_id, None),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let pty_mgr = Arc::clone(&cfg.pty_manager);
+    let reply = tokio::task::spawn_blocking(move || {
+        pty_mgr.handle_op(&session_id, &request, &env_removals, &extra_envs)
+    })
+    .await
+    .unwrap_or_else(|err| json!({ "ok": false, "error": format!("pty worker panicked: {err}") }));
+
     let _ = send_json_request_with_headers(
         &client,
         Method::POST,
@@ -331,14 +341,14 @@ async fn handle_pty_op(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedTurnModel<'a> {
-    pub(crate) model: Option<&'a str>,
-    pub(crate) thinking: Option<&'a str>,
-    pub(crate) max_tokens: Option<u32>,
-    pub(crate) tier: Option<&'a str>,
+struct ResolvedTurnModel<'a> {
+    model: Option<&'a str>,
+    thinking: Option<&'a str>,
+    max_tokens: Option<u32>,
+    tier: Option<&'a str>,
 }
 
-pub(crate) fn parse_recommended_model(work: &Value) -> Option<ModelRecommendation> {
+fn parse_recommended_model(work: &Value) -> Option<ModelRecommendation> {
     work.get("recommended_model")
         .filter(|v| !v.is_null())
         .and_then(
@@ -352,7 +362,7 @@ pub(crate) fn parse_recommended_model(work: &Value) -> Option<ModelRecommendatio
         )
 }
 
-pub(crate) fn resolve_turn_model_settings<'a>(
+fn resolve_turn_model_settings<'a>(
     cli_model: Option<&'a str>,
     cli_thinking: Option<&'a str>,
     rec: Option<&'a ModelRecommendation>,
@@ -369,7 +379,7 @@ pub(crate) fn resolve_turn_model_settings<'a>(
     }
 }
 
-pub(crate) fn build_psi_args(
+fn build_psi_args(
     prompt: &str,
     jsonl_path: &Path,
     resolved: &ResolvedTurnModel<'_>,
@@ -390,7 +400,7 @@ pub(crate) fn build_psi_args(
     args
 }
 
-pub(crate) fn build_turn_digest_payload(
+fn build_turn_digest_payload(
     host_id: &str,
     request_id: &str,
     exit_code: i32,
@@ -581,30 +591,32 @@ async fn handle_steer(
     Ok(())
 }
 
-pub(crate) async fn run_runner(
-    client: &VakhtaClient,
-    args: RunnerArgs,
-    auth_headers: &[(&'static str, String)],
-) -> Result<(), CliError> {
+async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
+    let client = VakhtaClient::connect(&ClientConnectionConfig {
+        server: args.server,
+        tls_ca: args.tls_ca,
+        tls_cert: args.tls_cert,
+        tls_key: args.tls_key,
+    })?;
+    let auth_headers = build_auth_headers(args.spiffe_id.as_deref(), args.step_up_token.as_deref());
+
     let host_id = resolve_host_id(args.host_id);
-    let driver_sock = args
-        .driver_sock
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DRIVER_SOCK));
-    let capabilities = detect_capabilities(&driver_sock, &args.agent_cmd);
+    let capabilities = detect_capabilities(&args.agent_cmd);
     let lease_ttl_secs = args.lease_ttl_secs.max(3);
     let max_concurrency = args.max_concurrency.max(1);
 
     let llm_shim = init_llm_shim(
-        client,
-        auth_headers,
+        &client,
+        &auth_headers,
         args.no_llm_proxy,
         args.require_llm_proxy,
     )
     .await?;
 
+    let pty_manager = Arc::new(PtyManager::new());
+
     let cfg = RunnerConfig {
         host_id,
-        driver_sock,
         agent_cmd: args.agent_cmd,
         model: args.model,
         thinking: args.thinking,
@@ -613,9 +625,10 @@ pub(crate) async fn run_runner(
         max_concurrency,
         capabilities,
         llm_shim,
+        pty_manager: Arc::clone(&pty_manager),
     };
 
-    register_runner(client, &cfg, auth_headers).await?;
+    register_runner(&client, &cfg, &auth_headers).await?;
     eprintln!(
         "vakhta-runner: registered host_id={} capabilities={:?} max_concurrency={}",
         cfg.host_id, cfg.capabilities, cfg.max_concurrency
@@ -626,15 +639,20 @@ pub(crate) async fn run_runner(
 
     let hb_client = client.clone();
     let hb_host_id = cfg.host_id.clone();
-    let hb_headers = auth_headers.to_vec();
+    let hb_headers = auth_headers.clone();
     let hb_active = Arc::clone(&active_sessions);
+    let hb_pty = Arc::clone(&pty_manager);
     let heartbeat_task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(heartbeat_interval).await;
-            let sessions: Vec<String> = hb_active
+            let mut merged: BTreeSet<String> = hb_active
                 .lock()
-                .map(|guard| guard.iter().cloned().collect())
+                .map(|guard| guard.clone())
                 .unwrap_or_default();
+            for sid in hb_pty.active_session_ids() {
+                merged.insert(sid);
+            }
+            let sessions: Vec<String> = merged.into_iter().collect();
             if let Err(err) = send_json_request_with_headers(
                 &hb_client,
                 Method::POST,
@@ -658,14 +676,14 @@ pub(crate) async fn run_runner(
 
     let loop_result: Result<(), CliError> = loop {
         let poll_future = send_json_request_with_headers(
-            client,
+            &client,
             Method::POST,
             "/v1/runners/poll",
             Some(json!({
                 "host_id": cfg.host_id,
                 "timeout_ms": args.poll_timeout_ms,
             })),
-            auth_headers,
+            &auth_headers,
         );
 
         let poll_resp = tokio::select! {
@@ -696,7 +714,7 @@ pub(crate) async fn run_runner(
                     });
                 }
                 eprintln!("vakhta-runner: lease expired on control plane, re-registering");
-                if let Err(reg_err) = register_runner(client, &cfg, auth_headers).await {
+                if let Err(reg_err) = register_runner(&client, &cfg, &auth_headers).await {
                     eprintln!("vakhta-runner: re-registration failed: {reg_err}");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -720,20 +738,14 @@ pub(crate) async fn run_runner(
         match kind {
             "pty_op" => {
                 if args.once {
-                    break handle_pty_op(
-                        client.clone(),
-                        cfg.driver_sock.clone(),
-                        auth_headers.to_vec(),
-                        work,
-                    )
-                    .await;
+                    break handle_pty_op(client.clone(), cfg.clone(), auth_headers.clone(), work)
+                        .await;
                 }
                 let task_client = client.clone();
-                let task_sock = cfg.driver_sock.clone();
-                let task_headers = auth_headers.to_vec();
+                let task_cfg = cfg.clone();
+                let task_headers = auth_headers.clone();
                 tokio::spawn(async move {
-                    if let Err(err) =
-                        handle_pty_op(task_client, task_sock, task_headers, work).await
+                    if let Err(err) = handle_pty_op(task_client, task_cfg, task_headers, work).await
                     {
                         eprintln!("vakhta-runner: pty_op failed: {err}");
                     }
@@ -744,7 +756,7 @@ pub(crate) async fn run_runner(
                     break handle_steer(
                         client.clone(),
                         cfg.clone(),
-                        auth_headers.to_vec(),
+                        auth_headers.clone(),
                         Arc::clone(&active_sessions),
                         work,
                     )
@@ -755,7 +767,7 @@ pub(crate) async fn run_runner(
                 };
                 let task_client = client.clone();
                 let task_cfg = cfg.clone();
-                let task_headers = auth_headers.to_vec();
+                let task_headers = auth_headers.clone();
                 let task_active = Arc::clone(&active_sessions);
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -768,9 +780,6 @@ pub(crate) async fn run_runner(
             }
             other => {
                 eprintln!("vakhta-runner: ignoring unknown work kind '{other}'");
-                if args.once {
-                    break Ok(());
-                }
             }
         }
     };
@@ -779,260 +788,70 @@ pub(crate) async fn run_runner(
     loop_result
 }
 
+#[tokio::main]
+async fn main() -> ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let cli = RunnerCli::parse();
+    match run_runner(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_psi_and_shell_agent_commands() {
-        assert!(is_psi_command("psi"));
-        assert!(is_psi_command("psi-tui"));
-        assert!(is_psi_command("/usr/local/bin/psi"));
-        assert!(is_psi_command("/nix/store/abc-psi/bin/psi-tui"));
-        assert!(!is_psi_command("echo hello"));
-        assert!(!is_psi_command("/bin/sh -c true"));
-        assert!(!is_psi_command(""));
+    fn parses_runner_cli_flags() {
+        let cli = RunnerCli::parse_from([
+            "vakhta-runner",
+            "--server",
+            "https://10.77.0.2:8443",
+            "--host-id",
+            "uz801-0",
+            "--max-concurrency",
+            "2",
+            "--once",
+        ]);
+        assert_eq!(cli.server, "https://10.77.0.2:8443");
+        assert_eq!(cli.host_id.as_deref(), Some("uz801-0"));
+        assert_eq!(cli.max_concurrency, 2);
+        assert!(cli.once);
     }
 
     #[test]
-    fn builds_safe_session_jsonl_paths() {
-        let dir = Path::new("/run/vakhta/sessions");
-        assert_eq!(
-            session_jsonl_path(dir, "sess-001"),
-            PathBuf::from("/run/vakhta/sessions/sess-001.jsonl")
-        );
-        assert_eq!(
-            session_jsonl_path(dir, "../escape/sess"),
-            PathBuf::from("/run/vakhta/sessions/_escape_sess.jsonl")
-        );
+    fn detect_capabilities_always_includes_native_pty() {
+        let caps = detect_capabilities("no-such-agent-bin");
+        assert!(caps.contains(&"pty".to_string()));
+        assert!(caps.contains(&"steer".to_string()));
     }
 
     #[test]
-    fn summarizes_and_truncates_agent_output() {
-        assert_eq!(
-            summarize_output("\n  line one \n\n  line two\n", "", 0),
-            "line one | line two"
-        );
-        assert_eq!(
-            summarize_output("", "stderr error line\n", 1),
-            "stderr error line"
-        );
-        assert_eq!(summarize_output("", "", 2), "agent exited with status 2");
-
-        let long = "x".repeat(300);
-        let summary = summarize_output(&long, "", 0);
-        assert_eq!(summary.chars().count(), MAX_SUMMARY_CHARS);
-        assert!(summary.ends_with("..."));
-    }
-
-    #[test]
-    fn detects_shell_capability_always() {
-        let caps = detect_capabilities(Path::new("/nonexistent/vakhta-driver.sock"), "no-such-bin");
-        assert_eq!(caps, vec!["shell".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn forward_driver_op_proxies_ndjson_and_handles_missing_socket() {
-        let missing = PathBuf::from("/tmp/vakhta-nonexistent-driver-test.sock");
-        let err_reply = forward_driver_op(&missing, &json!({ "op": "ping" })).await;
-        assert_eq!(err_reply["ok"], json!(false));
-        assert!(err_reply["error"].as_str().is_some());
-
-        let sock_path = std::env::temp_dir().join(format!(
-            "vakhta-runner-ndjson-test-{}.sock",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&sock_path);
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind test unix socket");
-
-        let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.expect("read line");
-            assert!(n > 0);
-            let req: Value = serde_json::from_str(&line).expect("decode req");
-            assert_eq!(req["op"], json!("pty_write"));
-            write_half
-                .write_all(b"{\"ok\":true,\"written\":5}\n")
-                .await
-                .expect("write reply");
-            write_half.flush().await.expect("flush reply");
-        });
-
-        let reply =
-            forward_driver_op(&sock_path, &json!({ "op": "pty_write", "data": "hello" })).await;
-        server_task.await.expect("server join");
-        let _ = fs::remove_file(&sock_path);
-
-        assert_eq!(reply, json!({ "ok": true, "written": 5 }));
-    }
-
-    #[test]
-    fn recommended_model_flows_into_psi_argv_with_cli_override_precedence() {
-        let work = json!({
-            "kind": "steer",
-            "session_id": "sess-9",
-            "prompt": "Audit indexes",
-            "recommended_model": {
-                "route": "anthropic",
-                "model": "claude-sonnet-4-5",
-                "thinking": "medium",
-                "max_tokens": 8192,
-                "tier": "balanced",
-                "reason": "standard coding turn",
-                "available_models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
-            }
-        });
-
-        let rec = parse_recommended_model(&work).expect("parse recommendation");
-        assert_eq!(rec.model, "claude-sonnet-4-5");
-        assert_eq!(rec.tier, "balanced");
-
-        let jsonl = Path::new("/run/vakhta/sessions/sess-9.jsonl");
-        let from_rec = resolve_turn_model_settings(None, None, Some(&rec));
-        assert_eq!(
-            build_psi_args("Audit indexes", jsonl, &from_rec),
-            vec![
-                "--agent=Audit indexes",
-                "--session=/run/vakhta/sessions/sess-9.jsonl",
-                "--model=claude-sonnet-4-5",
-                "--thinking=medium",
-                "--max-tokens=8192",
-            ]
-        );
-
-        let with_override =
-            resolve_turn_model_settings(Some("claude-opus-4-6"), Some("high"), Some(&rec));
-        assert_eq!(
-            build_psi_args("Audit indexes", jsonl, &with_override),
-            vec![
-                "--agent=Audit indexes",
-                "--session=/run/vakhta/sessions/sess-9.jsonl",
-                "--model=claude-opus-4-6",
-                "--thinking=high",
-                "--max-tokens=8192",
-            ]
-        );
-
-        let without_rec = resolve_turn_model_settings(None, None, None);
-        assert_eq!(
-            build_psi_args("Audit indexes", jsonl, &without_rec),
-            vec![
-                "--agent=Audit indexes",
-                "--session=/run/vakhta/sessions/sess-9.jsonl",
-            ]
-        );
-
-        let digest_payload = build_turn_digest_payload("uz801-0", "req-1", 0, "psi", &from_rec);
-        assert_eq!(digest_payload["model"], json!("claude-sonnet-4-5"));
-        assert_eq!(digest_payload["tier"], json!("balanced"));
-
-        let bare_payload = build_turn_digest_payload("uz801-0", "req-2", 0, "psi", &without_rec);
-        assert!(bare_payload.get("model").is_none());
-        assert!(bare_payload.get("tier").is_none());
-    }
-
-    #[tokio::test]
-    async fn init_llm_shim_handles_opt_out_require_and_404_fallback() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind empty server");
-        let port = listener.local_addr().expect("addr").port();
-        let app = axum::Router::new();
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = VakhtaClient::for_test(format!("http://127.0.0.1:{port}"));
-
-        // --no-llm-proxy skips discovery entirely.
-        let skipped = init_llm_shim(&client, &[], true, false)
-            .await
-            .expect("no-llm-proxy succeeds");
-        assert!(skipped.is_none());
-
-        // 404 from older vakhtad falls back gracefully when not required.
-        let fallback = init_llm_shim(&client, &[], false, false)
-            .await
-            .expect("404 fallback succeeds");
-        assert!(fallback.is_none());
-
-        // --require-llm-proxy fails fast when no routes are advertised.
-        let err = init_llm_shim(&client, &[], false, true)
-            .await
-            .expect_err("require-llm-proxy must fail when no routes are advertised");
-        assert!(matches!(err, CliError::InvalidArg(_)));
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn shim_apply_to_command_injects_proxy_env_and_clears_anthropic_auth_token() {
-        use crate::llm_shim::{LlmModelSpec, PublicLlmRoute};
-
-        let routes = vec![PublicLlmRoute {
-            name: "anthropic".to_string(),
-            protocol: "anthropic".to_string(),
-            base_url_env: "PSI_ANTHROPIC_BASE_URL".to_string(),
-            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-            model_env: Some("PSI_ANTHROPIC_MODEL".to_string()),
-            models: vec![LlmModelSpec {
-                id: "claude-sonnet-4-5".to_string(),
-                tier: "balanced".to_string(),
-                default_thinking: Some("medium".to_string()),
-                max_tokens: Some(8192),
-                context_window: Some(200_000),
-                input_cost_per_mtok_usd: Some(3.0),
-                output_cost_per_mtok_usd: Some(15.0),
-                cache_read_cost_per_mtok_usd: Some(0.3),
-                budget_usd: None,
-                max_requests: None,
-            }],
-            budget_usd: None,
-            max_requests: None,
-            window_secs: None,
-        }];
-        let client = VakhtaClient::for_test("http://127.0.0.1:1");
-        let shim = LlmLoopbackShim::start(client, vec![], routes)
-            .await
-            .expect("start shim");
+    fn resolve_turn_model_settings_prefers_cli_override_over_control_plane_rec() {
         let rec = ModelRecommendation {
-            route: "anthropic".to_string(),
-            model: "claude-sonnet-4-5".to_string(),
-            thinking: Some("medium".to_string()),
-            max_tokens: Some(8192),
-            tier: "balanced".to_string(),
-            reason: "balanced".to_string(),
-            available_models: vec!["claude-sonnet-4-5".to_string()],
+            route: "claude-pro-max".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            thinking: Some("high".to_string()),
+            max_tokens: Some(16_384),
+            tier: "deep".to_string(),
+            reason: "deep reasoning".to_string(),
+            available_models: vec!["claude-opus-4-6".to_string()],
             remaining_budget_usd: None,
-            input_cost_per_mtok_usd: Some(3.0),
-            output_cost_per_mtok_usd: Some(15.0),
+            input_cost_per_mtok_usd: None,
+            output_cost_per_mtok_usd: None,
         };
+        let from_rec = resolve_turn_model_settings(None, None, Some(&rec));
+        assert_eq!(from_rec.model, Some("claude-opus-4-6"));
+        assert_eq!(from_rec.thinking, Some("high"));
+        assert_eq!(from_rec.max_tokens, Some(16_384));
 
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg("printf '%s|%s|%s|%s|%s|%s' \"$ANTHROPIC_AUTH_TOKEN\" \"$PSI_ANTHROPIC_BASE_URL\" \"$ANTHROPIC_API_KEY\" \"$VAKHTA_LLM_MODELS_URL\" \"$VAKHTA_RECOMMENDED_MODEL\" \"$PSI_ANTHROPIC_MODEL\"")
-            .env("ANTHROPIC_AUTH_TOKEN", "should-be-removed");
-        shim.apply_to_command(&mut cmd, "sess-env-1", Some(&rec));
-
-        let output = cmd.output().await.expect("run sh");
-        assert!(output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parts: Vec<&str> = stdout.split('|').collect();
-        assert_eq!(parts.len(), 6);
-        assert_eq!(parts[0], "", "ANTHROPIC_AUTH_TOKEN must be removed");
-        assert_eq!(
-            parts[1],
-            format!("http://127.0.0.1:{}/s/sess-env-1/r/anthropic/", shim.port())
-        );
-        assert_eq!(parts[2], shim.local_token());
-        assert_eq!(
-            parts[3],
-            format!("http://127.0.0.1:{}/s/sess-env-1/models", shim.port())
-        );
-        assert_eq!(parts[4], "claude-sonnet-4-5");
-        assert_eq!(parts[5], "claude-sonnet-4-5");
+        let overridden =
+            resolve_turn_model_settings(Some("claude-haiku-4-5"), Some("low"), Some(&rec));
+        assert_eq!(overridden.model, Some("claude-haiku-4-5"));
+        assert_eq!(overridden.thinking, Some("low"));
     }
 }

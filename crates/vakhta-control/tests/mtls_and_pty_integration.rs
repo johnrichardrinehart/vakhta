@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -14,7 +14,7 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
 use vakhta_control::{
     ControlPlane, ControlPlaneOptions, MtlsServerConfig, RecordingNotifier, build_router,
     serve_mtls,
@@ -33,17 +33,20 @@ impl Drop for ChildGuard {
     }
 }
 
-fn resolve_driver_bin() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("VAKHTA_DRIVER_BIN") {
+fn resolve_runner_bin() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("VAKHTA_RUNNER_BIN") {
         let pb = PathBuf::from(path);
         if pb.is_file() {
             return Some(pb);
         }
     }
-    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../driver/zig/zig-out/bin/vakhta-driver");
-    if fallback.is_file() {
-        return Some(fallback);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(target_profile_dir) = exe.parent().and_then(Path::parent) {
+            let candidate = target_profile_dir.join("vakhta-runner");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
     None
 }
@@ -66,17 +69,21 @@ fn resolve_cli_bin() -> Option<PathBuf> {
     None
 }
 
-async fn wait_for_socket(sock_path: &Path) {
-    for _ in 0..100 {
-        if UnixStream::connect(sock_path).await.is_ok() {
-            return;
+async fn wait_for_runner_online(client: &Client, base_url: &str, host_id: &str) {
+    for _ in 0..150 {
+        if let Ok(resp) = client.get(format!("{base_url}/v1/runners")).send().await {
+            if let Ok(val) = resp.json::<Value>().await {
+                if val
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|r| r["host_id"] == json!(host_id)))
+                {
+                    return;
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!(
-        "driver unix socket did not become ready at {}",
-        sock_path.display()
-    );
+    panic!("vakhta-runner '{host_id}' did not register in time");
 }
 
 struct GeneratedPki {
@@ -194,14 +201,13 @@ fn build_tls_client(ca_path: &Path, client_pair: Option<(&Path, &Path)>) -> Clie
 
 #[tokio::test]
 async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
-    let driver_bin = resolve_driver_bin()
-        .expect("vakhta-driver binary not found; build driver/zig or set VAKHTA_DRIVER_BIN");
+    let runner_bin = resolve_runner_bin()
+        .expect("vakhta-runner binary not found; build vakhta-runner or set VAKHTA_RUNNER_BIN");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let pki = generate_test_pki(dir.path());
-    let sock_path = dir.path().join("driver.sock");
 
-    // 1. Start live mTLS vakhtad server with mtls_enforced=true and driver_sock wired.
+    // 1. Start live mTLS vakhtad server with mtls_enforced=true.
     let snapshot_store = Arc::new(JsonFileSnapshotStore::new(dir.path().join("state.json")));
     let cas = Arc::new(MultiBackendCas::new(
         vec![Arc::new(MemoryObjectStore::new("mem-cas")) as Arc<dyn ObjectStore>],
@@ -210,7 +216,6 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
     let notifier = Arc::new(RecordingNotifier::new());
     let options = ControlPlaneOptions {
         mtls_enforced: true,
-        driver_sock: Some(sock_path.clone()),
         ..ControlPlaneOptions::default()
     };
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)
@@ -234,24 +239,6 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
             .expect("serve mtls");
     });
 
-    // 2. Spawn live headless vakhta-driver daemon on temporary Unix socket.
-    let mut daemon = ChildGuard(Some(
-        Command::new(&driver_bin)
-            .arg("daemon")
-            .arg("--sock")
-            .arg(&sock_path)
-            .arg("--session")
-            .arg("sess-mtls-pty")
-            .arg("--epoch")
-            .arg("1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn vakhta-driver daemon"),
-    ));
-    wait_for_socket(&sock_path).await;
-
     let anon_client = build_tls_client(&pki.ca_cert_path, None);
     let human_client = build_tls_client(
         &pki.ca_cert_path,
@@ -261,6 +248,28 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
         &pki.ca_cert_path,
         Some((&pki.guest_cert_path, &pki.guest_key_path)),
     );
+
+    // 2. Spawn live vakhta-runner over mTLS to host multi-session PTYs.
+    let mut runner = ChildGuard(Some(
+        Command::new(&runner_bin)
+            .arg("--server")
+            .arg(&base_url)
+            .arg("--tls-ca")
+            .arg(&pki.ca_cert_path)
+            .arg("--tls-cert")
+            .arg(&pki.human_cert_path)
+            .arg("--tls-key")
+            .arg(&pki.human_key_path)
+            .arg("--host-id")
+            .arg("uz801-edge-1")
+            .arg("--no-llm-proxy")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vakhta-runner daemon"),
+    ));
+    wait_for_runner_online(&human_client, &base_url, "uz801-edge-1").await;
 
     // Proof 1: /healthz returns 200 OK over TLS even without a client cert.
     let health = anon_client
@@ -417,7 +426,9 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
     let pty_open: Value = pty_open_resp.json().await.expect("decode pty/open");
 
     let sandbox_no_ptmx = pty_open["ok"] == json!(false)
-        && pty_open["error"] == json!("OpenPtmxFailed")
+        && pty_open["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("posix_openpt") || e.contains("OpenPtmxFailed"))
         && std::env::var_os("NIX_BUILD_TOP").is_some();
 
     if !sandbox_no_ptmx {
@@ -652,16 +663,8 @@ async fn mtls_spiffe_anti_spoofing_live_pty_proxy_and_cli_roundtrip() {
         );
     }
 
-    // Cleanly shut down vakhta-driver daemon and server.
-    let _ = vakhta_control::send_driver_op(&sock_path, &json!({"op": "shutdown"})).await;
-    if let Some(mut child) = daemon.0.take() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if child.try_wait().expect("poll driver exit").is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    // Cleanly shut down vakhta-runner daemon and server.
+    if let Some(mut child) = runner.0.take() {
         let _ = child.kill();
         let _ = child.wait();
     }

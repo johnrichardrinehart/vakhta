@@ -8,7 +8,6 @@ pub mod mtls;
 pub mod nixbuild;
 pub mod notifier;
 pub mod openbao;
-pub mod pty_proxy;
 pub mod restate;
 pub mod runner_pool;
 
@@ -24,8 +23,10 @@ pub use cloud::{
 };
 pub use compute::ComputeFabric;
 pub use llm_plugins::{
-    AnthropicPlugin, LlmPluginRegistry, LlmProviderPlugin, OllamaPlugin, OpenAiCodexPlugin,
-    OpenAiCompatPlugin, OpenRouterPlugin, ProviderAuthMethodSpec, ProviderPluginMetadata,
+    AnthropicPlugin, ClaudeProMaxPlugin, GeminiPlugin, LlmPluginRegistry, LlmProviderPlugin,
+    OAuthStartSpec, OAuthTokenBundle, OpenAiCodexPlugin, OpenAiPlugin, ProviderAuthMethodSpec,
+    ProviderPluginMetadata, RefuselessPlugin, extract_openai_codex_account_id,
+    parse_anthropic_oauth_input, parse_oauth_callback_input,
 };
 pub use llm_proxy::{
     DEFAULT_MODEL_REFRESH_TTL_MS, LlmBudgetReport, LlmGateway, LlmModelBudgetStatus, LlmModelSpec,
@@ -48,7 +49,6 @@ pub use openbao::{
     OpenBaoAuthLease, OpenBaoClient, OpenBaoConfig, OpenBaoError, OpenBaoHealth, SignCsrRequest,
     SignSshRequest, SignedSshCert, SignedX509Cert,
 };
-pub use pty_proxy::{PtyProxyError, send_driver_op};
 pub use restate::{
     AwakeableState, RestateAwakeableRegistry, RestateClient, RestateWireConfig, RestateWireError,
     ScheduledTimer, format_restate_delay,

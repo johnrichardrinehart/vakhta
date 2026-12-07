@@ -19,7 +19,9 @@ use vakhta_storage::pg::{
     LlmUsageAggregate, LlmUsageRecord, PgProjectionStore,
 };
 
-use crate::llm_plugins::{LlmPluginRegistry, LlmProviderPlugin, ProviderPluginMetadata};
+use crate::llm_plugins::{
+    LlmPluginRegistry, LlmProviderPlugin, OAuthStartSpec, ProviderPluginMetadata,
+};
 
 /// Default TCP/TLS connect timeout for upstream LLM requests (no overall timeout so long SSE
 /// streams are never terminated mid-turn).
@@ -221,6 +223,10 @@ pub struct PublicCredentialView {
     pub priority: i32,
     pub enabled: bool,
     pub has_secret: bool,
+    #[serde(default)]
+    pub has_refresh_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +313,18 @@ pub struct LoginProviderReq {
     pub auth_kind: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub oauth_code: Option<String>,
+    #[serde(default)]
+    pub oauth_code_verifier: Option<String>,
+    #[serde(default)]
+    pub oauth_state: Option<String>,
+    #[serde(default)]
+    pub oauth_token_url_override: Option<String>,
     #[serde(default)]
     pub openbao_kv: Option<OpenBaoKvRef>,
     #[serde(default)]
@@ -512,6 +530,7 @@ pub struct LlmGateway {
     openbao_addr: Option<String>,
     openbao_token: Option<String>,
     openbao_http: Client,
+    oauth_token_url_override: Option<String>,
 }
 
 impl fmt::Debug for LlmGateway {
@@ -572,7 +591,18 @@ impl LlmGateway {
             openbao_addr,
             openbao_token,
             openbao_http,
+            oauth_token_url_override: None,
         })
+    }
+
+    /// Override the OAuth token exchange/refresh endpoint (used by integration tests).
+    #[must_use]
+    pub fn with_oauth_token_url_override(mut self, url: impl Into<String>) -> Self {
+        let trimmed = url.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.oauth_token_url_override = Some(trimmed);
+        }
+        self
     }
 
     /// Access the registered provider plugins.
@@ -701,9 +731,52 @@ impl LlmGateway {
             if merged.secret_value.is_none() {
                 merged.secret_value = old.secret_value;
             }
+            if merged.refresh_token.is_none() {
+                merged.refresh_token = old.refresh_token;
+            }
+            if merged.expires_at_ms.is_none() {
+                merged.expires_at_ms = old.expires_at_ms;
+            }
             guard.credentials.insert(old.id, merged);
         } else {
             guard.credentials.insert(rec.id.clone(), rec.clone());
+        }
+        Ok(())
+    }
+
+    async fn db_update_credential_oauth_tokens(
+        &self,
+        cred_id: &str,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at_ms: u64,
+        updated_at_ms: u64,
+    ) -> Result<(), LlmProxyError> {
+        if let Some(ref pg) = self.pg {
+            return pg
+                .update_llm_credential_oauth_tokens(
+                    cred_id,
+                    access_token,
+                    refresh_token,
+                    expires_at_ms,
+                    updated_at_ms,
+                )
+                .await
+                .map_err(|e| LlmProxyError::Storage(e.to_string()));
+        }
+        if let Some(cred) = self
+            .memory
+            .write()
+            .expect("llm store poisoned")
+            .credentials
+            .get_mut(cred_id)
+        {
+            cred.secret_value = Some(access_token.to_string());
+            cred.refresh_token = Some(refresh_token.to_string());
+            cred.expires_at_ms = Some(expires_at_ms);
+            cred.cooldown_until_ms = 0;
+            cred.last_error = None;
+            cred.updated_at_ms = updated_at_ms;
         }
         Ok(())
     }
@@ -1064,6 +1137,43 @@ impl LlmGateway {
             .map(str::to_string))
     }
 
+    /// Resolve a credential secret, automatically refreshing expired OAuth access tokens via
+    /// the owning provider plugin and persisting the rotated tokens to PostgreSQL.
+    async fn resolve_active_credential_secret(
+        &self,
+        plugin: &dyn LlmProviderPlugin,
+        cred: &LlmCredentialRecord,
+    ) -> Result<Option<String>, LlmProxyError> {
+        const REFRESH_LEAD_MS: u64 = 60_000;
+        let now = now_ms();
+        if cred.auth_kind == "oauth" && cred.openbao_mount.is_none() {
+            if let Some(ref refresh_tok) = cred.refresh_token {
+                let needs_refresh = cred
+                    .expires_at_ms
+                    .is_some_and(|exp| now.saturating_add(REFRESH_LEAD_MS) >= exp);
+                if needs_refresh {
+                    let refreshed = plugin
+                        .refresh_oauth_token(
+                            &self.http,
+                            refresh_tok,
+                            self.oauth_token_url_override.as_deref(),
+                        )
+                        .await?;
+                    self.db_update_credential_oauth_tokens(
+                        &cred.id,
+                        &refreshed.access_token,
+                        &refreshed.refresh_token,
+                        refreshed.expires_at_ms,
+                        now_ms(),
+                    )
+                    .await?;
+                    return Ok(Some(refreshed.access_token));
+                }
+            }
+        }
+        self.resolve_credential_secret(cred).await
+    }
+
     async fn fetch_openbao_kv_secret(
         &self,
         route_name: &str,
@@ -1149,6 +1259,27 @@ impl LlmGateway {
         })
     }
 
+    /// Generate a stateless PKCE browser authorization URL for a provider's OAuth setup flow.
+    pub async fn start_oauth(
+        &self,
+        name: &str,
+        plugin_kind: Option<&str>,
+    ) -> Result<OAuthStartSpec, LlmProxyError> {
+        validate_route_name(name)?;
+        let existing = self.db_get_provider(name).await?;
+        let resolved_kind = plugin_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|p| p.plugin_kind.clone()))
+            .unwrap_or_else(|| name.to_string());
+        let plugin = self
+            .plugins
+            .get(&resolved_kind)
+            .ok_or(LlmProxyError::UnknownPlugin(resolved_kind))?;
+        plugin.start_oauth()
+    }
+
     /// Log into a provider (or add an additional overflow/fallback credential account) and
     /// dynamically discover available models from the upstream provider plugin.
     pub async fn login_provider(
@@ -1208,13 +1339,66 @@ impl LlmGateway {
                 ))
             })?;
 
-        let secret_trimmed = req
+        let oauth_code = req
+            .oauth_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let oauth_verifier = req
+            .oauth_code_verifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut secret_trimmed = req
             .secret
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if method_spec.requires_secret && secret_trimmed.is_none() && req.openbao_kv.is_none() {
+        let mut refresh_token = req
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut expires_at_ms = req.expires_at_ms;
+
+        if method_spec.flow == "oauth_pkce" {
+            if let Some(ref code_input) = oauth_code {
+                let verifier = oauth_verifier.as_deref().ok_or_else(|| {
+                    LlmProxyError::InvalidRouteConfig(
+                        "OAuth login requires 'oauth_code_verifier' paired with 'oauth_code'"
+                            .into(),
+                    )
+                })?;
+                let token_url_override = req
+                    .oauth_token_url_override
+                    .as_deref()
+                    .or(self.oauth_token_url_override.as_deref());
+                let bundle = plugin
+                    .exchange_oauth_code(
+                        &self.http,
+                        code_input,
+                        verifier,
+                        req.oauth_state.as_deref(),
+                        token_url_override,
+                    )
+                    .await?;
+                secret_trimmed = Some(bundle.access_token);
+                refresh_token = Some(bundle.refresh_token);
+                expires_at_ms = Some(bundle.expires_at_ms);
+            } else if secret_trimmed.is_none() && req.openbao_kv.is_none() {
+                return Err(LlmProxyError::InvalidRouteConfig(format!(
+                    "provider '{name}' auth_kind '{auth_kind}' requires an OAuth code exchange (call /v1/llm/providers/{name}/oauth/start first)"
+                )));
+            }
+        } else if method_spec.requires_secret
+            && secret_trimmed.is_none()
+            && req.openbao_kv.is_none()
+        {
             return Err(LlmProxyError::InvalidRouteConfig(format!(
                 "provider '{name}' auth_kind '{auth_kind}' requires either 'secret' or 'openbao_kv'"
             )));
@@ -1241,6 +1425,32 @@ impl LlmGateway {
             .unwrap_or_default();
         for (k, v) in req.provider_extra_headers {
             provider_headers.insert(k, v);
+        }
+
+        // Validate credential upstream BEFORE persisting anything when live probing is enabled
+        // (for example Refuseless validates API keys against free GET /v1/credits).
+        if req.discover_models.unwrap_or(true) {
+            let validation_secret = if let Some(ref bao) = req.openbao_kv {
+                Some(
+                    self.fetch_openbao_kv_secret(name, &bao.mount, &bao.path, &bao.field)
+                        .await?,
+                )
+            } else {
+                secret_trimmed.clone()
+            };
+            let mut merged_headers = provider_headers.clone();
+            for (k, v) in &req.extra_headers {
+                merged_headers.insert(k.clone(), v.clone());
+            }
+            plugin
+                .validate_credential(
+                    &self.http,
+                    &upstream_base_url,
+                    &auth_kind,
+                    validation_secret.as_deref(),
+                    &merged_headers,
+                )
+                .await?;
         }
 
         let provider_rec = LlmProviderRecord {
@@ -1302,6 +1512,8 @@ impl LlmGateway {
             priority,
             enabled: true,
             secret_value: secret_trimmed,
+            refresh_token,
+            expires_at_ms,
             openbao_mount: req.openbao_kv.as_ref().map(|r| r.mount.clone()),
             openbao_path: req.openbao_kv.as_ref().map(|r| r.path.clone()),
             openbao_field: req.openbao_kv.as_ref().map(|r| r.field.clone()),
@@ -1543,7 +1755,9 @@ impl LlmGateway {
 
         let active_cred = bundle.credentials.iter().find(|c| c.enabled);
         let (auth_kind, secret, mut extra_headers) = if let Some(cred) = active_cred {
-            let secret = self.resolve_credential_secret(cred).await?;
+            let secret = self
+                .resolve_active_credential_secret(bundle.plugin.as_ref(), cred)
+                .await?;
             let mut headers = bundle.record.extra_headers.clone();
             for (k, v) in &cred.extra_headers {
                 headers.insert(k.clone(), v.clone());
@@ -2366,7 +2580,10 @@ impl LlmGateway {
             let mut outbound = base_headers.clone();
             let used_cred_id = if let Some(ref cred) = cred_opt {
                 apply_header_map(&mut outbound, &cred.extra_headers)?;
-                let secret = match self.resolve_credential_secret(cred).await {
+                let secret = match self
+                    .resolve_active_credential_secret(bundle.plugin.as_ref(), cred)
+                    .await
+                {
                     Ok(s) => s,
                     Err(err) => {
                         let attempt_now = now_ms();
@@ -2674,6 +2891,11 @@ fn build_credential_view(
         priority: cred.priority,
         enabled: cred.enabled,
         has_secret,
+        has_refresh_token: cred
+            .refresh_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        expires_at_ms: cred.expires_at_ms,
         secret_hint: mask_secret(cred.secret_value.as_deref()),
         openbao_ref,
         budget_usd: cred.budget_usd,
@@ -2851,6 +3073,9 @@ impl StreamUsageAccumulator {
         if let Some(top_usage) = val.get("usage") {
             self.ingest_usage_object(top_usage);
         }
+        if let Some(gemini_usage) = val.get("usageMetadata") {
+            self.ingest_usage_object(gemini_usage);
+        }
     }
 
     fn ingest_usage_object(&mut self, usage: &Value) {
@@ -2858,6 +3083,7 @@ impl StreamUsageAccumulator {
             .get("input_tokens")
             .and_then(Value::as_u64)
             .or_else(|| usage.get("prompt_tokens").and_then(Value::as_u64))
+            .or_else(|| usage.get("promptTokenCount").and_then(Value::as_u64))
         {
             self.input_tokens = self.input_tokens.max(inp);
         }
@@ -2865,12 +3091,14 @@ impl StreamUsageAccumulator {
             .get("output_tokens")
             .and_then(Value::as_u64)
             .or_else(|| usage.get("completion_tokens").and_then(Value::as_u64))
+            .or_else(|| usage.get("candidatesTokenCount").and_then(Value::as_u64))
         {
             self.output_tokens = self.output_tokens.max(out);
         }
         if let Some(cache) = usage
             .get("cache_read_input_tokens")
             .and_then(Value::as_u64)
+            .or_else(|| usage.get("cachedContentTokenCount").and_then(Value::as_u64))
             .or_else(|| {
                 usage
                     .get("prompt_tokens_details")
@@ -3092,15 +3320,19 @@ mod tests {
         let gw = LlmGateway::new(None, None, None).expect("gateway");
         let catalog = gw.list_providers_catalog().await.expect("catalog");
         assert!(catalog.plugins.iter().any(|p| p.kind == "anthropic"));
-        assert!(catalog.plugins.iter().any(|p| p.kind == "openrouter"));
+        assert!(catalog.plugins.iter().any(|p| p.kind == "claude-pro-max"));
+        assert!(catalog.plugins.iter().any(|p| p.kind == "gemini"));
+        assert!(catalog.plugins.iter().any(|p| p.kind == "openai"));
         assert!(catalog.plugins.iter().any(|p| p.kind == "openai-codex"));
-        assert!(catalog.plugins.iter().any(|p| p.kind == "ollama"));
+        assert!(catalog.plugins.iter().any(|p| p.kind == "refuseless"));
+        assert_eq!(catalog.plugins.len(), 6);
         assert!(catalog.providers.is_empty());
 
         let login = gw
             .login_provider(
                 "anthropic",
                 LoginProviderReq {
+                    auth_kind: Some("api_key".to_string()),
                     secret: Some("sk-ant-secret-9999".to_string()),
                     discover_models: Some(false),
                     ..LoginProviderReq::default()

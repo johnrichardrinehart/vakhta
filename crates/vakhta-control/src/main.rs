@@ -209,10 +209,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
     }
 
-    if let Some(driver_sock) = non_empty_env("VAKHTA_DRIVER_SOCK") {
-        options.driver_sock = Some(PathBuf::from(driver_sock));
-    }
-
     if let Ok(flag) = env::var("VAKHTA_REQUIRE_SPIFFE_AUTH") {
         options.require_spiffe_auth = matches!(flag.as_str(), "1" | "true" | "TRUE");
     }

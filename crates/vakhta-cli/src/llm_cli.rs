@@ -1,19 +1,23 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{Value, json};
-
-use crate::llm_shim::{
-    format_llm_budgets_styled, format_llm_routes_styled, parse_budget_report_value,
-    parse_public_routes_value,
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use vakhta_client::{
+    CliError, VakhtaClient, format_llm_budgets_styled, format_llm_routes_styled,
+    parse_budget_report_value, parse_public_routes_value, send_json_request_with_headers,
 };
-use crate::{CliError, VakhtaClient, send_json_request_with_headers, use_color};
+
+use crate::use_color;
 
 #[derive(Debug, Args)]
 pub(crate) struct LoginArgs {
-    /// Provider route name (for example `anthropic`, `openrouter`, `openai-codex`, `ollama`).
+    /// Provider route name (for example `claude-pro-max`, `anthropic`, `openai-codex`, `openai`, `gemini`, `refuseless`).
     pub(crate) provider: Option<String>,
 
     /// Provider plugin kind when using a custom route name (defaults to `provider`).
@@ -24,9 +28,25 @@ pub(crate) struct LoginArgs {
     #[arg(long)]
     pub(crate) label: Option<String>,
 
-    /// Authentication method ID supported by the provider plugin (`api_key`, `bearer_token`, `none`).
+    /// Authentication method ID supported by the provider plugin (`oauth`, `api_key`).
     #[arg(long)]
     pub(crate) auth_kind: Option<String>,
+
+    /// OAuth redirect URL, `code#state`, or authorization code for non-interactive OAuth PKCE login.
+    #[arg(long)]
+    pub(crate) oauth_code: Option<String>,
+
+    /// PKCE code verifier paired with `--oauth-code` (from `/v1/llm/providers/{name}/oauth/start`).
+    #[arg(long)]
+    pub(crate) oauth_verifier: Option<String>,
+
+    /// OAuth state token paired with `--oauth-code` (from `/v1/llm/providers/{name}/oauth/start`).
+    #[arg(long)]
+    pub(crate) oauth_state: Option<String>,
+
+    /// Do not automatically open the system browser during OAuth PKCE login.
+    #[arg(long)]
+    pub(crate) no_browser: bool,
 
     /// Read credential secret from standard input (avoids shell history exposure).
     #[arg(long)]
@@ -89,7 +109,7 @@ pub(crate) enum LlmCommands {
         json: bool,
     },
     /// Log into a provider or add an overflow/fallback credential account.
-    Login(LoginArgs),
+    Login(Box<LoginArgs>),
     /// List credential accounts, priority, cooldown state, and spend for a provider.
     Credentials {
         provider: String,
@@ -240,6 +260,116 @@ pub(crate) fn parse_model_selection_input(raw: &str, available_ids: &[String]) -
     out
 }
 
+fn extract_localhost_callback_port(redirect_uri: &str) -> Option<u16> {
+    let rest = redirect_uri
+        .strip_prefix("http://localhost:")
+        .or_else(|| redirect_uri.strip_prefix("http://127.0.0.1:"))?;
+    let port_str = rest.split('/').next()?;
+    port_str.parse::<u16>().ok()
+}
+
+fn try_open_browser(url: &str) -> bool {
+    let has_gui =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    let is_ssh =
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+    if !has_gui || is_ssh {
+        return false;
+    }
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+async fn accept_oauth_callback(listener: TcpListener, redirect_uri: String) -> Option<String> {
+    let base = redirect_uri
+        .split('?')
+        .next()
+        .unwrap_or(&redirect_uri)
+        .to_string();
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return None;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = stream.read(&mut buf).await else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_text.lines().next().unwrap_or("");
+        let target = first_line.split_whitespace().nth(1).unwrap_or("");
+        if let Some((_, query)) = target.split_once('?') {
+            if query.split('&').any(|kv| kv.starts_with("code=")) {
+                let html = "<!doctype html><html><body><h2>Authenticated with Vakhta</h2><p>You can close this tab and return to your terminal.</p></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return Some(format!("{base}?{query}"));
+            }
+        }
+        let not_found =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+        let _ = stream.write_all(not_found.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+}
+
+fn spawn_cancellable_stdin_line(
+    cancel: Arc<AtomicBool>,
+) -> (
+    tokio::sync::oneshot::Receiver<Result<String, io::Error>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = std::thread::spawn(move || {
+        let fd = io::stdin().as_raw_fd();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = tx.send(Err(err));
+                return;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut buf = String::new();
+            let res = io::stdin()
+                .lock()
+                .read_line(&mut buf)
+                .map(|_| buf.trim().to_string());
+            let _ = tx.send(res);
+            return;
+        }
+    });
+    (rx, handle)
+}
+
 pub(crate) async fn run_login(
     client: &VakhtaClient,
     args: LoginArgs,
@@ -338,6 +468,9 @@ pub(crate) async fn run_login(
     let requires_secret = selected_method
         .and_then(|m| m["requires_secret"].as_bool())
         .unwrap_or(auth_kind != "none");
+    let auth_flow = selected_method
+        .and_then(|m| m["flow"].as_str())
+        .unwrap_or(if requires_secret { "secret" } else { "none" });
 
     let openbao_kv = args
         .openbao_kv
@@ -345,8 +478,111 @@ pub(crate) async fn run_login(
         .map(parse_openbao_ref)
         .transpose()?;
 
-    let secret = if openbao_kv.is_some() || !requires_secret {
-        None
+    let mut oauth_code: Option<String> = None;
+    let mut oauth_verifier: Option<String> = None;
+    let mut oauth_state: Option<String> = None;
+    let mut secret: Option<String> = None;
+
+    if auth_flow == "oauth_pkce" && openbao_kv.is_none() && !args.api_key_stdin {
+        if let Some(ref explicit_code) = args.oauth_code {
+            let verifier = args.oauth_verifier.clone().ok_or_else(|| {
+                CliError::InvalidArg(
+                    "--oauth-verifier is required when passing --oauth-code".into(),
+                )
+            })?;
+            oauth_code = Some(explicit_code.trim().to_string());
+            oauth_verifier = Some(verifier.trim().to_string());
+            oauth_state = args.oauth_state.as_deref().map(|s| s.trim().to_string());
+        } else if interactive {
+            let start = send_json_request_with_headers(
+                client,
+                Method::POST,
+                &format!("/v1/llm/providers/{provider_name}/oauth/start"),
+                Some(json!({ "plugin_kind": plugin_kind })),
+                auth_headers,
+            )
+            .await?;
+            let authorize_url = start["authorize_url"]
+                .as_str()
+                .ok_or_else(|| CliError::InvalidArg("server returned no authorize_url".into()))?;
+            let redirect_uri = start["redirect_uri"]
+                .as_str()
+                .unwrap_or("http://localhost:53692/callback")
+                .to_string();
+            let code_verifier = start["code_verifier"]
+                .as_str()
+                .ok_or_else(|| CliError::InvalidArg("server returned no code_verifier".into()))?
+                .to_string();
+            let state = start["state"]
+                .as_str()
+                .unwrap_or(&code_verifier)
+                .to_string();
+            let prompt_msg = start["prompt"]
+                .as_str()
+                .unwrap_or("Paste the redirect URL or code#state");
+
+            let listener = match extract_localhost_callback_port(&redirect_uri) {
+                Some(port) => TcpListener::bind(("127.0.0.1", port)).await.ok(),
+                None => None,
+            };
+
+            let opened_browser = !args.no_browser && try_open_browser(authorize_url);
+            if opened_browser {
+                eprintln!("\nOpened browser for {provider_name}. If it did not open, visit:\n");
+            } else {
+                eprintln!("\nOpen this URL in your browser to authorize {provider_name}:\n");
+            }
+            eprintln!("  {authorize_url}\n");
+            if listener.is_some() {
+                eprintln!(
+                    "Waiting for automatic browser callback on {redirect_uri} (or paste below)..."
+                );
+            }
+            eprint!("{prompt_msg}: ");
+            io::stderr().flush()?;
+
+            let captured = if let Some(tcp_listener) = listener {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (stdin_rx, stdin_handle) = spawn_cancellable_stdin_line(Arc::clone(&cancel));
+                let val = tokio::select! {
+                    cb = accept_oauth_callback(tcp_listener, redirect_uri.clone()) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = stdin_handle.join();
+                        }).await;
+                        eprintln!("\nReceived OAuth callback from browser.");
+                        cb.ok_or_else(|| CliError::InvalidArg("OAuth localhost callback closed before receiving code".into()))?
+                    }
+                    line = stdin_rx => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = stdin_handle.join();
+                        }).await;
+                        line.map_err(|_| CliError::InvalidArg("stdin closed during OAuth login".into()))??
+                    }
+                };
+                val
+            } else {
+                let mut buf = String::new();
+                io::stdin().lock().read_line(&mut buf)?;
+                buf.trim().to_string()
+            };
+
+            if captured.trim().is_empty() {
+                return Err(CliError::InvalidArg(
+                    "OAuth authorization code cannot be empty".into(),
+                ));
+            }
+            oauth_code = Some(captured.trim().to_string());
+            oauth_verifier = Some(code_verifier);
+            oauth_state = Some(state);
+        } else {
+            return Err(CliError::InvalidArg(
+                "OAuth PKCE login requires an interactive TTY or --oauth-code + --oauth-verifier"
+                    .into(),
+            ));
+        }
+    } else if openbao_kv.is_some() || !requires_secret {
+        secret = None;
     } else if args.api_key_stdin {
         let mut raw = String::new();
         io::stdin().read_to_string(&mut raw)?;
@@ -356,7 +592,7 @@ pub(crate) async fn run_login(
                 "stdin contained no credential secret".into(),
             ));
         }
-        Some(trimmed)
+        secret = Some(trimmed);
     } else if interactive {
         let hint = selected_method
             .and_then(|m| m["prompt_hint"].as_str())
@@ -367,29 +603,15 @@ pub(crate) async fn run_login(
                 "credential secret cannot be empty".into(),
             ));
         }
-        Some(val)
+        secret = Some(val);
     } else {
         return Err(CliError::InvalidArg(
             "secret required: pass --api-key-stdin, --openbao-kv, or run interactively on a TTY"
                 .into(),
         ));
-    };
+    }
 
-    let upstream_base_url = if let Some(ref u) = args.base_url {
-        Some(u.clone())
-    } else if interactive && matches!(plugin_kind.as_str(), "ollama" | "openai-compat") {
-        let default_url = plugin_meta
-            .and_then(|p| p["default_base_url"].as_str())
-            .unwrap_or("http://127.0.0.1:11434");
-        let entered = prompt_line(&format!("Upstream base URL [{default_url}]: "))?;
-        if entered.is_empty() {
-            None
-        } else {
-            Some(entered)
-        }
-    } else {
-        None
-    };
+    let upstream_base_url = args.base_url.clone();
 
     let mut body = serde_json::Map::new();
     body.insert("plugin_kind".to_string(), json!(plugin_kind));
@@ -403,6 +625,15 @@ pub(crate) async fn run_login(
     }
     if let Some(ref sec) = secret {
         body.insert("secret".to_string(), json!(sec));
+    }
+    if let Some(ref code) = oauth_code {
+        body.insert("oauth_code".to_string(), json!(code));
+    }
+    if let Some(ref verifier) = oauth_verifier {
+        body.insert("oauth_code_verifier".to_string(), json!(verifier));
+    }
+    if let Some(ref state) = oauth_state {
+        body.insert("oauth_state".to_string(), json!(state));
     }
     if let Some(ref bao) = openbao_kv {
         body.insert("openbao_kv".to_string(), bao.clone());
@@ -562,7 +793,7 @@ pub(crate) async fn run_llm_command(
                 }
             }
         }
-        LlmCommands::Login(args) => run_login(client, args, auth_headers).await?,
+        LlmCommands::Login(args) => run_login(client, *args, auth_headers).await?,
         LlmCommands::Credentials {
             provider,
             json: as_json,
@@ -592,12 +823,17 @@ pub(crate) async fn run_llm_command(
                         } else {
                             "ready"
                         };
+                        let auth_label = if c["has_refresh_token"].as_bool().unwrap_or(false) {
+                            format!("{}+refresh", c["auth_kind"].as_str().unwrap_or("?"))
+                        } else {
+                            c["auth_kind"].as_str().unwrap_or("?").to_string()
+                        };
                         println!(
                             "  ● {:<14} id={}  prio={}  auth={}  secret={}  spent=${:.4}  req={}  [{}]",
                             c["label"].as_str().unwrap_or("?"),
                             c["id"].as_str().unwrap_or("?"),
                             c["priority"].as_i64().unwrap_or(0),
-                            c["auth_kind"].as_str().unwrap_or("?"),
+                            auth_label,
                             c["secret_hint"].as_str().unwrap_or("none"),
                             c["spent_usd"].as_f64().unwrap_or(0.0),
                             c["requests"].as_u64().unwrap_or(0),

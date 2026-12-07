@@ -17,26 +17,66 @@
           ../../crates
         ];
       };
-      nativeZigTarget = if system == "aarch64-linux" then "aarch64-linux-musl" else "x86_64-linux-musl";
-      nativeZigCpu = if system == "aarch64-linux" then "cortex_a53+crc-crypto" else null;
+
+      mkSingleBinary =
+        {
+          pname,
+          cargoPackage,
+          binName,
+          description,
+        }:
+        pkgs.rustPlatform.buildRustPackage {
+          inherit pname;
+          version = "0.1.0";
+          src = workspaceSrc;
+          cargoLock.lockFile = ../../Cargo.lock;
+          cargoBuildFlags = [
+            "-p"
+            cargoPackage
+            "--bin"
+            binName
+          ];
+          nativeBuildInputs = [
+            pkgs.pkg-config
+          ];
+          buildInputs = [
+            pkgs.aws-lc
+          ];
+          doCheck = false;
+          meta = {
+            inherit description;
+            mainProgram = binName;
+          };
+        };
     in
     {
       packages = {
-        vakhta-driver = import ./driver.nix {
-          inherit pkgs;
-          zigTarget = nativeZigTarget;
-          zigCpu = nativeZigCpu;
-          runUnitTests = true;
-          checkAarch64Isa = system == "aarch64-linux";
+        vakhta-cli = mkSingleBinary {
+          pname = "vakhta-cli";
+          cargoPackage = "vakhta-cli";
+          binName = "vakhta";
+          description = "Local operator controller CLI for the vakhta control plane";
         };
 
-        vakhta-driver-uz801 = import ./driver.nix {
-          inherit pkgs;
-          pname = "vakhta-driver-uz801";
-          zigTarget = "aarch64-linux-musl";
-          zigCpu = "cortex_a53+crc-crypto";
-          runUnitTests = false;
-          checkAarch64Isa = true;
+        vakhta-runner = mkSingleBinary {
+          pname = "vakhta-runner";
+          cargoPackage = "vakhta-runner";
+          binName = "vakhta-runner";
+          description = "Host execution runner daemon with loopback LLM shim and multi-session PTY manager";
+        };
+
+        vakhtad = mkSingleBinary {
+          pname = "vakhtad";
+          cargoPackage = "vakhta-control";
+          binName = "vakhtad";
+          description = "Vakhta durable agentic workload control-plane daemon";
+        };
+
+        vakhta-relay = mkSingleBinary {
+          pname = "vakhta-relay";
+          cargoPackage = "vakhta-relay";
+          binName = "vakhta-relay";
+          description = "Blind WebSocket-to-UDP edge relay for vakhta";
         };
 
         vakhta = pkgs.rustPlatform.buildRustPackage {
@@ -53,24 +93,22 @@
           nativeCheckInputs = [
             pgWithVector
             pkgs.openbao
-            config.packages.vakhta-driver
           ];
-          VAKHTA_DRIVER_BIN = "${config.packages.vakhta-driver}/bin/vakhta-driver";
           doCheck = true;
           meta = {
-            description = "Control plane, CRDT memory, capability broker, and CLI for vakhta";
+            description = "Full vakhta Rust workspace (vakhta, vakhtad, vakhta-runner, vakhta-relay)";
             mainProgram = "vakhta";
           };
         };
 
-        default = config.packages.vakhta;
+        default = config.packages.vakhta-cli;
       }
       // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
         vakhta-vm = import ../vm {
           inherit (inputs) nixpkgs;
           inherit pkgs system;
-          vakhtaPkg = config.packages.vakhta;
-          vakhtaDriverPkg = config.packages.vakhta-driver;
+          vakhtadPkg = config.packages.vakhtad;
+          vakhtaRelayPkg = config.packages.vakhta-relay;
           vakhtaModule = import ../modules/vakhta.nix;
         };
       };

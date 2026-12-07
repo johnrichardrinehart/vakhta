@@ -172,16 +172,17 @@ let
 in
 {
   options.services.vakhta = {
-    enable = lib.mkEnableOption "vakhta control plane, relay, and edge driver stack";
+    enable = lib.mkEnableOption "vakhta control plane and relay stack";
 
     package = lib.mkOption {
       type = lib.types.package;
-      description = "Package providing vakhtad, vakhta, and vakhta-relay binaries.";
+      description = "Package providing the vakhtad control-plane daemon binary.";
     };
 
-    driverPackage = lib.mkOption {
+    relayPackage = lib.mkOption {
       type = lib.types.package;
-      description = "Package providing the headless static Zig vakhta-driver binary.";
+      default = cfg.package;
+      description = "Package providing the vakhta-relay edge relay binary.";
     };
 
     bindAddress = lib.mkOption {
@@ -312,20 +313,6 @@ in
       };
     };
 
-    driver = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Run local headless Zig vakhta-driver daemon on /run/vakhta/driver.sock.";
-      };
-
-      socketPath = lib.mkOption {
-        type = lib.types.str;
-        default = "/run/vakhta/driver.sock";
-        description = "Unix domain socket path exposed by vakhta-driver.";
-      };
-    };
-
     clientPkiExportDir = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -344,7 +331,7 @@ in
 
     environment.systemPackages = [
       cfg.package
-      cfg.driverPackage
+      cfg.relayPackage
       pkgs.openbao
       pgWithVector
     ];
@@ -434,38 +421,6 @@ in
       };
     };
 
-    systemd.services.vakhta-driver = lib.mkIf cfg.driver.enable {
-      description = "Vakhta headless static Zig 0.16 edge driver";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
-      path = [
-        pkgs.coreutils
-        pkgs.bashInteractive
-        pkgs.gnugrep
-        pkgs.findutils
-        pkgs.curl
-        pkgs.jq
-        pkgs.inetutils
-        cfg.package
-        pgWithVector
-        "/run/current-system/sw"
-      ];
-      environment = {
-        SHELL = "${pkgs.bashInteractive}/bin/bash";
-      };
-      serviceConfig = {
-        Type = "simple";
-        User = "vakhta";
-        Group = "vakhta";
-        RuntimeDirectory = "vakhta";
-        RuntimeDirectoryMode = "0750";
-        RuntimeDirectoryPreserve = "yes";
-        ExecStart = "${cfg.driverPackage}/bin/vakhta-driver daemon --sock ${cfg.driver.socketPath} --session vm-local --epoch 1 --session-log /run/vakhta/driver-deltas.jsonl";
-        Restart = "on-failure";
-        RestartSec = "1s";
-      };
-    };
-
     systemd.services.vakhta-relay = lib.mkIf cfg.relay.enable {
       description = "Vakhta blind WebSocket-to-UDP edge relay and tabnet portal";
       wantedBy = [ "multi-user.target" ];
@@ -484,7 +439,7 @@ in
             ${pkgs.openssl}/bin/openssl rand -hex 24 > /run/vakhta/relay-invite.secret
           fi
           invite="$(tr -d '\r\n' < /run/vakhta/relay-invite.secret)"
-          exec ${cfg.package}/bin/vakhta-relay serve \
+          exec ${cfg.relayPackage}/bin/vakhta-relay serve \
             --listen "${cfg.relay.listenAddress}" \
             --invite-secret "$invite" \
             ${lib.concatMapStringsSep " " (p: "--allow-peer ${lib.escapeShellArg p}") cfg.relay.allowPeers}
@@ -505,8 +460,7 @@ in
         "vakhta-pg-init.service"
       ]
       ++ lib.optionals cfg.openbao.enable [ "vakhta-bootstrap-pki.service" ]
-      ++ lib.optionals cfg.ntfy.enable [ "ntfy-sh.service" ]
-      ++ lib.optionals cfg.driver.enable [ "vakhta-driver.service" ];
+      ++ lib.optionals cfg.ntfy.enable [ "ntfy-sh.service" ];
       requires =
         lib.optionals cfg.postgres.enable [
           "postgresql.service"
@@ -527,9 +481,6 @@ in
       }
       // lib.optionalAttrs cfg.ntfy.enable {
         VAKHTA_NTFY_URL = "http://127.0.0.1:8445/${cfg.ntfy.topic}";
-      }
-      // lib.optionalAttrs cfg.driver.enable {
-        VAKHTA_DRIVER_SOCK = cfg.driver.socketPath;
       }
       // lib.optionalAttrs cfg.mtls.enable {
         VAKHTA_TLS_CERT_FILE = cfg.mtls.certFile;

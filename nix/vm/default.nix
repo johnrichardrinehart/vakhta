@@ -2,8 +2,8 @@
   nixpkgs,
   pkgs,
   system,
-  vakhtaPkg,
-  vakhtaDriverPkg,
+  vakhtadPkg,
+  vakhtaRelayPkg,
   vakhtaModule,
 }:
 let
@@ -34,12 +34,9 @@ let
 
           services.vakhta = {
             enable = true;
-            package = vakhtaPkg;
-            driverPackage = vakhtaDriverPkg;
+            package = vakhtadPkg;
+            relayPackage = vakhtaRelayPkg;
             bindAddress = "0.0.0.0:8443";
-            # Strict control-plane/data-plane separation: never run a local
-            # vakhta-driver or accept workload sessions inside vakhta-vm.
-            driver.enable = false;
             # NixOS qemu-vm.nix mounts host $SHARED_DIR via virtiofs at /tmp/shared.
             clientPkiExportDir = "/tmp/shared";
             environmentFile = "/run/vakhta/vakhtad.env";

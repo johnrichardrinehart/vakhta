@@ -3,8 +3,10 @@ resolver = "2"
 members = [
   "crates/vakhta-core",
   "crates/vakhta-storage",
+  "crates/vakhta-client",
   "crates/vakhta-control",
   "crates/vakhta-cli",
+  "crates/vakhta-runner",
   "crates/vakhta-relay",
 ]
 

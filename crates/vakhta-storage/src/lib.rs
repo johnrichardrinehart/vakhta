@@ -16,11 +16,15 @@ pub const MIGRATION_003_LLM_BUDGETS: &str = include_str!("../migrations/003_llm_
 pub const MIGRATION_004_LLM_DYNAMIC_CONFIG: &str =
     include_str!("../migrations/004_llm_dynamic_config.sql");
 
+/// OAuth refresh token and expiry columns on `llm_provider_credentials`.
+pub const MIGRATION_005_LLM_OAUTH_TOKENS: &str =
+    include_str!("../migrations/005_llm_oauth_tokens.sql");
+
 #[cfg(test)]
 mod tests {
     use super::{
         MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
-        MIGRATION_004_LLM_DYNAMIC_CONFIG,
+        MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
     };
 
     #[test]
@@ -66,5 +70,6 @@ mod tests {
             MIGRATION_004_LLM_DYNAMIC_CONFIG
                 .contains("CREATE TABLE IF NOT EXISTS llm_provider_models")
         );
+        assert!(MIGRATION_005_LLM_OAUTH_TOKENS.contains("refresh_token"));
     }
 }

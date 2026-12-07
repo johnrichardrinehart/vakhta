@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -56,6 +55,7 @@ use crate::cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 use crate::compute::ComputeFabric;
+use crate::llm_plugins::OAuthStartSpec;
 use crate::llm_proxy::{
     LlmBudgetReport, LlmGateway, LlmProvidersCatalog, LlmProxyError, LoginProviderReq,
     LoginProviderResp, ProviderSummaryView, PublicCredentialView, PublicLlmRouteView,
@@ -70,7 +70,6 @@ use crate::notifier::{
 use crate::openbao::{
     OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
 };
-use crate::pty_proxy::{PtyProxyError, send_driver_op};
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
 
@@ -87,8 +86,6 @@ pub struct ControlPlaneOptions {
     /// When true, all `/v1/*` routes require a verified mTLS client certificate SPIFFE URI SAN
     /// and `X-SPIFFE-ID` request headers are completely ignored.
     pub mtls_enforced: bool,
-    /// Optional Unix socket path for the headless `vakhta-driver` daemon used by PTY proxy routes.
-    pub driver_sock: Option<PathBuf>,
     /// Optional OpenAI-compatible HTTP classifier configuration.
     pub llm_classifier: Option<LlmClassifierConfig>,
     /// Allowlist, flag filter, and budget policy for the `nixbuild.net` capability provider.
@@ -115,7 +112,6 @@ impl fmt::Debug for ControlPlaneOptions {
             )
             .field("require_spiffe_auth", &self.require_spiffe_auth)
             .field("mtls_enforced", &self.mtls_enforced)
-            .field("driver_sock", &self.driver_sock)
             .field("llm_classifier", &self.llm_classifier)
             .field("nixbuild_policy", &self.nixbuild_policy)
             .field("tiered_notifier", &self.tiered_notifier.is_some())
@@ -141,7 +137,6 @@ pub struct ControlPlane {
     openbao_ephemeral_token: Option<String>,
     require_spiffe_auth: bool,
     mtls_enforced: bool,
-    driver_sock: Option<PathBuf>,
     classifier: EventDrivenClassifier,
     nixbuild_policy: NixBuildPolicy,
     runner_pool: Arc<RunnerPool>,
@@ -239,7 +234,6 @@ impl ControlPlane {
             openbao_ephemeral_token: options.openbao_ephemeral_token,
             require_spiffe_auth: options.require_spiffe_auth,
             mtls_enforced: options.mtls_enforced,
-            driver_sock: options.driver_sock,
             classifier,
             nixbuild_policy: options.nixbuild_policy,
             runner_pool: Arc::new(RunnerPool::new()),
@@ -260,11 +254,6 @@ impl ControlPlane {
     #[must_use]
     pub fn mtls_enforced(&self) -> bool {
         self.mtls_enforced
-    }
-
-    #[must_use]
-    pub fn driver_sock(&self) -> Option<&std::path::Path> {
-        self.driver_sock.as_deref()
     }
 
     #[must_use]
@@ -623,6 +612,10 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
         .route("/v1/llm/providers", get(list_llm_providers))
         .route("/v1/llm/providers/{name}", delete(delete_llm_provider))
+        .route(
+            "/v1/llm/providers/{name}/oauth/start",
+            post(start_llm_provider_oauth),
+        )
         .route("/v1/llm/providers/{name}/login", post(login_llm_provider))
         .route(
             "/v1/llm/providers/{name}/budget",
@@ -839,12 +832,6 @@ impl From<CloudError> for ApiError {
 impl From<PubSubError> for ApiError {
     fn from(err: PubSubError) -> Self {
         Self::new(StatusCode::BAD_REQUEST, err.to_string())
-    }
-}
-
-impl From<PtyProxyError> for ApiError {
-    fn from(err: PtyProxyError) -> Self {
-        Self::new(StatusCode::BAD_GATEWAY, err.to_string())
     }
 }
 
@@ -3606,14 +3593,10 @@ async fn execute_pty_op(
             .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err));
     }
 
-    let sock = cp.driver_sock.as_deref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "vakhta-driver Unix socket is not configured (set VAKHTA_DRIVER_SOCK)",
-        )
-    })?;
-    let resp = send_driver_op(sock, &request).await?;
-    Ok(resp)
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("no live vakhta-runner available for session {session_id} (host={host_id})"),
+    ))
 }
 
 async fn record_pty_audit_delta(
@@ -3809,6 +3792,34 @@ async fn list_llm_providers(
 ) -> Result<Json<LlmProvidersCatalog>, ApiError> {
     let catalog = cp.llm_gateway.list_providers_catalog().await?;
     Ok(Json(catalog))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StartOAuthReq {
+    #[serde(default)]
+    plugin_kind: Option<String>,
+}
+
+async fn start_llm_provider_oauth(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<StartOAuthReq>>,
+) -> Result<Json<OAuthStartSpec>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SetTrustMode,
+        &format!("llm:login:{name}"),
+    )?;
+    let plugin_kind = body.and_then(|Json(req)| req.plugin_kind);
+    let spec = cp
+        .llm_gateway
+        .start_oauth(&name, plugin_kind.as_deref())
+        .await?;
+    Ok(Json(spec))
 }
 
 async fn login_llm_provider(

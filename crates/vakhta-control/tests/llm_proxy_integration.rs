@@ -85,7 +85,7 @@ async fn mock_upstream_handler(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_default();
 
-    if path_and_query == "/v1/models" && parts.method == Method::GET {
+    if parts.uri.path() == "/v1/models" && parts.method == Method::GET {
         state.models_hits.fetch_add(1, Ordering::SeqCst);
         let mut models = vec![
             json!({ "id": "claude-haiku-4-5" }),
@@ -449,6 +449,7 @@ async fn multi_credential_provider_automatically_overflows_on_upstream_429() {
         Some(json!({
             "upstream_base_url": upstream_url,
             "label": "primary",
+            "auth_kind": "api_key",
             "priority": 10,
             "secret": primary_key,
             "discover_models": false
@@ -463,6 +464,7 @@ async fn multi_credential_provider_automatically_overflows_on_upstream_429() {
         "/v1/llm/providers/anthropic/login",
         Some(json!({
             "label": "overflow",
+            "auth_kind": "api_key",
             "priority": 20,
             "secret": overflow_key,
             "discover_models": false
@@ -594,6 +596,7 @@ async fn llm_budgets_track_sse_tokens_enforce_429_step_down_and_attach_to_runner
         Some(json!({
             "upstream_base_url": upstream_url,
             "label": "primary",
+            "auth_kind": "api_key",
             "secret": "sk-ant-budget-test",
             "budget_usd": 1.00,
             "discover_models": false
@@ -713,4 +716,542 @@ async fn llm_budgets_track_sse_tokens_enforce_429_step_down_and_attach_to_runner
         "claude-sonnet-4-5"
     );
     assert_eq!(poll_resp["work"]["recommended_model"]["tier"], "balanced");
+}
+
+#[tokio::test]
+async fn anthropic_oauth_pkce_login_injects_claude_headers_and_auto_refreshes_expired_tokens() {
+    let (upstream_url, upstream_state) = start_mock_upstream().await;
+
+    let token_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let token_calls_clone = Arc::clone(&token_calls);
+    let token_app = Router::new().route(
+        "/v1/oauth/token",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let token_calls = Arc::clone(&token_calls_clone);
+            async move {
+                token_calls.lock().await.push(body.clone());
+                match body.get("grant_type").and_then(Value::as_str) {
+                    Some("authorization_code") => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": "oauth-access-initial-111",
+                            "refresh_token": "oauth-refresh-initial-aaa",
+                            "expires_in": 3600
+                        })),
+                    ),
+                    Some("refresh_token") => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": "oauth-access-refreshed-222",
+                            "refresh_token": "oauth-refresh-rotated-bbb",
+                            "expires_in": 3600
+                        })),
+                    ),
+                    _ => (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": "unsupported_grant_type" })),
+                    ),
+                }
+            }
+        }),
+    );
+    let tok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth");
+    let tok_addr = tok_listener.local_addr().expect("oauth addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(tok_listener, token_app).await;
+    });
+    let token_url = format!("http://{tok_addr}/v1/oauth/token");
+
+    let gw = Arc::new(
+        LlmGateway::new(None, None, None)
+            .expect("gateway")
+            .with_oauth_token_url_override(token_url),
+    );
+    let (_cp, router) = build_cp_router(Some(gw));
+
+    // 1. Start stateless PKCE flow on claude-pro-max.
+    let (start_st, start_json) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/claude-pro-max/oauth/start",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(start_st, StatusCode::OK, "oauth start failed: {start_json}");
+    let authorize_url = start_json["authorize_url"].as_str().expect("authorize_url");
+    let verifier = start_json["code_verifier"].as_str().expect("code_verifier");
+    let state = start_json["state"].as_str().expect("state");
+    assert!(authorize_url.starts_with("https://claude.ai/oauth/authorize?"));
+    assert!(authorize_url.contains("code_challenge_method=S256"));
+    assert_eq!(state, verifier);
+
+    // 2. Complete OAuth PKCE login by pasting a full localhost callback URL.
+    let callback_url = format!("http://localhost:53692/callback?code=auth-code-xyz&state={state}");
+    let (login_st, login_json) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/claude-pro-max/login",
+        Some(json!({
+            "upstream_base_url": upstream_url,
+            "label": "claude-max",
+            "auth_kind": "oauth",
+            "oauth_code": callback_url,
+            "oauth_code_verifier": verifier,
+            "oauth_state": state
+        })),
+    )
+    .await;
+    assert_eq!(login_st, StatusCode::OK, "oauth login failed: {login_json}");
+    assert_eq!(login_json["credential"]["auth_kind"], "oauth");
+    assert_eq!(login_json["credential"]["has_refresh_token"], true);
+    assert!(login_json["credential"]["expires_at_ms"].as_u64().is_some());
+    assert!(!login_json.to_string().contains("oauth-access-initial-111"));
+    assert!(!login_json.to_string().contains("oauth-refresh-initial-aaa"));
+
+    // 3. Proxy request verifies Claude Pro/Max subscription headers + anthropic-beta merging.
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/claude-pro-max/v1/messages")
+        .header("content-type", "application/json")
+        .header("anthropic-beta", "prompt-caching-2024-07-31")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("req1");
+    let resp1 = router.clone().oneshot(req1).await.expect("resp1");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let _ = resp1.into_body().collect().await.expect("drain resp1");
+
+    {
+        let captured = upstream_state.captured.lock().await;
+        let hdrs = &captured[0].headers;
+        assert_eq!(
+            hdrs.get("authorization").map(String::as_str),
+            Some("Bearer oauth-access-initial-111")
+        );
+        assert_eq!(hdrs.get("x-app").map(String::as_str), Some("cli"));
+        assert_eq!(
+            hdrs.get("anthropic-dangerous-direct-browser-access")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(
+            hdrs.get("user-agent")
+                .is_some_and(|ua| ua.starts_with("claude-cli/"))
+        );
+        let beta = hdrs.get("anthropic-beta").map(String::as_str).unwrap_or("");
+        assert!(beta.contains("prompt-caching-2024-07-31"));
+        assert!(beta.contains("oauth-2025-04-20"));
+        assert!(beta.contains("claude-code-20250219"));
+    }
+
+    // 4. Re-upsert an expired OAuth credential -> next proxy call transparently refreshes tokens!
+    let (exp_st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/claude-pro-max/login",
+        Some(json!({
+            "label": "claude-max",
+            "auth_kind": "oauth",
+            "secret": "oauth-access-expired-000",
+            "refresh_token": "oauth-refresh-initial-aaa",
+            "expires_at_ms": 1,
+            "discover_models": false
+        })),
+    )
+    .await;
+    assert_eq!(exp_st, StatusCode::OK);
+
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/claude-pro-max/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-opus-4-6","stream":true,"messages":[]}"#,
+        ))
+        .expect("req2");
+    let resp2 = router.clone().oneshot(req2).await.expect("resp2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let _ = resp2.into_body().collect().await.expect("drain resp2");
+
+    let captured = upstream_state.captured.lock().await;
+    assert_eq!(
+        captured
+            .last()
+            .unwrap()
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer oauth-access-refreshed-222")
+    );
+    let calls = token_calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["grant_type"], "authorization_code");
+    assert_eq!(calls[1]["grant_type"], "refresh_token");
+    assert_eq!(calls[1]["refresh_token"], "oauth-refresh-initial-aaa");
+}
+
+#[tokio::test]
+async fn refuseless_login_validates_credits_discovers_models_and_clamps_reasoning_efforts() {
+    let valid_key = "rf-live-secret-key-98765";
+    let credits_hits = Arc::new(AtomicUsize::new(0));
+    let credits_hits_clone = Arc::clone(&credits_hits);
+    let captured_auth = Arc::new(Mutex::new(Option::<String>::None));
+    let captured_auth_clone = Arc::clone(&captured_auth);
+
+    let mock_refuseless = Router::new()
+        .route(
+            "/v1/credits",
+            axum::routing::get(move |headers: HeaderMap| {
+                let credits_hits = Arc::clone(&credits_hits_clone);
+                async move {
+                    credits_hits.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == format!("Bearer {valid_key}") {
+                        (StatusCode::OK, axum::Json(json!({ "balance": 12.50 }))).into_response()
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({ "error": "invalid api key" })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            axum::routing::get(|| async move {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "data": [
+                            {
+                                "id": "private/deep-reasoner",
+                                "context_length": 200000,
+                                "reasoning_efforts": ["off", "low", "high"],
+                                "reasoning_default": "high"
+                            },
+                            {
+                                "id": "private/no-think-fast",
+                                "context_length": 65536,
+                                "reasoning_efforts": ["off"]
+                            }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                let captured_auth = Arc::clone(&captured_auth_clone);
+                async move {
+                    *captured_auth.lock().await = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let _ = body;
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "chatcmpl-1",
+                            "model": "private/deep-reasoner",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 25}
+                        })),
+                    )
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind refuseless");
+    let addr = listener.local_addr().expect("refuseless addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_refuseless).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let (_cp, router) = build_cp_router(None);
+
+    // 1. Bad API key is rejected via GET /v1/credits BEFORE saving provider to PG.
+    let (bad_st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/refuseless/login",
+        Some(json!({
+            "upstream_base_url": base_url,
+            "secret": "rf-bad-key"
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_GATEWAY);
+    assert_eq!(credits_hits.load(Ordering::SeqCst), 1);
+
+    let (_, routes_after_bad) = send_json(&router, Method::GET, "/v1/llm/routes", None).await;
+    assert_eq!(routes_after_bad["routes"].as_array().unwrap().len(), 0);
+
+    // 2. Valid API key succeeds, discovers private models, and clamps reasoning levels.
+    let (ok_st, ok_json) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/refuseless/login",
+        Some(json!({
+            "upstream_base_url": base_url,
+            "secret": valid_key
+        })),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::OK, "refuseless login failed: {ok_json}");
+    assert_eq!(ok_json["discovery_source"], "live");
+    let models = ok_json["models"].as_array().expect("models");
+    assert_eq!(models.len(), 2);
+    let deep = models
+        .iter()
+        .find(|m| m["id"] == "private/deep-reasoner")
+        .expect("deep model");
+    assert_eq!(deep["default_thinking"], "high");
+    assert_eq!(deep["context_window"], 200_000);
+    assert_eq!(deep["max_tokens"], 131_072);
+    let no_think = models
+        .iter()
+        .find(|m| m["id"] == "private/no-think-fast")
+        .expect("fast model");
+    assert!(
+        no_think.get("default_thinking").is_none() || no_think["default_thinking"].is_null(),
+        "models supporting only 'off' must not emit a thinking level"
+    );
+
+    // 3. Proxy /chat/completions injects Bearer key cleanly.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/refuseless/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"private/deep-reasoner","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .expect("req");
+    let resp = router.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.expect("drain");
+    assert_eq!(
+        captured_auth.lock().await.as_deref(),
+        Some("Bearer rf-live-secret-key-98765")
+    );
+}
+
+#[tokio::test]
+async fn openai_codex_pkce_and_gemini_api_key_work_end_to_end() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let jwt_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let jwt_payload = URL_SAFE_NO_PAD
+        .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_codex_99"}}"#);
+    let codex_jwt = format!("{jwt_header}.{jwt_payload}.sig");
+    let codex_jwt_clone = codex_jwt.clone();
+
+    let codex_headers = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let codex_headers_clone = Arc::clone(&codex_headers);
+
+    let mock_codex = Router::new()
+        .route(
+            "/oauth/token",
+            axum::routing::post(move |body: Bytes| {
+                let jwt = codex_jwt_clone.clone();
+                async move {
+                    let form = String::from_utf8_lossy(&body);
+                    assert!(form.contains("grant_type=authorization_code"));
+                    assert!(form.contains("code=codex-code-123"));
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": jwt,
+                            "refresh_token": "codex-refresh-123",
+                            "expires_in": 3600
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/codex/responses",
+            axum::routing::post(move |headers: HeaderMap| {
+                let captured = Arc::clone(&codex_headers_clone);
+                async move {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in &headers {
+                        if let Ok(s) = v.to_str() {
+                            map.insert(k.as_str().to_string(), s.to_string());
+                        }
+                    }
+                    *captured.lock().await = map;
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "id": "resp-1", "output": [] })),
+                    )
+                }
+            }),
+        );
+    let codex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind codex");
+    let codex_addr = codex_listener.local_addr().expect("codex addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(codex_listener, mock_codex).await;
+    });
+
+    let gemini_key = "AIzaSyTestGeminiKey12345";
+    let mock_gemini = Router::new()
+        .route(
+            "/v1beta/models",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                let got = headers
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if got != gemini_key {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "error": "bad key" })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "models": [
+                            {
+                                "name": "models/gemini-2.5-pro",
+                                "supportedGenerationMethods": ["generateContent"],
+                                "inputTokenLimit": 1048576,
+                                "outputTokenLimit": 65536
+                            },
+                            {
+                                "name": "models/text-embedding-004",
+                                "supportedGenerationMethods": ["embedContent"]
+                            }
+                        ]
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            axum::routing::post(move |headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                    Some(gemini_key)
+                );
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "candidates": [{"content": {"parts": [{"text": "hello"}]}}],
+                        "usageMetadata": {
+                            "promptTokenCount": 500,
+                            "candidatesTokenCount": 100,
+                            "cachedContentTokenCount": 50
+                        }
+                    })),
+                )
+            }),
+        );
+    let gemini_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gemini");
+    let gemini_addr = gemini_listener.local_addr().expect("gemini addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(gemini_listener, mock_gemini).await;
+    });
+
+    let gw = Arc::new(
+        LlmGateway::new(None, None, None)
+            .expect("gateway")
+            .with_oauth_token_url_override(format!("http://{codex_addr}/oauth/token")),
+    );
+    let (_cp, router) = build_cp_router(Some(gw));
+
+    // 1. OpenAI Codex PKCE start -> login -> proxy with chatgpt-account-id header.
+    let (st_start, start) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/openai-codex/oauth/start",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    let verifier = start["code_verifier"].as_str().unwrap();
+    let state = start["state"].as_str().unwrap();
+    let (st_login, login) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/openai-codex/login",
+        Some(json!({
+            "upstream_base_url": format!("http://{codex_addr}"),
+            "oauth_code": format!("http://localhost:1455/auth/callback?code=codex-code-123&state={state}"),
+            "oauth_code_verifier": verifier,
+            "oauth_state": state
+        })),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK, "codex login failed: {login}");
+    assert_eq!(login["credential"]["has_refresh_token"], true);
+
+    let codex_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/openai-codex/codex/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"gpt-5.4","input":[]}"#))
+        .expect("codex req");
+    let codex_resp = router.clone().oneshot(codex_req).await.expect("codex resp");
+    assert_eq!(codex_resp.status(), StatusCode::OK);
+    let _ = codex_resp.into_body().collect().await.expect("drain codex");
+    {
+        let hdrs = codex_headers.lock().await;
+        assert_eq!(
+            hdrs.get("chatgpt-account-id").map(String::as_str),
+            Some("acct_codex_99")
+        );
+        assert_eq!(hdrs.get("originator").map(String::as_str), Some("psi"));
+    }
+
+    // 2. Gemini API key validation rejects bad key, accepts valid key, discovers only generateContent models.
+    let (gem_bad, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/gemini/login",
+        Some(json!({
+            "upstream_base_url": format!("http://{gemini_addr}/v1beta"),
+            "secret": "AIzaBadKey"
+        })),
+    )
+    .await;
+    assert_eq!(gem_bad, StatusCode::BAD_GATEWAY);
+
+    let (gem_ok, gem_json) = send_json(
+        &router,
+        Method::POST,
+        "/v1/llm/providers/gemini/login",
+        Some(json!({
+            "upstream_base_url": format!("http://{gemini_addr}/v1beta"),
+            "secret": gemini_key
+        })),
+    )
+    .await;
+    assert_eq!(gem_ok, StatusCode::OK, "gemini login failed: {gem_json}");
+    let gem_models = gem_json["models"].as_array().expect("gem models");
+    assert_eq!(gem_models.len(), 1);
+    assert_eq!(gem_models[0]["id"], "gemini-2.5-pro");
+
+    let gem_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/llm/gemini/models/gemini-2.5-pro:generateContent")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"contents":[]}"#))
+        .expect("gem req");
+    let gem_resp = router.clone().oneshot(gem_req).await.expect("gem resp");
+    assert_eq!(gem_resp.status(), StatusCode::OK);
+    let _ = gem_resp.into_body().collect().await.expect("drain gem");
 }

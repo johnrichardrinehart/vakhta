@@ -1,24 +1,22 @@
 mod llm_cli;
-mod llm_shim;
 mod raw_tty;
-mod runner;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
-use reqwest::{Client, Identity, Method};
-use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use reqwest::Method;
+use rustls::crypto::aws_lc_rs;
 use serde_json::{Value, json};
-use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use vakhta_client::{
+    CliError, ClientConnectionConfig, VakhtaClient, build_auth_headers, format_llm_budgets_styled,
+    format_llm_routes_styled, parse_budget_report_value, parse_public_routes_value,
+    send_json_request_with_headers,
+};
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
 use vakhta_core::cloud::{AttestationReport, AttestationTech, CloudProviderKind};
@@ -31,24 +29,8 @@ use vakhta_core::pubsub::TopicMessage;
 use vakhta_core::session::{HostId, SemanticDelta, SessionId};
 use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
-#[derive(Debug, Error)]
-pub(crate) enum CliError {
-    #[error("invalid server URL (expected http:// or https://): {0}")]
-    InvalidUrl(String),
-    #[error("HTTP request failed: {0}")]
-    Http(String),
-    #[error("server returned HTTP {status}: {body}")]
-    Server { status: u16, body: String },
-    #[error("invalid argument: {0}")]
-    InvalidArg(String),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
 #[derive(Debug, Parser)]
-#[command(name = "vakhta", about = "CLI for the vakhta control plane")]
+#[command(name = "vakhta", about = "Controller CLI for the vakhta control plane")]
 struct Cli {
     /// Base HTTP or HTTPS URL of the vakhta control plane.
     #[arg(
@@ -111,9 +93,6 @@ enum Commands {
         json: bool,
     },
 
-    /// Run a live vakhta runner daemon bridging local agents and vakhta-driver to vakhtad.
-    Runner(runner::RunnerArgs),
-
     /// Log into an LLM provider plugin (or add an overflow account) and select available models.
     Login(llm_cli::LoginArgs),
 
@@ -150,7 +129,7 @@ enum Commands {
         /// Operator name recorded on interactive steering intents.
         #[arg(long, default_value = "operator")]
         by: String,
-        /// Attach to a live raw PTY proxied through `vakhtad` and `vakhta-driver`.
+        /// Attach to a live raw PTY proxied through `vakhtad` and `vakhta-runner`.
         #[arg(long)]
         pty: bool,
         /// Optional shell command executed inside the PTY (`--pty` mode).
@@ -778,223 +757,13 @@ fn parse_scope(raw: &str) -> Result<Scope, CliError> {
     )))
 }
 
-#[derive(Clone)]
-pub(crate) struct VakhtaClient {
-    base_url: String,
-    http: Client,
-}
-
-fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, CliError> {
-    let iter = CertificateDer::pem_file_iter(path).map_err(|err| {
-        CliError::InvalidArg(format!("read PEM certificate {}: {err}", path.display()))
-    })?;
-    let mut certs = Vec::new();
-    for item in iter {
-        let cert = item.map_err(|err| {
-            CliError::InvalidArg(format!("decode PEM certificate {}: {err}", path.display()))
-        })?;
-        certs.push(cert);
-    }
-    if certs.is_empty() {
-        return Err(CliError::InvalidArg(format!(
-            "certificate file {} contains no certificates",
-            path.display()
-        )));
-    }
-    Ok(certs)
-}
-
-fn load_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, CliError> {
-    PrivateKeyDer::from_pem_file(path).map_err(|err| {
-        CliError::InvalidArg(format!("read PEM private key {}: {err}", path.display()))
+fn client_from_cli(cli: &Cli) -> Result<VakhtaClient, CliError> {
+    VakhtaClient::connect(&ClientConnectionConfig {
+        server: cli.server.clone(),
+        tls_ca: cli.tls_ca.clone(),
+        tls_cert: cli.tls_cert.clone(),
+        tls_key: cli.tls_key.clone(),
     })
-}
-
-impl VakhtaClient {
-    fn from_cli(cli: &Cli) -> Result<Self, CliError> {
-        let base_url = cli.server.trim().trim_end_matches('/').to_string();
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            return Err(CliError::InvalidUrl(cli.server.clone()));
-        }
-
-        let client_cert_pair = match (&cli.tls_cert, &cli.tls_key) {
-            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
-            (None, None) => None,
-            _ => {
-                return Err(CliError::InvalidArg(
-                    "--tls-cert and --tls-key must both be provided".to_string(),
-                ));
-            }
-        };
-
-        let mut builder = Client::builder();
-
-        if let Some(ca_path) = cli.tls_ca.as_deref() {
-            let ca_certs = load_pem_certs(ca_path)?;
-            let mut roots = RootCertStore::empty();
-            for cert in ca_certs {
-                roots.add(cert).map_err(|err| {
-                    CliError::InvalidArg(format!("invalid CA certificate: {err}"))
-                })?;
-            }
-            let mut provider = aws_lc_rs::default_provider();
-            provider.kx_groups = vec![
-                kx_group::X25519MLKEM768,
-                kx_group::MLKEM1024,
-                kx_group::SECP256R1MLKEM768,
-                kx_group::SECP384R1,
-            ];
-            provider.cipher_suites = vec![
-                cipher_suite::TLS13_AES_256_GCM_SHA384,
-                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-            ];
-            let provider = Arc::new(provider);
-            let tls_builder = ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|err| CliError::Http(format!("configure TLS 1.3 client: {err}")))?
-                .with_root_certificates(roots);
-            let mut tls_cfg = if let Some((cert_path, key_path)) = client_cert_pair {
-                let chain = load_pem_certs(cert_path)?;
-                let key = load_pem_key(key_path)?;
-                tls_builder
-                    .with_client_auth_cert(chain, key)
-                    .map_err(|err| {
-                        CliError::InvalidArg(format!("invalid client mTLS key: {err}"))
-                    })?
-            } else {
-                tls_builder.with_no_client_auth()
-            };
-            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-            builder = builder.use_preconfigured_tls(tls_cfg);
-        } else if let Some((cert_path, key_path)) = client_cert_pair {
-            let mut combined = fs::read(cert_path)?;
-            combined.push(b'\n');
-            combined.extend_from_slice(&fs::read(key_path)?);
-            let identity = Identity::from_pem(&combined).map_err(|err| {
-                CliError::InvalidArg(format!("load mTLS client identity PEM: {err}"))
-            })?;
-            builder = builder.identity(identity);
-        }
-
-        let http = builder
-            .build()
-            .map_err(|err| CliError::Http(format!("build HTTP client: {err}")))?;
-
-        Ok(Self { base_url, http })
-    }
-
-    pub(crate) fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url)
-    }
-
-    pub(crate) fn http(&self) -> &Client {
-        &self.http
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(base_url: impl Into<String>) -> Self {
-        let _ = aws_lc_rs::default_provider().install_default();
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: Client::new(),
-        }
-    }
-
-    async fn open_sse(
-        &self,
-        path: &str,
-        extra_headers: &[(&str, String)],
-    ) -> Result<reqwest::Response, CliError> {
-        let mut req = self
-            .http
-            .get(self.url(path))
-            .header("accept", "text/event-stream");
-        for (name, value) in extra_headers {
-            req = req.header(*name, value.as_str());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CliError::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(CliError::Server {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        Ok(resp)
-    }
-}
-
-pub(crate) async fn send_json_request_with_headers(
-    client: &VakhtaClient,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
-    extra_headers: &[(&str, String)],
-) -> Result<Value, CliError> {
-    let mut builder = client.http.request(method, client.url(path));
-    for (name, value) in extra_headers {
-        builder = builder.header(*name, value.as_str());
-    }
-    if let Some(val) = body {
-        builder = builder.json(&val);
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-
-    if !status.is_success() {
-        return Err(CliError::Server {
-            status: status.as_u16(),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-        });
-    }
-
-    if bytes.is_empty() {
-        Ok(Value::Null)
-    } else {
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-}
-
-pub(crate) async fn get_raw_bytes_with_headers(
-    client: &VakhtaClient,
-    path: &str,
-    extra_headers: &[(&str, String)],
-) -> Result<Vec<u8>, CliError> {
-    let mut builder = client.http.get(client.url(path));
-    for (name, value) in extra_headers {
-        builder = builder.header(*name, value.as_str());
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
-
-    if !status.is_success() {
-        return Err(CliError::Server {
-            status: status.as_u16(),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-        });
-    }
-
-    Ok(bytes.to_vec())
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -1655,24 +1424,9 @@ async fn run_pubsub_stream(
     .await
 }
 
-fn build_auth_headers(cli: &Cli) -> Vec<(&'static str, String)> {
-    let mut headers = Vec::new();
-    if let Some(ref spiffe_id) = cli.spiffe_id {
-        if !spiffe_id.trim().is_empty() {
-            headers.push(("x-spiffe-id", spiffe_id.trim().to_string()));
-        }
-    }
-    if let Some(ref token) = cli.step_up_token {
-        if !token.trim().is_empty() {
-            headers.push(("x-step-up-token", token.trim().to_string()));
-        }
-    }
-    headers
-}
-
 async fn run(cli: Cli) -> Result<(), CliError> {
-    let client = VakhtaClient::from_cli(&cli)?;
-    let auth_headers = build_auth_headers(&cli);
+    let client = client_from_cli(&cli)?;
+    let auth_headers = build_auth_headers(cli.spiffe_id.as_deref(), cli.step_up_token.as_deref());
     match cli.command {
         Commands::New(args) => {
             let joined_prompt = args.prompt.join(" ");
@@ -1791,9 +1545,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 print!("{}", format_runners_styled(&list, use_color(), now_ms()));
             }
         }
-        Commands::Runner(args) => {
-            runner::run_runner(&client, args, &auth_headers).await?;
-        }
         Commands::Login(args) => {
             llm_cli::run_login(&client, args, &auth_headers).await?;
         }
@@ -1812,11 +1563,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
-                let routes = llm_shim::parse_public_routes_value(&val)?;
-                print!(
-                    "{}",
-                    llm_shim::format_llm_routes_styled(&routes, use_color())
-                );
+                let routes = parse_public_routes_value(&val)?;
+                print!("{}", format_llm_routes_styled(&routes, use_color()));
             }
         }
         Commands::LlmBudgets { json: as_json } => {
@@ -1831,11 +1579,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
-                let report = llm_shim::parse_budget_report_value(&val)?;
-                print!(
-                    "{}",
-                    llm_shim::format_llm_budgets_styled(&report, use_color())
-                );
+                let report = parse_budget_report_value(&val)?;
+                print!("{}", format_llm_budgets_styled(&report, use_color()));
             }
         }
         Commands::Attach {
@@ -2625,75 +2370,10 @@ mod tests {
         let cli = Cli::try_parse_from(["vakhta", "runners", "--json"]).expect("runners json");
         assert!(matches!(cli.command, Commands::Runners { json: true }));
 
-        let cli = Cli::try_parse_from([
-            "vakhta",
-            "runner",
-            "--host-id",
-            "uz801-0",
-            "--driver-sock",
-            "/run/vakhta/driver.sock",
-            "--agent-cmd",
-            "psi",
-            "--model",
-            "claude-sonnet",
-            "--thinking",
-            "high",
-            "--session-dir",
-            "/tmp/vakhta-sessions",
-            "--lease-ttl-secs",
-            "20",
-            "--max-concurrency",
-            "2",
-            "--poll-timeout-ms",
-            "5000",
-            "--once",
-        ])
-        .expect("runner");
-        match cli.command {
-            Commands::Runner(args) => {
-                assert_eq!(args.host_id.as_deref(), Some("uz801-0"));
-                assert_eq!(
-                    args.driver_sock.as_deref(),
-                    Some(Path::new("/run/vakhta/driver.sock"))
-                );
-                assert_eq!(args.agent_cmd, "psi");
-                assert_eq!(args.model.as_deref(), Some("claude-sonnet"));
-                assert_eq!(args.thinking.as_deref(), Some("high"));
-                assert_eq!(args.session_dir, PathBuf::from("/tmp/vakhta-sessions"));
-                assert_eq!(args.lease_ttl_secs, 20);
-                assert_eq!(args.max_concurrency, 2);
-                assert_eq!(args.poll_timeout_ms, 5000);
-                assert!(args.once);
-                assert!(!args.no_llm_proxy);
-                assert!(!args.require_llm_proxy);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let cli = Cli::try_parse_from(["vakhta", "runner", "--no-llm-proxy"])
-            .expect("runner no-llm-proxy");
-        match cli.command {
-            Commands::Runner(args) => {
-                assert!(args.no_llm_proxy);
-                assert!(!args.require_llm_proxy);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let cli = Cli::try_parse_from(["vakhta", "runner", "--require-llm-proxy"])
-            .expect("runner require-llm-proxy");
-        match cli.command {
-            Commands::Runner(args) => {
-                assert!(!args.no_llm_proxy);
-                assert!(args.require_llm_proxy);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
+        // `vakhta runner` must NOT exist on the controller CLI (lives in `vakhta-runner`).
         assert!(
-            Cli::try_parse_from(["vakhta", "runner", "--no-llm-proxy", "--require-llm-proxy",])
-                .is_err(),
-            "--no-llm-proxy and --require-llm-proxy must conflict"
+            Cli::try_parse_from(["vakhta", "runner"]).is_err(),
+            "controller CLI must not expose runner subcommand"
         );
 
         let cli = Cli::try_parse_from(["vakhta", "llm-routes"]).expect("llm-routes");
