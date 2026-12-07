@@ -29,12 +29,17 @@ pub const MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT: &str =
 pub const MIGRATION_007_MULTI_USER_AUTHZ: &str =
     include_str!("../migrations/007_multi_user_authz.sql");
 
+/// Optional host pin column on `sessions`.
+pub const MIGRATION_008_SESSION_HOST_PIN: &str =
+    include_str!("../migrations/008_session_host_pin.sql");
+
 #[cfg(test)]
 mod tests {
     use super::{
         MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
         MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
         MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
+        MIGRATION_008_SESSION_HOST_PIN,
     };
 
     #[test]
@@ -93,5 +98,6 @@ mod tests {
         assert!(
             MIGRATION_007_MULTI_USER_AUTHZ.contains("CREATE TABLE IF NOT EXISTS runner_registry")
         );
+        assert!(MIGRATION_008_SESSION_HOST_PIN.contains("pinned_host_id"));
     }
 }

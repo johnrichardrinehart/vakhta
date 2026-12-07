@@ -720,6 +720,10 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         )
         .route("/v1/authz/check", post(check_authz_decision))
         .route("/v1/sessions/{id}/migrate", post(migrate_session))
+        .route(
+            "/v1/sessions/{id}/pin",
+            post(pin_session).delete(unpin_session),
+        )
         .route("/v1/sessions/{id}/events", get(stream_session_events))
         .route("/v1/sessions/{id}/override", post(override_classification))
         .route("/v1/sessions/{id}/classify", post(apply_classification))
@@ -864,7 +868,9 @@ impl IntoResponse for ApiError {
 impl From<SessionError> for ApiError {
     fn from(err: SessionError) -> Self {
         let status = match err {
-            SessionError::StaleEpoch { .. } => StatusCode::CONFLICT,
+            SessionError::StaleEpoch { .. }
+            | SessionError::PinnedToHost { .. }
+            | SessionError::ActiveOnDifferentHost { .. } => StatusCode::CONFLICT,
             SessionError::Terminated(_) => StatusCode::GONE,
             _ => StatusCode::BAD_REQUEST,
         };
@@ -1120,6 +1126,13 @@ pub struct CreateSessionReq {
     pub session_id: Option<String>,
     #[serde(default)]
     pub host_id: Option<String>,
+    /// When true and `host_id` is supplied, pin the new session to that host.
+    #[serde(default)]
+    pub pin_host: bool,
+    /// Optional explicit host pin (may be supplied without `host_id` to keep the session
+    /// `Pending` until that specific runner claims it).
+    #[serde(default)]
+    pub pinned_host_id: Option<String>,
     #[serde(default)]
     pub initial_prompt: Option<String>,
     #[serde(default)]
@@ -1170,8 +1183,35 @@ async fn create_session(
         .map(str::trim)
         .filter(|value| !value.is_empty() && *value != HostId::UNASSIGNED)
         .map(HostId::new);
-    if let Some(ref host) = explicit_host {
-        if let Some(runner) = cp.runner_pool.get(host) {
+    let explicit_pin = req
+        .pinned_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != HostId::UNASSIGNED)
+        .map(HostId::new)
+        .or_else(|| {
+            if req.pin_host {
+                explicit_host.clone()
+            } else {
+                None
+            }
+        });
+    if req.pin_host && explicit_pin.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "pin_host requires a non-empty host_id or pinned_host_id",
+        ));
+    }
+    if let (Some(host), Some(pin)) = (&explicit_host, &explicit_pin) {
+        if host != pin {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("host_id ({host}) must match pinned_host_id ({pin})"),
+            ));
+        }
+    }
+    for check_host in explicit_host.iter().chain(explicit_pin.iter()) {
+        if let Some(runner) = cp.runner_pool.get(check_host) {
             cp.authorize(
                 &principal,
                 VakhtaAction::RunnerSchedule,
@@ -1205,6 +1245,7 @@ async fn create_session(
             Some(host) => SessionState::new(sid.clone(), host, ts),
             None => SessionState::new_pending(sid.clone(), ts),
         };
+        session.pinned_host_id = explicit_pin;
         session.owner_spiffe_id = principal.spiffe_id.clone();
         session.origin_owner_spiffe_id = principal.spiffe_id.clone();
         let initial_steer = if let Some(ref prompt) = initial_prompt {
@@ -1626,15 +1667,42 @@ pub struct MigrateResp {
 
 async fn migrate_session(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<MigrateReq>,
 ) -> Result<Json<MigrateResp>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let target_trimmed = req.target_host.trim();
+    if target_trimmed.is_empty() || target_trimmed == HostId::UNASSIGNED {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "target_host must be a non-empty runner host identifier",
+        ));
+    }
+    let target_host = HostId::new(target_trimmed);
+    if let Some(runner) = cp.runner_pool.get(&target_host) {
+        cp.authorize(
+            &principal,
+            VakhtaAction::RunnerSchedule,
+            AuthzResource::Runner {
+                host_id: runner.host_id.as_str().to_string(),
+                owner_spiffe_id: runner.owner_spiffe_id.unwrap_or_default(),
+                tenancy: runner.tenancy,
+                isolation_tier: runner.isolation_tier,
+                allow_collaborators: runner.allow_collaborators,
+            },
+        )?;
+    }
+
     let sid = SessionId::new(id);
-    let (resp, delta) = {
+    let (resp, delta, prev_host) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?;
+        let res = cp.session_authz_resource(&current);
+        cp.authorize(&principal, VakhtaAction::SessionMigrate, res)?;
 
         // Persist a CAS checkpoint of the pre-migration session state if one was not supplied.
         let checkpoint_digest = match req.checkpoint_cas_digest {
@@ -1647,9 +1715,10 @@ async fn migrate_session(
             }
         };
 
+        let prev_host = current.host_id.clone();
         let session = guard.sessions.get_mut(&sid).expect("checked above");
         let delta = session.migrate(
-            HostId::new(req.target_host),
+            target_host.clone(),
             Some(checkpoint_digest.clone()),
             req.reason,
             now_ms(),
@@ -1663,10 +1732,202 @@ async fn migrate_session(
                 checkpoint_digest,
             },
             delta,
+            prev_host,
         )
     };
 
+    if !prev_host.is_unassigned() && prev_host != target_host {
+        cp.runner_pool.retire_session_from_host(&sid, &prev_host);
+    } else {
+        cp.runner_pool.notify();
+    }
     cp.publish_delta(&delta);
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session(&resp.session, &[]).await?;
+        let _ = pg.append_turn_digest(&delta, None).await;
+    }
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PinSessionReq {
+    pub host_id: String,
+    /// When true and the session is currently active on a different host, fence the old host
+    /// and force-migrate the session onto `host_id`.
+    #[serde(default)]
+    pub force_migrate: bool,
+    #[serde(default = "default_pin_reason")]
+    pub reason: String,
+    #[serde(default)]
+    pub checkpoint_cas_digest: Option<String>,
+}
+
+fn default_pin_reason() -> String {
+    "operator_pin".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PinSessionResp {
+    pub session: SessionState,
+    pub migrated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<SemanticDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<String>,
+}
+
+async fn pin_session(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PinSessionReq>,
+) -> Result<Json<PinSessionResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let target_trimmed = req.host_id.trim();
+    if target_trimmed.is_empty() || target_trimmed == HostId::UNASSIGNED {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "host_id must be a non-empty runner host identifier",
+        ));
+    }
+    let target_host = HostId::new(target_trimmed);
+    if let Some(runner) = cp.runner_pool.get(&target_host) {
+        cp.authorize(
+            &principal,
+            VakhtaAction::RunnerSchedule,
+            AuthzResource::Runner {
+                host_id: runner.host_id.as_str().to_string(),
+                owner_spiffe_id: runner.owner_spiffe_id.unwrap_or_default(),
+                tenancy: runner.tenancy,
+                isolation_tier: runner.isolation_tier,
+                allow_collaborators: runner.allow_collaborators,
+            },
+        )?;
+    }
+
+    let sid = SessionId::new(id);
+    let (resp, prev_host) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        if current.halted_by_revocation {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("session {sid} was halted by owner revocation"),
+            ));
+        }
+        let res = cp.session_authz_resource(&current);
+        cp.authorize(&principal, VakhtaAction::SessionMigrate, res)?;
+
+        let will_migrate =
+            req.force_migrate && !current.host_id.is_unassigned() && current.host_id != target_host;
+        let checkpoint_digest = if will_migrate {
+            match req.checkpoint_cas_digest {
+                Some(digest) => Some(digest),
+                None => {
+                    let bytes = serde_json::to_vec(&current).map_err(|err| {
+                        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                    })?;
+                    Some(cp.cas.put(&bytes)?.digest)
+                }
+            }
+        } else {
+            None
+        };
+
+        let prev_host = current.host_id.clone();
+        let session = guard.sessions.get_mut(&sid).expect("checked above");
+        let (migrated, delta) = session.pin_to_host(
+            target_host.clone(),
+            req.force_migrate,
+            checkpoint_digest.clone(),
+            req.reason,
+            now_ms(),
+        )?;
+        let updated = session.clone();
+        cp.persist_locked(&mut guard)?;
+        (
+            PinSessionResp {
+                session: updated,
+                migrated,
+                delta,
+                checkpoint_digest,
+            },
+            prev_host,
+        )
+    };
+
+    if resp.migrated && !prev_host.is_unassigned() && prev_host != target_host {
+        cp.runner_pool.retire_session_from_host(&sid, &prev_host);
+    } else {
+        cp.runner_pool.notify();
+    }
+    if let Some(ref delta) = resp.delta {
+        cp.publish_delta(delta);
+    }
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session(&resp.session, &[]).await?;
+        if let Some(ref delta) = resp.delta {
+            let _ = pg.append_turn_digest(delta, None).await;
+        }
+    }
+    Ok(Json(resp))
+}
+
+async fn unpin_session(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<PinSessionResp>, ApiError> {
+    enforce_guest_stepup(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        StepUpAction::SteerSession,
+        &id,
+    )?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(id);
+    let resp = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let res = cp.session_authz_resource(&current);
+        cp.authorize(&principal, VakhtaAction::SessionMigrate, res)?;
+
+        let session = guard.sessions.get_mut(&sid).expect("checked above");
+        let delta = session.unpin(now_ms())?;
+        let updated = session.clone();
+        cp.persist_locked(&mut guard)?;
+        PinSessionResp {
+            session: updated,
+            migrated: false,
+            delta,
+            checkpoint_digest: None,
+        }
+    };
+
+    cp.runner_pool.notify();
+    if let Some(ref delta) = resp.delta {
+        cp.publish_delta(delta);
+    }
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session(&resp.session, &[]).await?;
+        if let Some(ref delta) = resp.delta {
+            let _ = pg.append_turn_digest(delta, None).await;
+        }
+    }
     Ok(Json(resp))
 }
 

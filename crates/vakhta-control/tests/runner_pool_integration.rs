@@ -701,3 +701,157 @@ async fn delete_session_removes_state_and_claim_refreshes_placeholder_descriptio
     .await;
     assert_eq!(del_again, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn host_pin_blocks_other_runners_and_force_migrates_active_session() {
+    let (_tmp, _cp, router) = build_test_router();
+
+    // Register two live runners: runner-a and runner-b.
+    for host in ["runner-a", "runner-b"] {
+        let (st, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/runners/register",
+            Some(json!({
+                "host_id": host,
+                "capabilities": ["pty", "steer"],
+                "lease_ttl_ms": 15_000,
+                "max_concurrency": 4
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. Create a pending session pinned exclusively to runner-a.
+    let (st, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "session_id": "sess-pinned",
+            "pinned_host_id": "runner-a",
+            "initial_prompt": "run only on runner-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pinned: {created}");
+    assert_eq!(created["session"]["status"], "pending");
+    assert_eq!(created["session"]["pinned_host_id"], "runner-a");
+
+    // runner-b polling MUST NOT steal the pinned session.
+    let (st, poll_b) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "runner-b", "timeout_ms": 40 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        poll_b["work"].is_null(),
+        "runner-b must not claim session pinned to runner-a: {poll_b}"
+    );
+
+    // runner-a polling claims it cleanly.
+    let (st, poll_a) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "runner-a", "timeout_ms": 500 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(poll_a["work"]["kind"], "steer");
+    assert_eq!(poll_a["work"]["session_id"], "sess-pinned");
+    assert_eq!(poll_a["work"]["epoch"], 1);
+
+    // 2. Pinning an active session on runner-a to runner-b WITHOUT force_migrate returns 409.
+    let (st, conflict) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-pinned/pin",
+        Some(json!({ "host_id": "runner-b", "force_migrate": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409: {conflict}");
+
+    // Direct /migrate to runner-b also fails 409 while pinned to runner-a.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-pinned/migrate",
+        Some(json!({ "target_host": "runner-b", "reason": "bypass" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 3. Pinning WITH force_migrate=true forces migration to runner-b and fences runner-a.
+    let (st, pinned_resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-pinned/pin",
+        Some(json!({
+            "host_id": "runner-b",
+            "force_migrate": true,
+            "reason": "move_to_gpu"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "force pin failed: {pinned_resp}");
+    assert_eq!(pinned_resp["migrated"], true);
+    assert_eq!(pinned_resp["session"]["host_id"], "runner-b");
+    assert_eq!(pinned_resp["session"]["pinned_host_id"], "runner-b");
+    assert_eq!(pinned_resp["session"]["epoch"], 2);
+    assert!(pinned_resp["checkpoint_digest"].is_string());
+
+    // Stale runner-a at epoch 1 is immediately fenced with 409 Conflict.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-pinned/deltas",
+        Some(json!({
+            "epoch": 1,
+            "kind": "turn_digest",
+            "summary": "stale write from runner-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Subsequent steering prompt routes to runner-b at epoch 2.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-pinned/steer",
+        Some(json!({
+            "request_id": "steer-after-force-pin",
+            "prompt": "continue on runner-b"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, poll_b2) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "runner-b", "timeout_ms": 500 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(poll_b2["work"]["kind"], "steer");
+    assert_eq!(poll_b2["work"]["epoch"], 2);
+    assert_eq!(poll_b2["work"]["request_id"], "steer-after-force-pin");
+
+    // 4. DELETE /v1/sessions/{id}/pin removes the pin cleanly.
+    let (st, unpinned) = send_json(
+        &router,
+        Method::DELETE,
+        "/v1/sessions/sess-pinned/pin",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unpin failed: {unpinned}");
+    assert!(unpinned["session"]["pinned_host_id"].is_null());
+}

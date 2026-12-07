@@ -246,6 +246,39 @@ impl RunnerPool {
         true
     }
 
+    /// Detach `session_id` from `old_host` during forced migration, cancelling stale PTY ops on
+    /// `old_host` while preserving pending steering intents for the new target host.
+    pub fn retire_session_from_host(&self, session_id: &SessionId, old_host: &HostId) {
+        {
+            let mut guard = self.state.lock().expect("runner pool lock poisoned");
+            if let Some(runner) = guard.runners.get_mut(old_host) {
+                runner.active_sessions.remove(session_id);
+            }
+            let mut dead_op_ids = Vec::new();
+            if let Some(queue) = guard.pending_pty_ops.get_mut(old_host) {
+                queue.retain(|op| {
+                    if &op.session_id == session_id {
+                        dead_op_ids.push(op.op_id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if queue.is_empty() {
+                    guard.pending_pty_ops.remove(old_host);
+                }
+            }
+            for op_id in dead_op_ids {
+                if let Some(waiter) = guard.pty_waiters.remove(&op_id) {
+                    let _ = waiter.tx.send(Err(format!(
+                        "session {session_id} was migrated away from host {old_host}"
+                    )));
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
     /// Remove all queued work, active session references, and inflight PTY waiters for `session_id`.
     pub fn remove_session(&self, session_id: &SessionId) {
         let mut guard = self.state.lock().expect("runner pool lock poisoned");
@@ -731,6 +764,12 @@ fn runner_allows_session_claim(
     session: &SessionState,
     all_sessions: &BTreeMap<SessionId, SessionState>,
 ) -> bool {
+    if let Some(ref pinned) = session.pinned_host_id {
+        if pinned != &runner.host_id {
+            return false;
+        }
+    }
+
     if runner.tenancy == "personal" {
         if let Some(ref owner) = runner.owner_spiffe_id {
             if !owner.is_empty()

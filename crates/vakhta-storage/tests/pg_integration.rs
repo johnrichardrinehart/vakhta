@@ -1101,10 +1101,17 @@ async fn pg_multi_user_authz_shares_and_recursive_fork_revocation() {
     let mut s_root = SessionState::new(SessionId::new("sess-root"), HostId::new("fleet-1"), 1_000);
     s_root.owner_spiffe_id = alice.to_string();
     s_root.origin_owner_spiffe_id = alice.to_string();
+    s_root.pinned_host_id = Some(HostId::new("fleet-1"));
     store
         .upsert_session(&s_root, &[])
         .await
         .expect("upsert root");
+    let loaded_root = store
+        .get_session(&SessionId::new("sess-root"))
+        .await
+        .expect("get root")
+        .expect("root exists");
+    assert_eq!(loaded_root.pinned_host_id, Some(HostId::new("fleet-1")));
 
     let mut s_fork1 =
         SessionState::new(SessionId::new("sess-fork-1"), HostId::new("fleet-1"), 2_000);

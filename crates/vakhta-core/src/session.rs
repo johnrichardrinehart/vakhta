@@ -159,6 +159,20 @@ pub enum SessionError {
     EmptyPrompt,
     #[error("session {0} is terminated")]
     Terminated(SessionId),
+    #[error("session {session_id} is pinned to host {pinned_host} and cannot run on {target_host}")]
+    PinnedToHost {
+        session_id: SessionId,
+        pinned_host: HostId,
+        target_host: HostId,
+    },
+    #[error(
+        "session {session_id} is active on host {current_host}; pass force_migrate to move it to {target_host}"
+    )]
+    ActiveOnDifferentHost {
+        session_id: SessionId,
+        current_host: HostId,
+        target_host: HostId,
+    },
 }
 
 /// Authoritative control-plane state for a single session.
@@ -166,6 +180,8 @@ pub enum SessionError {
 pub struct SessionState {
     pub session_id: SessionId,
     pub host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_host_id: Option<HostId>,
     pub epoch: Epoch,
     pub status: SessionStatus,
     pub next_seq: u64,
@@ -202,6 +218,7 @@ impl SessionState {
         Self {
             session_id,
             host_id,
+            pinned_host_id: None,
             epoch: Epoch::INITIAL,
             status: SessionStatus::Active,
             next_seq: 1,
@@ -225,6 +242,7 @@ impl SessionState {
         Self {
             session_id,
             host_id: HostId::unassigned(),
+            pinned_host_id: None,
             epoch: Epoch::INITIAL,
             status: SessionStatus::Pending,
             next_seq: 1,
@@ -266,6 +284,15 @@ impl SessionState {
     ) -> Result<SemanticDelta, SessionError> {
         if self.status == SessionStatus::Terminated {
             return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+        if let Some(ref pinned) = self.pinned_host_id {
+            if pinned != &new_host {
+                return Err(SessionError::PinnedToHost {
+                    session_id: self.session_id.clone(),
+                    pinned_host: pinned.clone(),
+                    target_host: new_host,
+                });
+            }
         }
         if self.host_id == new_host && self.status == SessionStatus::Active {
             if let Some(last) = self.deltas.last() {
@@ -463,6 +490,15 @@ impl SessionState {
         if self.status == SessionStatus::Terminated {
             return Err(SessionError::Terminated(self.session_id.clone()));
         }
+        if let Some(ref pinned) = self.pinned_host_id {
+            if pinned != &target_host {
+                return Err(SessionError::PinnedToHost {
+                    session_id: self.session_id.clone(),
+                    pinned_host: pinned.clone(),
+                    target_host,
+                });
+            }
+        }
 
         let previous_host = self.host_id.clone();
         self.epoch = self.epoch.next();
@@ -489,9 +525,104 @@ impl SessionState {
                 "to_host": target_host,
                 "epoch": self.epoch.value(),
                 "reason": reason_text,
+                "pinned_host_id": self.pinned_host_id,
             }),
             timestamp_ms,
         )
+    }
+
+    /// Pin this session to `target_host`, optionally forcing migration when the session is
+    /// currently assigned to a different host.
+    ///
+    /// Returns `(migrated, optional_delta)`.
+    pub fn pin_to_host(
+        &mut self,
+        target_host: HostId,
+        force_migrate: bool,
+        checkpoint_cas_digest: Option<String>,
+        reason: impl Into<String>,
+        timestamp_ms: u64,
+    ) -> Result<(bool, Option<SemanticDelta>), SessionError> {
+        if self.status == SessionStatus::Terminated {
+            return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+
+        // Already assigned to target_host: apply pin in place without advancing epoch.
+        if self.host_id == target_host {
+            if self.pinned_host_id.as_ref() == Some(&target_host) {
+                return Ok((false, None));
+            }
+            self.pinned_host_id = Some(target_host.clone());
+            let delta = self.append_delta(
+                self.epoch,
+                DeltaKind::StatusChanged,
+                format!("pinned to host {target_host}"),
+                None,
+                serde_json::json!({
+                    "pinned_host_id": target_host,
+                    "host_id": self.host_id,
+                    "reason": reason.into(),
+                }),
+                timestamp_ms,
+            )?;
+            return Ok((false, Some(delta)));
+        }
+
+        // Pending / unassigned: restrict pool claiming exclusively to target_host.
+        if self.host_id.is_unassigned() {
+            if self.pinned_host_id.as_ref() == Some(&target_host) {
+                return Ok((false, None));
+            }
+            self.pinned_host_id = Some(target_host.clone());
+            let delta = self.append_delta(
+                self.epoch,
+                DeltaKind::StatusChanged,
+                format!("pinned to host {target_host} (pending claim)"),
+                None,
+                serde_json::json!({
+                    "pinned_host_id": target_host,
+                    "host_id": self.host_id,
+                    "reason": reason.into(),
+                }),
+                timestamp_ms,
+            )?;
+            return Ok((false, Some(delta)));
+        }
+
+        // Assigned to a different host: require explicit force_migrate to fence and move.
+        if !force_migrate {
+            return Err(SessionError::ActiveOnDifferentHost {
+                session_id: self.session_id.clone(),
+                current_host: self.host_id.clone(),
+                target_host,
+            });
+        }
+
+        self.pinned_host_id = Some(target_host.clone());
+        let delta = self.migrate(target_host, checkpoint_cas_digest, reason, timestamp_ms)?;
+        Ok((true, Some(delta)))
+    }
+
+    /// Remove any host pin so the session may float across eligible runners.
+    pub fn unpin(&mut self, timestamp_ms: u64) -> Result<Option<SemanticDelta>, SessionError> {
+        if self.status == SessionStatus::Terminated {
+            return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+        let Some(prev) = self.pinned_host_id.take() else {
+            return Ok(None);
+        };
+        let delta = self.append_delta(
+            self.epoch,
+            DeltaKind::StatusChanged,
+            format!("unpinned from host {prev}"),
+            None,
+            serde_json::json!({
+                "previous_pinned_host_id": prev,
+                "pinned_host_id": Value::Null,
+            }),
+            timestamp_ms,
+        )?;
+        Ok(Some(delta))
     }
 
     /// Return all semantic deltas with sequence number strictly greater than `since_seq`.
@@ -694,5 +825,68 @@ mod tests {
             session.release_to_pool("cleanup", 231),
             Err(SessionError::Terminated(SessionId::new("sess-pool")))
         );
+    }
+
+    #[test]
+    fn host_pin_blocks_other_hosts_and_force_migrates_active_session() {
+        let mut pending = SessionState::new_pending(SessionId::new("sess-pin"), 100);
+        let (migrated, delta) = pending
+            .pin_to_host(HostId::new("host-a"), false, None, "gpu_required", 110)
+            .expect("pin pending");
+        assert!(!migrated);
+        assert!(delta.is_some());
+        assert_eq!(pending.pinned_host_id, Some(HostId::new("host-a")));
+
+        // Wrong host cannot claim a pinned session.
+        assert_eq!(
+            pending.claim_by_host(HostId::new("host-b"), 120),
+            Err(SessionError::PinnedToHost {
+                session_id: SessionId::new("sess-pin"),
+                pinned_host: HostId::new("host-a"),
+                target_host: HostId::new("host-b"),
+            })
+        );
+
+        // Pinned host claims cleanly.
+        pending
+            .claim_by_host(HostId::new("host-a"), 130)
+            .expect("host-a claim succeeds");
+        assert_eq!(pending.host_id, HostId::new("host-a"));
+        assert_eq!(pending.epoch, Epoch(1));
+
+        // Pinning an active session to another host without force_migrate fails cleanly.
+        assert_eq!(
+            pending.pin_to_host(HostId::new("host-b"), false, None, "move", 140),
+            Err(SessionError::ActiveOnDifferentHost {
+                session_id: SessionId::new("sess-pin"),
+                current_host: HostId::new("host-a"),
+                target_host: HostId::new("host-b"),
+            })
+        );
+
+        // Passing force_migrate=true re-pins, advances epoch, and migrates immediately.
+        let (migrated, mig_delta) = pending
+            .pin_to_host(
+                HostId::new("host-b"),
+                true,
+                Some("sha256-ckpt".to_string()),
+                "operator_force_pin",
+                150,
+            )
+            .expect("force pin migrates");
+        assert!(migrated);
+        assert_eq!(pending.host_id, HostId::new("host-b"));
+        assert_eq!(pending.pinned_host_id, Some(HostId::new("host-b")));
+        assert_eq!(pending.epoch, Epoch(2));
+        assert_eq!(mig_delta.expect("delta").kind, DeltaKind::Migrated);
+
+        // Unpin clears the pin and allows migration to another host.
+        let unpin_delta = pending.unpin(160).expect("unpin");
+        assert!(unpin_delta.is_some());
+        assert_eq!(pending.pinned_host_id, None);
+        pending
+            .migrate(HostId::new("host-c"), None, "floating", 170)
+            .expect("migrate after unpin");
+        assert_eq!(pending.host_id, HostId::new("host-c"));
     }
 }

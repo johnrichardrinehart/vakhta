@@ -25,6 +25,7 @@ use crate::{
     MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
     MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
     MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
+    MIGRATION_008_SESSION_HOST_PIN,
 };
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
@@ -921,6 +922,10 @@ impl PgProjectionStore {
             .batch_execute(MIGRATION_007_MULTI_USER_AUTHZ)
             .await
             .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_008_SESSION_HOST_PIN)
+            .await
+            .map_err(pg_err)?;
         Ok(())
     }
 
@@ -933,6 +938,7 @@ impl PgProjectionStore {
         let emb_json = serde_json::to_value(embedding)?;
         let parent_id = session.parent_session_id.as_ref().map(SessionId::as_str);
         let root_id = session.root_session_id.as_ref().map(SessionId::as_str);
+        let pinned_host = session.pinned_host_id.as_ref().map(HostId::as_str);
         self.client
             .lock()
             .await
@@ -942,9 +948,10 @@ impl PgProjectionStore {
                     session_id, host_id, epoch, status, next_seq,
                     checkpoint_cas_digest, embedding, created_at_ms, updated_at_ms,
                     owner_spiffe_id, parent_session_id, root_session_id,
-                    origin_owner_spiffe_id, halted_by_revocation, halted_reason
+                    origin_owner_spiffe_id, halted_by_revocation, halted_reason,
+                    pinned_host_id
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                 ON CONFLICT (session_id) DO UPDATE SET
                     host_id = EXCLUDED.host_id,
                     epoch = EXCLUDED.epoch,
@@ -967,7 +974,8 @@ impl PgProjectionStore {
                         ELSE sessions.origin_owner_spiffe_id
                     END,
                     halted_by_revocation = EXCLUDED.halted_by_revocation,
-                    halted_reason = EXCLUDED.halted_reason
+                    halted_reason = EXCLUDED.halted_reason,
+                    pinned_host_id = EXCLUDED.pinned_host_id
                 "#,
                 &[
                     &session.session_id.as_str(),
@@ -985,6 +993,7 @@ impl PgProjectionStore {
                     &session.origin_owner_spiffe_id,
                     &session.halted_by_revocation,
                     &session.halted_reason,
+                    &pinned_host,
                 ],
             )
             .await
@@ -1021,7 +1030,8 @@ impl PgProjectionStore {
                 SELECT session_id, host_id, epoch, status, next_seq,
                        checkpoint_cas_digest, created_at_ms, updated_at_ms,
                        owner_spiffe_id, parent_session_id, root_session_id,
-                       origin_owner_spiffe_id, halted_by_revocation, halted_reason
+                       origin_owner_spiffe_id, halted_by_revocation, halted_reason,
+                       pinned_host_id
                 FROM sessions
                 WHERE session_id = $1
                 "#,
@@ -1083,7 +1093,8 @@ impl PgProjectionStore {
                 SELECT session_id, host_id, epoch, status, next_seq,
                        checkpoint_cas_digest, created_at_ms, updated_at_ms,
                        owner_spiffe_id, parent_session_id, root_session_id,
-                       origin_owner_spiffe_id, halted_by_revocation, halted_reason
+                       origin_owner_spiffe_id, halted_by_revocation, halted_reason,
+                       pinned_host_id
                 FROM sessions
                 ORDER BY session_id ASC
                 "#,
@@ -3899,6 +3910,7 @@ fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
     Ok(SessionState {
         session_id: SessionId::new(row.get::<_, String>(0)),
         host_id: HostId::new(row.get::<_, String>(1)),
+        pinned_host_id: row.get::<_, Option<String>>(14).map(HostId::new),
         epoch: Epoch(to_u64(row.get(2))?),
         status: parse_session_status(row.get::<_, &str>(3))?,
         next_seq: to_u64(row.get(4))?,
