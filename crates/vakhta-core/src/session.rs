@@ -171,12 +171,28 @@ pub struct SessionState {
     pub next_seq: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_spiffe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_owner_spiffe_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub halted_by_revocation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halted_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_cas_digest: Option<String>,
     #[serde(default)]
     pub applied_steering_ids: BTreeSet<String>,
     #[serde(default)]
     pub deltas: Vec<SemanticDelta>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SessionState {
@@ -191,6 +207,12 @@ impl SessionState {
             next_seq: 1,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            owner_spiffe_id: String::new(),
+            parent_session_id: None,
+            root_session_id: None,
+            origin_owner_spiffe_id: String::new(),
+            halted_by_revocation: false,
+            halted_reason: None,
             checkpoint_cas_digest: None,
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
@@ -208,10 +230,32 @@ impl SessionState {
             next_seq: 1,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            owner_spiffe_id: String::new(),
+            parent_session_id: None,
+            root_session_id: None,
+            origin_owner_spiffe_id: String::new(),
+            halted_by_revocation: false,
+            halted_reason: None,
             checkpoint_cas_digest: None,
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }
+    }
+
+    /// Return the originating owner SPIFFE ID for fork lineage governance.
+    #[must_use]
+    pub fn effective_origin_owner(&self) -> &str {
+        if !self.origin_owner_spiffe_id.is_empty() {
+            &self.origin_owner_spiffe_id
+        } else {
+            &self.owner_spiffe_id
+        }
+    }
+
+    /// Return the root session ID for fork lineage governance.
+    #[must_use]
+    pub fn effective_root_session_id(&self) -> &SessionId {
+        self.root_session_id.as_ref().unwrap_or(&self.session_id)
     }
 
     /// Assign or transfer this session to `new_host`, advancing the fencing epoch on re-claims.

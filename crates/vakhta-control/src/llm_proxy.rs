@@ -215,6 +215,24 @@ pub struct PublicLlmRouteView {
     pub window_secs: Option<u64>,
 }
 
+/// Billing ownership and collaborative split attribution passed into `LlmGateway::proxy_request_with_billing`.
+#[derive(Debug, Clone, Default)]
+pub struct LlmBillingScope {
+    /// Ordered credential owner SPIFFE IDs eligible for this request (first entry is preferred
+    /// when executing deficit-weighted fractional splits). Empty disables owner filtering for
+    /// legacy unscoped requests.
+    pub eligible_owners: Vec<String>,
+    /// Allow `scope == "org"` shared pool credentials as fallback when personal credentials are
+    /// absent or exhausted.
+    pub allow_org_pool: bool,
+    /// Optional human SPIFFE ID that invoked this turn (e.g., collaborator steering a session).
+    pub actor_spiffe_id: Option<String>,
+    /// Optional active collaborative share ID governing billing for this turn.
+    pub split_agreement_id: Option<String>,
+    /// Optional JSON allocation map `{ "<spiffe_id>": pct }` recorded in `llm_usage_ledger`.
+    pub split_allocations_json: Option<Value>,
+}
+
 /// Public, secret-free credential account view returned by login and credential endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicCredentialView {
@@ -222,6 +240,10 @@ pub struct PublicCredentialView {
     pub provider_name: String,
     pub label: String,
     pub auth_kind: String,
+    #[serde(default)]
+    pub owner_spiffe_id: String,
+    #[serde(default)]
+    pub scope: String,
     pub priority: i32,
     pub enabled: bool,
     pub has_secret: bool,
@@ -313,6 +335,12 @@ pub struct LoginProviderReq {
     pub label: Option<String>,
     #[serde(default)]
     pub auth_kind: Option<String>,
+    /// Owner SPIFFE identity stamped server-side from the authenticated caller.
+    #[serde(skip_deserializing, default)]
+    pub owner_spiffe_id: Option<String>,
+    /// Credential visibility/billing scope: `"personal"` (default), `"team"`, or `"org"`.
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
     #[serde(default)]
@@ -727,7 +755,11 @@ impl LlmGateway {
         let existing = guard
             .credentials
             .values()
-            .find(|c| c.provider_name == rec.provider_name && c.label == rec.label)
+            .find(|c| {
+                c.owner_spiffe_id == rec.owner_spiffe_id
+                    && c.provider_name == rec.provider_name
+                    && c.label == rec.label
+            })
             .cloned();
         if let Some(old) = existing {
             let mut merged = rec.clone();
@@ -1509,7 +1541,33 @@ impl LlmGateway {
                 }
             });
 
-        let existing_creds = self.db_list_credentials(Some(name)).await?;
+        let owner_spiffe_id = req
+            .owner_spiffe_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let scope = match req
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None | Some("personal") => "personal".to_string(),
+            Some("team") => "team".to_string(),
+            Some("org") => "org".to_string(),
+            Some(other) => {
+                return Err(LlmProxyError::InvalidRouteConfig(format!(
+                    "unsupported credential scope '{other}' (expected personal, team, or org)"
+                )));
+            }
+        };
+
+        let all_existing_creds = self.db_list_credentials(Some(name)).await?;
+        let existing_creds: Vec<&LlmCredentialRecord> = all_existing_creds
+            .iter()
+            .filter(|c| c.owner_spiffe_id == owner_spiffe_id || c.owner_spiffe_id.is_empty())
+            .collect();
         let explicit_label = req
             .label
             .as_deref()
@@ -1520,11 +1578,12 @@ impl LlmGateway {
         let matched_by_fingerprint = account_fingerprint.as_deref().and_then(|fp| {
             existing_creds
                 .iter()
+                .copied()
                 .find(|c| c.account_fingerprint.as_deref() == Some(fp))
         });
 
         let (label, deduplicated) = if let Some(prev) = matched_by_fingerprint {
-            // Same upstream account or identical API key: update the existing account in place
+            // Same upstream account or identical API key for this owner: update in place
             // instead of spawning a redundant overflow slot.
             (prev.label.clone(), true)
         } else if let Some(lbl) = explicit_label {
@@ -1545,17 +1604,36 @@ impl LlmGateway {
             }
         });
 
+        let base_cred_id = format!("cred-{name}-{}", sanitize_slug(&label));
         let cred_id = existing_creds
             .iter()
             .find(|c| c.label == label)
             .map(|c| c.id.clone())
-            .unwrap_or_else(|| format!("cred-{name}-{}", sanitize_slug(&label)));
+            .unwrap_or_else(|| {
+                let id_taken = all_existing_creds.iter().any(|c| c.id == base_cred_id);
+                if id_taken && !owner_spiffe_id.is_empty() {
+                    let owner_tag = owner_spiffe_id
+                        .rsplit('/')
+                        .next()
+                        .map(sanitize_slug)
+                        .unwrap_or_else(|| "user".to_string());
+                    let short_hash = &sha256_hex(&owner_spiffe_id)[..6];
+                    format!(
+                        "cred-{name}-{owner_tag}-{short_hash}-{}",
+                        sanitize_slug(&label)
+                    )
+                } else {
+                    base_cred_id
+                }
+            });
 
         let cred_rec = LlmCredentialRecord {
             id: cred_id.clone(),
             provider_name: name.to_string(),
             label: label.clone(),
             auth_kind: auth_kind.clone(),
+            owner_spiffe_id,
+            scope,
             priority,
             enabled: true,
             secret_value: secret_trimmed,
@@ -1763,6 +1841,68 @@ impl LlmGateway {
             .await?;
         let agg = aggs.iter().find(|a| a.credential_id == cred.id);
         Ok(build_credential_view(&cred, agg, now))
+    }
+
+    /// Look up one credential's secret-free metadata by ID or label.
+    pub async fn find_credential(
+        &self,
+        provider_name: &str,
+        id_or_label: &str,
+    ) -> Result<Option<PublicCredentialView>, LlmProxyError> {
+        let now = now_ms();
+        let creds = self.db_list_credentials(Some(provider_name)).await?;
+        let Some(cred) = creds
+            .into_iter()
+            .find(|c| c.id == id_or_label || c.label == id_or_label)
+        else {
+            return Ok(None);
+        };
+        let aggs = self
+            .db_summarize_credential_usage(Some(provider_name), None)
+            .await?;
+        let agg = aggs.iter().find(|a| a.credential_id == cred.id);
+        Ok(Some(build_credential_view(&cred, agg, now)))
+    }
+
+    /// Total historical USD spend recorded for `session_id` (used to disclose sunk cost on invites).
+    pub async fn session_spent_usd(&self, session_id: &str) -> Result<f64, LlmProxyError> {
+        if let Some(ref pg) = self.pg {
+            return pg
+                .session_total_spent_usd(session_id)
+                .await
+                .map_err(|e| LlmProxyError::Storage(e.to_string()));
+        }
+        let guard = self.memory.read().expect("llm store poisoned");
+        let sum = guard
+            .usage
+            .iter()
+            .filter(|u| u.session_id.as_deref() == Some(session_id))
+            .map(|u| u.estimated_cost_usd)
+            .sum();
+        Ok(sum)
+    }
+
+    /// Cumulative USD spend per `billed_owner_spiffe_id` on `session_id` since `since_ms`.
+    pub async fn session_spent_by_owner_since(
+        &self,
+        session_id: &str,
+        since_ms: u64,
+    ) -> Result<BTreeMap<String, f64>, LlmProxyError> {
+        if let Some(ref pg) = self.pg {
+            return pg
+                .session_spent_by_owner_since(session_id, since_ms)
+                .await
+                .map_err(|e| LlmProxyError::Storage(e.to_string()));
+        }
+        let guard = self.memory.read().expect("llm store poisoned");
+        let mut out: BTreeMap<String, f64> = BTreeMap::new();
+        for u in &guard.usage {
+            if u.session_id.as_deref() == Some(session_id) && u.created_at_ms >= since_ms {
+                let owner = u.billed_owner_spiffe_id.clone().unwrap_or_default();
+                *out.entry(owner).or_insert(0.0) += u.estimated_cost_usd;
+            }
+        }
+        Ok(out)
     }
 
     /// Remove a credential account from a provider.
@@ -2421,6 +2561,35 @@ impl LlmGateway {
         session_id: Option<String>,
         caller_spiffe_id: String,
     ) -> Result<Response, LlmProxyError> {
+        self.proxy_request_with_billing(
+            route_name,
+            method,
+            tail,
+            query,
+            headers,
+            body_bytes,
+            session_id,
+            caller_spiffe_id,
+            LlmBillingScope::default(),
+        )
+        .await
+    }
+
+    /// Proxy a request while strictly binding credential selection and usage attribution to the
+    /// resolved multi-user `LlmBillingScope`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_request_with_billing(
+        &self,
+        route_name: &str,
+        method: Method,
+        tail: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body_bytes: Vec<u8>,
+        session_id: Option<String>,
+        caller_spiffe_id: String,
+        billing: LlmBillingScope,
+    ) -> Result<Response, LlmProxyError> {
         const EPS: f64 = 1e-9;
         let now = now_ms();
 
@@ -2534,14 +2703,26 @@ impl LlmGateway {
             }
         }
 
-        // 5. Build ordered list of eligible credentials (overflow/failover accounts).
+        // 5. Build ordered list of eligible credentials (strictly scoped to allowed owners + org pool).
         let mut eligible_creds: Vec<LlmCredentialRecord> = Vec::new();
         let mut any_budget_exhausted = false;
         let mut any_in_cooldown = false;
+        let enforce_owner_scope = !billing.eligible_owners.is_empty();
 
         for cred in &bundle.credentials {
             if !cred.enabled {
                 continue;
+            }
+            if enforce_owner_scope {
+                let owner_allowed = billing
+                    .eligible_owners
+                    .iter()
+                    .any(|owner| owner == &cred.owner_spiffe_id)
+                    || cred.owner_spiffe_id.is_empty()
+                    || (billing.allow_org_pool && cred.scope == "org");
+                if !owner_allowed {
+                    continue;
+                }
             }
             if cred.cooldown_until_ms > now {
                 any_in_cooldown = true;
@@ -2564,6 +2745,28 @@ impl LlmGateway {
                 continue;
             }
             eligible_creds.push(cred.clone());
+        }
+
+        if enforce_owner_scope {
+            eligible_creds.sort_by(|a, b| {
+                let rank_of = |c: &LlmCredentialRecord| -> usize {
+                    if let Some(pos) = billing
+                        .eligible_owners
+                        .iter()
+                        .position(|o| o == &c.owner_spiffe_id)
+                    {
+                        pos
+                    } else if c.owner_spiffe_id.is_empty() {
+                        billing.eligible_owners.len()
+                    } else {
+                        billing.eligible_owners.len() + 1
+                    }
+                };
+                rank_of(a)
+                    .cmp(&rank_of(b))
+                    .then_with(|| a.priority.cmp(&b.priority))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         let keyless_fallback = eligible_creds.is_empty()
@@ -2623,11 +2826,15 @@ impl LlmGateway {
             eligible_creds.into_iter().map(Some).collect()
         };
 
-        let mut final_resp: Option<(reqwest::Response, Option<String>)> = None;
+        let mut final_resp: Option<(reqwest::Response, Option<String>, Option<String>)> = None;
         let total_attempts = attempts.len();
 
         for (idx, cred_opt) in attempts.into_iter().enumerate() {
             let mut outbound = base_headers.clone();
+            let used_cred_owner = cred_opt
+                .as_ref()
+                .map(|c| c.owner_spiffe_id.clone())
+                .filter(|o| !o.is_empty());
             let used_cred_id = if let Some(ref cred) = cred_opt {
                 apply_header_map(&mut outbound, &cred.extra_headers)?;
                 let secret = match self
@@ -2718,7 +2925,7 @@ impl LlmGateway {
                     drop(upstream_resp);
                     continue;
                 }
-                final_resp = Some((upstream_resp, used_cred_id));
+                final_resp = Some((upstream_resp, used_cred_id, used_cred_owner));
                 break;
             }
 
@@ -2728,11 +2935,11 @@ impl LlmGateway {
                     .db_update_credential_health(cid, 0, None, Some(attempt_now), attempt_now)
                     .await;
             }
-            final_resp = Some((upstream_resp, used_cred_id));
+            final_resp = Some((upstream_resp, used_cred_id, used_cred_owner));
             break;
         }
 
-        let (mut upstream_resp, used_cred_id) = final_resp
+        let (mut upstream_resp, used_cred_id, used_cred_owner) = final_resp
             .ok_or_else(|| LlmProxyError::UpstreamHttp("no upstream response received".into()))?;
 
         // 7. Stream response chunks zero-buffered back to caller while passively extracting tokens.
@@ -2799,6 +3006,10 @@ impl LlmGateway {
                 used_cred_id,
                 session_id,
                 caller_spiffe_id,
+                billing.actor_spiffe_id,
+                used_cred_owner,
+                billing.split_agreement_id,
+                billing.split_allocations_json,
                 status_u16,
                 now_ms(),
             );
@@ -2948,6 +3159,8 @@ fn build_credential_view(
         provider_name: cred.provider_name.clone(),
         label: cred.label.clone(),
         auth_kind: cred.auth_kind.clone(),
+        owner_spiffe_id: cred.owner_spiffe_id.clone(),
+        scope: cred.scope.clone(),
         priority: cred.priority,
         enabled: cred.enabled,
         has_secret,
@@ -3177,6 +3390,7 @@ impl StreamUsageAccumulator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         mut self,
         route_name: &str,
@@ -3184,6 +3398,10 @@ impl StreamUsageAccumulator {
         credential_id: Option<String>,
         session_id: Option<String>,
         caller_spiffe_id: String,
+        actor_spiffe_id: Option<String>,
+        billed_owner_spiffe_id: Option<String>,
+        split_agreement_id: Option<String>,
+        split_allocations_json: Option<Value>,
         http_status: u16,
         created_at_ms: u64,
     ) -> LlmUsageRecord {
@@ -3218,6 +3436,10 @@ impl StreamUsageAccumulator {
             credential_id,
             session_id,
             caller_spiffe_id,
+            actor_spiffe_id,
+            billed_owner_spiffe_id,
+            split_agreement_id,
+            split_allocations_json,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cache_read_tokens: self.cache_read_tokens,

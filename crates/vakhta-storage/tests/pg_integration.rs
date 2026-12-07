@@ -19,8 +19,9 @@ use vakhta_core::session::{
 };
 use vakhta_storage::cas::StorageError;
 use vakhta_storage::pg::{
-    EMBEDDING_DIM, HybridRrfConfig, LlmCredentialRecord, LlmProviderModelRecord, LlmProviderRecord,
-    LlmUsageRecord, PgProjectionStore,
+    AuthzPrincipalRecord, CedarPolicyRecord, EMBEDDING_DIM, HybridRrfConfig, LlmCredentialRecord,
+    LlmProviderModelRecord, LlmProviderRecord, LlmUsageRecord, PermissionBundleRecord,
+    PgProjectionStore, PrincipalGrantRecord, RunnerRegistryRecord, SessionShareRecord,
 };
 
 struct EphemeralPostgres {
@@ -729,6 +730,10 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             credential_id: Some("cred-1".to_string()),
             session_id: Some("sess-1".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-0".to_string(),
+            actor_spiffe_id: None,
+            billed_owner_spiffe_id: None,
+            split_agreement_id: None,
+            split_allocations_json: None,
             input_tokens: 1_000,
             output_tokens: 500,
             cache_read_tokens: 200,
@@ -746,6 +751,10 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             credential_id: Some("cred-2".to_string()),
             session_id: Some("sess-2".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/uz801-1".to_string(),
+            actor_spiffe_id: None,
+            billed_owner_spiffe_id: None,
+            split_agreement_id: None,
+            split_allocations_json: None,
             input_tokens: 2_000,
             output_tokens: 1_000,
             cache_read_tokens: 0,
@@ -763,6 +772,10 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             credential_id: Some("cred-or".to_string()),
             session_id: Some("sess-2".to_string()),
             caller_spiffe_id: "spiffe://vakhta.internal/host/framie".to_string(),
+            actor_spiffe_id: None,
+            billed_owner_spiffe_id: None,
+            split_agreement_id: None,
+            split_allocations_json: None,
             input_tokens: 4_000,
             output_tokens: 500,
             cache_read_tokens: 0,
@@ -827,6 +840,8 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             provider_name: "anthropic".to_string(),
             label: "overflow".to_string(),
             auth_kind: "api_key".to_string(),
+            owner_spiffe_id: "spiffe://vakhta.internal/human/alice".to_string(),
+            scope: "personal".to_string(),
             priority: 20,
             enabled: true,
             secret_value: Some("sk-ant-overflow".to_string()),
@@ -855,6 +870,8 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
             provider_name: "anthropic".to_string(),
             label: "primary".to_string(),
             auth_kind: "api_key".to_string(),
+            owner_spiffe_id: "spiffe://vakhta.internal/human/alice".to_string(),
+            scope: "personal".to_string(),
             priority: 10,
             enabled: true,
             secret_value: Some("sk-ant-primary".to_string()),
@@ -969,4 +986,215 @@ async fn pg_llm_usage_ledger_records_and_aggregates_across_windows() {
     assert_eq!(models.len(), 2);
     assert!(models[0].enabled);
     assert!(!models[1].enabled);
+}
+
+#[tokio::test]
+async fn pg_multi_user_authz_shares_and_recursive_fork_revocation() {
+    let Some(pg) = EphemeralPostgres::start().await else {
+        return;
+    };
+    let store = PgProjectionStore::connect(&pg.dsn())
+        .await
+        .expect("connect pg");
+    store.migrate().await.expect("migrate pg");
+
+    let alice = "spiffe://corp.example/human/alice";
+    let bob = "spiffe://corp.example/human/bob";
+    let carol = "spiffe://corp.example/human/carol";
+
+    // Principals, operator bundles, direct grants, and dynamic Cedar policies.
+    store
+        .upsert_authz_principal(&AuthzPrincipalRecord {
+            spiffe_id: alice.to_string(),
+            kind: "human".to_string(),
+            display_name: Some("Alice".to_string()),
+            attributes: BTreeMap::from([("dept".to_string(), serde_json::json!("eng"))]),
+            active: true,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert principal");
+    assert_eq!(store.list_authz_principals().await.expect("list").len(), 1);
+
+    store
+        .upsert_permission_bundle(&PermissionBundleRecord {
+            name: "auditor".to_string(),
+            description: "Read-only session audit".to_string(),
+            actions: vec![
+                "session:list".to_string(),
+                "session:read_metadata".to_string(),
+                "credential:read_metadata".to_string(),
+            ],
+            resource_selector: "*".to_string(),
+            effect: "permit".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert bundle");
+    store
+        .upsert_principal_grant(&PrincipalGrantRecord {
+            grant_id: "grant-carol-auditor".to_string(),
+            principal_spiffe_id: carol.to_string(),
+            action: None,
+            bundle_name: Some("auditor".to_string()),
+            resource_selector: "*".to_string(),
+            effect: "permit".to_string(),
+            conditions: serde_json::json!({}),
+            granted_by: alice.to_string(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            created_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert grant");
+    store
+        .upsert_cedar_policy(&CedarPolicyRecord {
+            policy_id: "pol-audit".to_string(),
+            description: "Deny deleting prod sessions".to_string(),
+            cedar_src: "forbid(principal, action == Action::\"session:terminate\", resource);"
+                .to_string(),
+            enabled: true,
+            updated_by: alice.to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert cedar policy");
+    assert_eq!(
+        store
+            .list_permission_bundles()
+            .await
+            .expect("bundles")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.list_principal_grants().await.expect("grants").len(),
+        1
+    );
+    assert_eq!(
+        store.list_cedar_policies().await.expect("policies").len(),
+        1
+    );
+
+    // Runner tenancy registry.
+    store
+        .upsert_runner_registry(&RunnerRegistryRecord {
+            host_id: "alice-laptop".to_string(),
+            owner_spiffe_id: Some(alice.to_string()),
+            tenancy: "personal".to_string(),
+            isolation_tier: "host_process".to_string(),
+            allow_collaborators: false,
+            attestation_kind: Some("oidc_pki".to_string()),
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("upsert runner");
+    assert_eq!(
+        store.list_runner_registry().await.expect("runners").len(),
+        1
+    );
+
+    // Session S owned by Alice -> fork S1 owned by Bob -> transitive fork S2 owned by Bob.
+    let mut s_root = SessionState::new(SessionId::new("sess-root"), HostId::new("fleet-1"), 1_000);
+    s_root.owner_spiffe_id = alice.to_string();
+    s_root.origin_owner_spiffe_id = alice.to_string();
+    store
+        .upsert_session(&s_root, &[])
+        .await
+        .expect("upsert root");
+
+    let mut s_fork1 =
+        SessionState::new(SessionId::new("sess-fork-1"), HostId::new("fleet-1"), 2_000);
+    s_fork1.owner_spiffe_id = bob.to_string();
+    s_fork1.parent_session_id = Some(SessionId::new("sess-root"));
+    s_fork1.root_session_id = Some(SessionId::new("sess-root"));
+    s_fork1.origin_owner_spiffe_id = alice.to_string();
+    store
+        .upsert_session(&s_fork1, &[])
+        .await
+        .expect("upsert fork1");
+
+    let mut s_fork2 =
+        SessionState::new(SessionId::new("sess-fork-2"), HostId::new("fleet-1"), 3_000);
+    s_fork2.owner_spiffe_id = bob.to_string();
+    s_fork2.parent_session_id = Some(SessionId::new("sess-fork-1"));
+    s_fork2.root_session_id = Some(SessionId::new("sess-root"));
+    s_fork2.origin_owner_spiffe_id = alice.to_string();
+    store
+        .upsert_session(&s_fork2, &[])
+        .await
+        .expect("upsert fork2");
+
+    // Share S with Bob, then revoke and assert both S1 and S2 cascade-halt atomically.
+    store
+        .upsert_session_share(&SessionShareRecord {
+            share_id: "share-1".to_string(),
+            session_id: "sess-root".to_string(),
+            owner_spiffe_id: alice.to_string(),
+            grantee_spiffe_id: bob.to_string(),
+            mode: "collaborative".to_string(),
+            permissions: vec!["session:steer".to_string(), "session:fork".to_string()],
+            invite_brief: Some("Need review on parser edge case".to_string()),
+            invite_goal: Some("Fix parser crash".to_string()),
+            billing_mode: "marginal_split".to_string(),
+            grantee_cost_pct: 50,
+            sunk_cost_usd_at_invite: 1.25,
+            join_turn_seq: Some(4),
+            status: "accepted".to_string(),
+            accepted_at_ms: Some(1_500),
+            revoked_at_ms: None,
+            revoked_by: None,
+            revoke_reason: None,
+            created_at_ms: 1_200,
+            updated_at_ms: 1_500,
+        })
+        .await
+        .expect("upsert share");
+
+    let mut halted = store
+        .revoke_session_share_and_halt_forks(
+            "share-1",
+            "sess-root",
+            bob,
+            alice,
+            "owner annulled collaboration",
+            5_000,
+        )
+        .await
+        .expect("revoke and halt");
+    halted.sort();
+    assert_eq!(
+        halted,
+        vec!["sess-fork-1".to_string(), "sess-fork-2".to_string()]
+    );
+
+    let f1 = store
+        .get_session(&SessionId::new("sess-fork-1"))
+        .await
+        .expect("get f1")
+        .expect("f1 exists");
+    assert!(f1.halted_by_revocation);
+    assert_eq!(f1.status, vakhta_core::session::SessionStatus::Terminated);
+    let f2 = store
+        .get_session(&SessionId::new("sess-fork-2"))
+        .await
+        .expect("get f2")
+        .expect("f2 exists");
+    assert!(f2.halted_by_revocation);
+    assert_eq!(f2.status, vakhta_core::session::SessionStatus::Terminated);
+
+    // Root session remains untouched and active.
+    let root_after = store
+        .get_session(&SessionId::new("sess-root"))
+        .await
+        .expect("get root")
+        .expect("root exists");
+    assert!(!root_after.halted_by_revocation);
+    assert_eq!(
+        root_after.status,
+        vakhta_core::session::SessionStatus::Active
+    );
 }

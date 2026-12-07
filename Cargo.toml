@@ -19,6 +19,7 @@ publish = false
 [workspace.dependencies]
 axum = { version = "0.8", features = ["json", "tokio", "http1"] }
 base64 = "0.22"
+cedar-policy = "4"
 clap = { version = "4", features = ["derive", "env"] }
 futures-core = "0.3"
 hmac = "0.12"

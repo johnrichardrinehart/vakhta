@@ -238,6 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
+    cp.load_authz_from_pg().await?;
     {
         let gateway = Arc::clone(cp.llm_gateway());
         tokio::spawn(async move {

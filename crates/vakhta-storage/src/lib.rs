@@ -24,12 +24,17 @@ pub const MIGRATION_005_LLM_OAUTH_TOKENS: &str =
 pub const MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT: &str =
     include_str!("../migrations/006_llm_credential_account_fingerprint.sql");
 
+/// Multi-user ownership, fork lineage, consent-gated collaboration shares,
+/// atomic permissions, Cedar policies, and runner tenancy migration.
+pub const MIGRATION_007_MULTI_USER_AUTHZ: &str =
+    include_str!("../migrations/007_multi_user_authz.sql");
+
 #[cfg(test)]
 mod tests {
     use super::{
         MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
         MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
-        MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT,
+        MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
     };
 
     #[test]
@@ -77,5 +82,16 @@ mod tests {
         );
         assert!(MIGRATION_005_LLM_OAUTH_TOKENS.contains("refresh_token"));
         assert!(MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT.contains("account_fingerprint"));
+        assert!(MIGRATION_007_MULTI_USER_AUTHZ.contains("owner_spiffe_id"));
+        assert!(
+            MIGRATION_007_MULTI_USER_AUTHZ.contains("CREATE TABLE IF NOT EXISTS session_shares")
+        );
+        assert!(
+            MIGRATION_007_MULTI_USER_AUTHZ
+                .contains("CREATE TABLE IF NOT EXISTS authz_cedar_policies")
+        );
+        assert!(
+            MIGRATION_007_MULTI_USER_AUTHZ.contains("CREATE TABLE IF NOT EXISTS runner_registry")
+        );
     }
 }

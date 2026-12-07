@@ -24,7 +24,7 @@ use crate::cas::StorageError;
 use crate::{
     MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
     MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
-    MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT,
+    MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
 };
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
@@ -77,6 +77,14 @@ pub struct LlmUsageRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub caller_spiffe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_spiffe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_owner_spiffe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_agreement_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_allocations_json: Option<Value>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -130,6 +138,10 @@ pub struct LlmProviderRecord {
     pub updated_at_ms: u64,
 }
 
+fn default_credential_scope() -> String {
+    "personal".to_string()
+}
+
 /// Dynamic provider credential account stored in PostgreSQL `llm_provider_credentials`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmCredentialRecord {
@@ -137,6 +149,10 @@ pub struct LlmCredentialRecord {
     pub provider_name: String,
     pub label: String,
     pub auth_kind: String,
+    #[serde(default)]
+    pub owner_spiffe_id: String,
+    #[serde(default = "default_credential_scope")]
+    pub scope: String,
     pub priority: i32,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +239,120 @@ pub struct LlmProviderModelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
     pub discovered_at_ms: u64,
+}
+
+/// Registered principal identity and attributes stored in PostgreSQL `authz_principals`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthzPrincipalRecord {
+    pub spiffe_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, Value>,
+    pub active: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Operator-defined bundle of atomic permissions stored in PostgreSQL `authz_permission_bundles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionBundleRecord {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    pub resource_selector: String,
+    pub effect: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Atomic permission or bundle grant attached to a principal in PostgreSQL `authz_principal_grants`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrincipalGrantRecord {
+    pub grant_id: String,
+    pub principal_spiffe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_name: Option<String>,
+    pub resource_selector: String,
+    pub effect: String,
+    #[serde(default)]
+    pub conditions: Value,
+    pub granted_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+/// Dynamic Cedar policy stored in PostgreSQL `authz_cedar_policies`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CedarPolicyRecord {
+    pub policy_id: String,
+    #[serde(default)]
+    pub description: String,
+    pub cedar_src: String,
+    pub enabled: bool,
+    pub updated_by: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Consent-gated session share and billing agreement stored in PostgreSQL `session_shares`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionShareRecord {
+    pub share_id: String,
+    pub session_id: String,
+    pub owner_spiffe_id: String,
+    pub grantee_spiffe_id: String,
+    /// `"read_only"` or `"collaborative"`.
+    pub mode: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_goal: Option<String>,
+    /// `"none"`, `"entire_session_split"`, `"marginal_split"`, or `"per_turn_actor"`.
+    pub billing_mode: String,
+    /// Grantee share percentage (`0..=100`).
+    pub grantee_cost_pct: u8,
+    pub sunk_cost_usd_at_invite: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_turn_seq: Option<u64>,
+    /// `"pending"`, `"accepted"`, `"declined"`, or `"revoked"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_reason: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Runner ownership and isolation tier metadata stored in PostgreSQL `runner_registry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerRegistryRecord {
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_spiffe_id: Option<String>,
+    /// `"fleet"` or `"personal"`.
+    pub tenancy: String,
+    /// `"host_process"`, `"os_user"`, `"container"`, or `"microvm"`.
+    pub isolation_tier: String,
+    pub allow_collaborators: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_kind: Option<String>,
+    pub updated_at_ms: u64,
 }
 
 /// Encode a dense `f32` embedding as a pgvector `halfvec(384)` text literal.
@@ -787,6 +917,10 @@ impl PgProjectionStore {
             .batch_execute(MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT)
             .await
             .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_007_MULTI_USER_AUTHZ)
+            .await
+            .map_err(pg_err)?;
         Ok(())
     }
 
@@ -797,6 +931,8 @@ impl PgProjectionStore {
         embedding: &[f32],
     ) -> Result<(), StorageError> {
         let emb_json = serde_json::to_value(embedding)?;
+        let parent_id = session.parent_session_id.as_ref().map(SessionId::as_str);
+        let root_id = session.root_session_id.as_ref().map(SessionId::as_str);
         self.client
             .lock()
             .await
@@ -804,9 +940,11 @@ impl PgProjectionStore {
                 r#"
                 INSERT INTO sessions (
                     session_id, host_id, epoch, status, next_seq,
-                    checkpoint_cas_digest, embedding, created_at_ms, updated_at_ms
+                    checkpoint_cas_digest, embedding, created_at_ms, updated_at_ms,
+                    owner_spiffe_id, parent_session_id, root_session_id,
+                    origin_owner_spiffe_id, halted_by_revocation, halted_reason
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 ON CONFLICT (session_id) DO UPDATE SET
                     host_id = EXCLUDED.host_id,
                     epoch = EXCLUDED.epoch,
@@ -817,7 +955,19 @@ impl PgProjectionStore {
                         WHEN jsonb_array_length(EXCLUDED.embedding) > 0 THEN EXCLUDED.embedding
                         ELSE sessions.embedding
                     END,
-                    updated_at_ms = EXCLUDED.updated_at_ms
+                    updated_at_ms = EXCLUDED.updated_at_ms,
+                    owner_spiffe_id = CASE
+                        WHEN EXCLUDED.owner_spiffe_id <> '' THEN EXCLUDED.owner_spiffe_id
+                        ELSE sessions.owner_spiffe_id
+                    END,
+                    parent_session_id = COALESCE(EXCLUDED.parent_session_id, sessions.parent_session_id),
+                    root_session_id = COALESCE(EXCLUDED.root_session_id, sessions.root_session_id),
+                    origin_owner_spiffe_id = CASE
+                        WHEN EXCLUDED.origin_owner_spiffe_id <> '' THEN EXCLUDED.origin_owner_spiffe_id
+                        ELSE sessions.origin_owner_spiffe_id
+                    END,
+                    halted_by_revocation = EXCLUDED.halted_by_revocation,
+                    halted_reason = EXCLUDED.halted_reason
                 "#,
                 &[
                     &session.session_id.as_str(),
@@ -829,6 +979,12 @@ impl PgProjectionStore {
                     &emb_json,
                     &to_i64(session.created_at_ms)?,
                     &to_i64(session.updated_at_ms)?,
+                    &session.owner_spiffe_id,
+                    &parent_id,
+                    &root_id,
+                    &session.origin_owner_spiffe_id,
+                    &session.halted_by_revocation,
+                    &session.halted_reason,
                 ],
             )
             .await
@@ -863,7 +1019,9 @@ impl PgProjectionStore {
             .query_opt(
                 r#"
                 SELECT session_id, host_id, epoch, status, next_seq,
-                       checkpoint_cas_digest, created_at_ms, updated_at_ms
+                       checkpoint_cas_digest, created_at_ms, updated_at_ms,
+                       owner_spiffe_id, parent_session_id, root_session_id,
+                       origin_owner_spiffe_id, halted_by_revocation, halted_reason
                 FROM sessions
                 WHERE session_id = $1
                 "#,
@@ -923,7 +1081,9 @@ impl PgProjectionStore {
             .query(
                 r#"
                 SELECT session_id, host_id, epoch, status, next_seq,
-                       checkpoint_cas_digest, created_at_ms, updated_at_ms
+                       checkpoint_cas_digest, created_at_ms, updated_at_ms,
+                       owner_spiffe_id, parent_session_id, root_session_id,
+                       origin_owner_spiffe_id, halted_by_revocation, halted_reason
                 FROM sessions
                 ORDER BY session_id ASC
                 "#,
@@ -2401,10 +2561,12 @@ impl PgProjectionStore {
                 r#"
                 INSERT INTO llm_usage_ledger (
                     route_name, model_id, credential_id, session_id, caller_spiffe_id,
+                    actor_spiffe_id, billed_owner_spiffe_id, split_agreement_id,
+                    split_allocations_json,
                     input_tokens, output_tokens, cache_read_tokens,
                     estimated_cost_usd, http_status, created_at_ms
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 "#,
                 &[
                     &rec.route_name,
@@ -2412,6 +2574,10 @@ impl PgProjectionStore {
                     &rec.credential_id,
                     &rec.session_id,
                     &rec.caller_spiffe_id,
+                    &rec.actor_spiffe_id,
+                    &rec.billed_owner_spiffe_id,
+                    &rec.split_agreement_id,
+                    &rec.split_allocations_json,
                     &to_i64(rec.input_tokens)?,
                     &to_i64(rec.output_tokens)?,
                     &to_i64(rec.cache_read_tokens)?,
@@ -2639,7 +2805,8 @@ impl PgProjectionStore {
             .execute(
                 r#"
                 INSERT INTO llm_provider_credentials (
-                    id, provider_name, label, auth_kind, priority, enabled,
+                    id, provider_name, label, auth_kind, owner_spiffe_id, scope,
+                    priority, enabled,
                     secret_value, refresh_token, expires_at_ms, account_fingerprint,
                     openbao_mount, openbao_path, openbao_field,
                     extra_headers_json, budget_usd, max_requests, window_secs,
@@ -2648,14 +2815,21 @@ impl PgProjectionStore {
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6,
-                    $7, $8, $9, $10,
-                    $11, $12, $13,
-                    $14, $15, $16, $17,
-                    $18, $19, $20,
-                    $21, $22
+                    $7, $8,
+                    $9, $10, $11, $12,
+                    $13, $14, $15,
+                    $16, $17, $18, $19,
+                    $20, $21, $22,
+                    $23, $24
                 )
-                ON CONFLICT (provider_name, label) DO UPDATE SET
+                ON CONFLICT (id) DO UPDATE SET
+                    label = EXCLUDED.label,
                     auth_kind = EXCLUDED.auth_kind,
+                    owner_spiffe_id = CASE
+                        WHEN EXCLUDED.owner_spiffe_id <> '' THEN EXCLUDED.owner_spiffe_id
+                        ELSE llm_provider_credentials.owner_spiffe_id
+                    END,
+                    scope = EXCLUDED.scope,
                     priority = EXCLUDED.priority,
                     enabled = EXCLUDED.enabled,
                     secret_value = COALESCE(EXCLUDED.secret_value, llm_provider_credentials.secret_value),
@@ -2678,6 +2852,8 @@ impl PgProjectionStore {
                     &rec.provider_name,
                     &rec.label,
                     &rec.auth_kind,
+                    &rec.owner_spiffe_id,
+                    &rec.scope,
                     &rec.priority,
                     &rec.enabled,
                     &rec.secret_value,
@@ -2714,7 +2890,8 @@ impl PgProjectionStore {
             .await
             .query(
                 r#"
-                SELECT id, provider_name, label, auth_kind, priority, enabled,
+                SELECT id, provider_name, label, auth_kind, owner_spiffe_id, scope,
+                       priority, enabled,
                        secret_value, refresh_token, expires_at_ms, account_fingerprint,
                        openbao_mount, openbao_path, openbao_field,
                        extra_headers_json, budget_usd, max_requests, window_secs,
@@ -2996,6 +3173,657 @@ impl PgProjectionStore {
         }
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // Multi-user authorization, shares, lineage, and runner tenancy persistence
+    // -------------------------------------------------------------------------
+
+    /// Insert or update a registered principal in `authz_principals`.
+    pub async fn upsert_authz_principal(
+        &self,
+        rec: &AuthzPrincipalRecord,
+    ) -> Result<(), StorageError> {
+        let attrs_json = serde_json::to_value(&rec.attributes)?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO authz_principals (
+                    spiffe_id, kind, display_name, attributes_json, active,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (spiffe_id) DO UPDATE SET
+                    kind = EXCLUDED.kind,
+                    display_name = COALESCE(EXCLUDED.display_name, authz_principals.display_name),
+                    attributes_json = EXCLUDED.attributes_json,
+                    active = EXCLUDED.active,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.spiffe_id,
+                    &rec.kind,
+                    &rec.display_name,
+                    &attrs_json,
+                    &rec.active,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all principals from `authz_principals`.
+    pub async fn list_authz_principals(&self) -> Result<Vec<AuthzPrincipalRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT spiffe_id, kind, display_name, attributes_json, active,
+                       created_at_ms, updated_at_ms
+                FROM authz_principals
+                ORDER BY spiffe_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                let attrs_val: Value = row.get(3);
+                Ok(AuthzPrincipalRecord {
+                    spiffe_id: row.get(0),
+                    kind: row.get(1),
+                    display_name: row.get(2),
+                    attributes: serde_json::from_value(attrs_val).unwrap_or_default(),
+                    active: row.get(4),
+                    created_at_ms: to_u64(row.get(5))?,
+                    updated_at_ms: to_u64(row.get(6))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Insert or update an operator-defined permission bundle in `authz_permission_bundles`.
+    pub async fn upsert_permission_bundle(
+        &self,
+        rec: &PermissionBundleRecord,
+    ) -> Result<(), StorageError> {
+        let actions_json = serde_json::to_value(&rec.actions)?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO authz_permission_bundles (
+                    name, description, actions_json, resource_selector, effect,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (name) DO UPDATE SET
+                    description = EXCLUDED.description,
+                    actions_json = EXCLUDED.actions_json,
+                    resource_selector = EXCLUDED.resource_selector,
+                    effect = EXCLUDED.effect,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.name,
+                    &rec.description,
+                    &actions_json,
+                    &rec.resource_selector,
+                    &rec.effect,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all operator-defined permission bundles.
+    pub async fn list_permission_bundles(
+        &self,
+    ) -> Result<Vec<PermissionBundleRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT name, description, actions_json, resource_selector, effect,
+                       created_at_ms, updated_at_ms
+                FROM authz_permission_bundles
+                ORDER BY name ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                let actions_val: Value = row.get(2);
+                Ok(PermissionBundleRecord {
+                    name: row.get(0),
+                    description: row.get(1),
+                    actions: serde_json::from_value(actions_val).unwrap_or_default(),
+                    resource_selector: row.get(3),
+                    effect: row.get(4),
+                    created_at_ms: to_u64(row.get(5))?,
+                    updated_at_ms: to_u64(row.get(6))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete a permission bundle by name.
+    pub async fn delete_permission_bundle(&self, name: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM authz_permission_bundles WHERE name = $1",
+                &[&name],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Insert or update an atomic permission or bundle grant in `authz_principal_grants`.
+    pub async fn upsert_principal_grant(
+        &self,
+        rec: &PrincipalGrantRecord,
+    ) -> Result<(), StorageError> {
+        let expires_at = rec.expires_at_ms.map(to_i64).transpose()?;
+        let revoked_at = rec.revoked_at_ms.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO authz_principal_grants (
+                    grant_id, principal_spiffe_id, action, bundle_name,
+                    resource_selector, effect, conditions_json, granted_by,
+                    expires_at_ms, revoked_at_ms, created_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (grant_id) DO UPDATE SET
+                    action = EXCLUDED.action,
+                    bundle_name = EXCLUDED.bundle_name,
+                    resource_selector = EXCLUDED.resource_selector,
+                    effect = EXCLUDED.effect,
+                    conditions_json = EXCLUDED.conditions_json,
+                    expires_at_ms = EXCLUDED.expires_at_ms,
+                    revoked_at_ms = EXCLUDED.revoked_at_ms
+                "#,
+                &[
+                    &rec.grant_id,
+                    &rec.principal_spiffe_id,
+                    &rec.action,
+                    &rec.bundle_name,
+                    &rec.resource_selector,
+                    &rec.effect,
+                    &rec.conditions,
+                    &rec.granted_by,
+                    &expires_at,
+                    &revoked_at,
+                    &to_i64(rec.created_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all grants from `authz_principal_grants`.
+    pub async fn list_principal_grants(&self) -> Result<Vec<PrincipalGrantRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT grant_id, principal_spiffe_id, action, bundle_name,
+                       resource_selector, effect, conditions_json, granted_by,
+                       expires_at_ms, revoked_at_ms, created_at_ms
+                FROM authz_principal_grants
+                ORDER BY created_at_ms ASC, grant_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                Ok(PrincipalGrantRecord {
+                    grant_id: row.get(0),
+                    principal_spiffe_id: row.get(1),
+                    action: row.get(2),
+                    bundle_name: row.get(3),
+                    resource_selector: row.get(4),
+                    effect: row.get(5),
+                    conditions: row.get(6),
+                    granted_by: row.get(7),
+                    expires_at_ms: row.get::<_, Option<i64>>(8).map(to_u64).transpose()?,
+                    revoked_at_ms: row.get::<_, Option<i64>>(9).map(to_u64).transpose()?,
+                    created_at_ms: to_u64(row.get(10))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Revoke a principal grant by setting `revoked_at_ms`.
+    pub async fn revoke_principal_grant(
+        &self,
+        grant_id: &str,
+        revoked_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "UPDATE authz_principal_grants SET revoked_at_ms = $2 WHERE grant_id = $1",
+                &[&grant_id, &to_i64(revoked_at_ms)?],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Insert or update a Cedar policy stored in `authz_cedar_policies`.
+    pub async fn upsert_cedar_policy(&self, rec: &CedarPolicyRecord) -> Result<(), StorageError> {
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO authz_cedar_policies (
+                    policy_id, description, cedar_src, enabled, updated_by,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (policy_id) DO UPDATE SET
+                    description = EXCLUDED.description,
+                    cedar_src = EXCLUDED.cedar_src,
+                    enabled = EXCLUDED.enabled,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.policy_id,
+                    &rec.description,
+                    &rec.cedar_src,
+                    &rec.enabled,
+                    &rec.updated_by,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all stored Cedar policies.
+    pub async fn list_cedar_policies(&self) -> Result<Vec<CedarPolicyRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT policy_id, description, cedar_src, enabled, updated_by,
+                       created_at_ms, updated_at_ms
+                FROM authz_cedar_policies
+                ORDER BY policy_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                Ok(CedarPolicyRecord {
+                    policy_id: row.get(0),
+                    description: row.get(1),
+                    cedar_src: row.get(2),
+                    enabled: row.get(3),
+                    updated_by: row.get(4),
+                    created_at_ms: to_u64(row.get(5))?,
+                    updated_at_ms: to_u64(row.get(6))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete a stored Cedar policy by ID.
+    pub async fn delete_cedar_policy(&self, policy_id: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM authz_cedar_policies WHERE policy_id = $1",
+                &[&policy_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Insert or update a consent-gated session share record in `session_shares`.
+    pub async fn upsert_session_share(&self, rec: &SessionShareRecord) -> Result<(), StorageError> {
+        let perms_json = serde_json::to_value(&rec.permissions)?;
+        let pct = i16::from(rec.grantee_cost_pct);
+        let join_seq = rec.join_turn_seq.map(to_i64).transpose()?;
+        let accepted_at = rec.accepted_at_ms.map(to_i64).transpose()?;
+        let revoked_at = rec.revoked_at_ms.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO session_shares (
+                    share_id, session_id, owner_spiffe_id, grantee_spiffe_id, mode,
+                    permissions_json, invite_brief, invite_goal, billing_mode,
+                    grantee_cost_pct, sunk_cost_usd_at_invite, join_turn_seq,
+                    status, accepted_at_ms, revoked_at_ms, revoked_by, revoke_reason,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9,
+                    $10, $11, $12,
+                    $13, $14, $15, $16, $17,
+                    $18, $19
+                )
+                ON CONFLICT (share_id) DO UPDATE SET
+                    mode = EXCLUDED.mode,
+                    permissions_json = EXCLUDED.permissions_json,
+                    invite_brief = EXCLUDED.invite_brief,
+                    invite_goal = EXCLUDED.invite_goal,
+                    billing_mode = EXCLUDED.billing_mode,
+                    grantee_cost_pct = EXCLUDED.grantee_cost_pct,
+                    join_turn_seq = COALESCE(EXCLUDED.join_turn_seq, session_shares.join_turn_seq),
+                    status = EXCLUDED.status,
+                    accepted_at_ms = COALESCE(EXCLUDED.accepted_at_ms, session_shares.accepted_at_ms),
+                    revoked_at_ms = EXCLUDED.revoked_at_ms,
+                    revoked_by = EXCLUDED.revoked_by,
+                    revoke_reason = EXCLUDED.revoke_reason,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.share_id,
+                    &rec.session_id,
+                    &rec.owner_spiffe_id,
+                    &rec.grantee_spiffe_id,
+                    &rec.mode,
+                    &perms_json,
+                    &rec.invite_brief,
+                    &rec.invite_goal,
+                    &rec.billing_mode,
+                    &pct,
+                    &rec.sunk_cost_usd_at_invite,
+                    &join_seq,
+                    &rec.status,
+                    &accepted_at,
+                    &revoked_at,
+                    &rec.revoked_by,
+                    &rec.revoke_reason,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all session shares (optionally filtered by session_id).
+    pub async fn list_session_shares(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<SessionShareRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT share_id, session_id, owner_spiffe_id, grantee_spiffe_id, mode,
+                       permissions_json, invite_brief, invite_goal, billing_mode,
+                       grantee_cost_pct, sunk_cost_usd_at_invite, join_turn_seq,
+                       status, accepted_at_ms, revoked_at_ms, revoked_by, revoke_reason,
+                       created_at_ms, updated_at_ms
+                FROM session_shares
+                WHERE ($1::TEXT IS NULL OR session_id = $1)
+                ORDER BY created_at_ms ASC, share_id ASC
+                "#,
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                let perms_val: Value = row.get(5);
+                let pct_i16: i16 = row.get(9);
+                Ok(SessionShareRecord {
+                    share_id: row.get(0),
+                    session_id: row.get(1),
+                    owner_spiffe_id: row.get(2),
+                    grantee_spiffe_id: row.get(3),
+                    mode: row.get(4),
+                    permissions: serde_json::from_value(perms_val).unwrap_or_default(),
+                    invite_brief: row.get(6),
+                    invite_goal: row.get(7),
+                    billing_mode: row.get(8),
+                    grantee_cost_pct: u8::try_from(pct_i16.clamp(0, 100)).unwrap_or(0),
+                    sunk_cost_usd_at_invite: row.get(10),
+                    join_turn_seq: row.get::<_, Option<i64>>(11).map(to_u64).transpose()?,
+                    status: row.get(12),
+                    accepted_at_ms: row.get::<_, Option<i64>>(13).map(to_u64).transpose()?,
+                    revoked_at_ms: row.get::<_, Option<i64>>(14).map(to_u64).transpose()?,
+                    revoked_by: row.get(15),
+                    revoke_reason: row.get(16),
+                    created_at_ms: to_u64(row.get(17))?,
+                    updated_at_ms: to_u64(row.get(18))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Atomically revoke a session share and cascade-halt every transitive fork derived from
+    /// `session_id` that is owned by `grantee_spiffe_id` (or derived from a halted fork).
+    ///
+    /// Returns the list of halted descendant `session_id`s.
+    pub async fn revoke_session_share_and_halt_forks(
+        &self,
+        share_id: &str,
+        session_id: &str,
+        grantee_spiffe_id: &str,
+        revoked_by: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        tx.execute(
+            r#"
+            UPDATE session_shares
+            SET status = 'revoked',
+                revoked_at_ms = $2,
+                revoked_by = $3,
+                revoke_reason = $4,
+                updated_at_ms = $2
+            WHERE share_id = $1
+            "#,
+            &[&share_id, &to_i64(now_ms)?, &revoked_by, &reason],
+        )
+        .await
+        .map_err(pg_err)?;
+
+        let halted_rows = tx
+            .query(
+                r#"
+                WITH RECURSIVE descendants AS (
+                    SELECT s.session_id, s.owner_spiffe_id
+                    FROM sessions s
+                    WHERE s.parent_session_id = $1
+                      AND s.owner_spiffe_id = $2
+                    UNION ALL
+                    SELECT child.session_id, child.owner_spiffe_id
+                    FROM sessions child
+                    INNER JOIN descendants d ON child.parent_session_id = d.session_id
+                )
+                UPDATE sessions
+                SET halted_by_revocation = TRUE,
+                    halted_reason = $3,
+                    status = 'terminated',
+                    updated_at_ms = $4
+                WHERE session_id IN (SELECT session_id FROM descendants)
+                RETURNING session_id
+                "#,
+                &[&session_id, &grantee_spiffe_id, &reason, &to_i64(now_ms)?],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        tx.commit().await.map_err(pg_err)?;
+        Ok(halted_rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
+    }
+
+    /// Return total historical LLM spend in USD recorded for `session_id`.
+    pub async fn session_total_spent_usd(&self, session_id: &str) -> Result<f64, StorageError> {
+        let row = self
+            .client
+            .lock()
+            .await
+            .query_one(
+                r#"
+                SELECT COALESCE(SUM(estimated_cost_usd), 0.0)::double precision
+                FROM llm_usage_ledger
+                WHERE session_id = $1
+                "#,
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.get(0))
+    }
+
+    /// Return cumulative spend per `billed_owner_spiffe_id` on `session_id` since `since_ms`.
+    pub async fn session_spent_by_owner_since(
+        &self,
+        session_id: &str,
+        since_ms: u64,
+    ) -> Result<BTreeMap<String, f64>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT COALESCE(billed_owner_spiffe_id, ''),
+                       COALESCE(SUM(estimated_cost_usd), 0.0)::double precision
+                FROM llm_usage_ledger
+                WHERE session_id = $1
+                  AND created_at_ms >= $2
+                GROUP BY COALESCE(billed_owner_spiffe_id, '')
+                "#,
+                &[&session_id, &to_i64(since_ms)?],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let owner: String = row.get(0);
+            let spent: f64 = row.get(1);
+            out.insert(owner, spent);
+        }
+        Ok(out)
+    }
+
+    /// Upsert runner tenancy and isolation tier metadata in `runner_registry`.
+    pub async fn upsert_runner_registry(
+        &self,
+        rec: &RunnerRegistryRecord,
+    ) -> Result<(), StorageError> {
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO runner_registry (
+                    host_id, owner_spiffe_id, tenancy, isolation_tier,
+                    allow_collaborators, attestation_kind, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (host_id) DO UPDATE SET
+                    owner_spiffe_id = EXCLUDED.owner_spiffe_id,
+                    tenancy = EXCLUDED.tenancy,
+                    isolation_tier = EXCLUDED.isolation_tier,
+                    allow_collaborators = EXCLUDED.allow_collaborators,
+                    attestation_kind = EXCLUDED.attestation_kind,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.host_id,
+                    &rec.owner_spiffe_id,
+                    &rec.tenancy,
+                    &rec.isolation_tier,
+                    &rec.allow_collaborators,
+                    &rec.attestation_kind,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List all runner tenancy records from `runner_registry`.
+    pub async fn list_runner_registry(&self) -> Result<Vec<RunnerRegistryRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT host_id, owner_spiffe_id, tenancy, isolation_tier,
+                       allow_collaborators, attestation_kind, updated_at_ms
+                FROM runner_registry
+                ORDER BY host_id ASC
+                "#,
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                Ok(RunnerRegistryRecord {
+                    host_id: row.get(0),
+                    owner_spiffe_id: row.get(1),
+                    tenancy: row.get(2),
+                    isolation_tier: row.get(3),
+                    allow_collaborators: row.get(4),
+                    attestation_kind: row.get(5),
+                    updated_at_ms: to_u64(row.get(6))?,
+                })
+            })
+            .collect()
+    }
 }
 
 fn row_to_llm_provider(row: &Row) -> Result<LlmProviderRecord, StorageError> {
@@ -3018,7 +3846,7 @@ fn row_to_llm_provider(row: &Row) -> Result<LlmProviderRecord, StorageError> {
 }
 
 fn row_to_llm_credential(row: &Row) -> Result<LlmCredentialRecord, StorageError> {
-    let headers_val: Value = row.get(13);
+    let headers_val: Value = row.get(15);
     let extra_headers: BTreeMap<String, String> =
         serde_json::from_value(headers_val).unwrap_or_default();
     Ok(LlmCredentialRecord {
@@ -3026,24 +3854,26 @@ fn row_to_llm_credential(row: &Row) -> Result<LlmCredentialRecord, StorageError>
         provider_name: row.get(1),
         label: row.get(2),
         auth_kind: row.get(3),
-        priority: row.get(4),
-        enabled: row.get(5),
-        secret_value: row.get(6),
-        refresh_token: row.get(7),
-        expires_at_ms: row.get::<_, Option<i64>>(8).map(to_u64).transpose()?,
-        account_fingerprint: row.get(9),
-        openbao_mount: row.get(10),
-        openbao_path: row.get(11),
-        openbao_field: row.get(12),
+        owner_spiffe_id: row.get(4),
+        scope: row.get(5),
+        priority: row.get(6),
+        enabled: row.get(7),
+        secret_value: row.get(8),
+        refresh_token: row.get(9),
+        expires_at_ms: row.get::<_, Option<i64>>(10).map(to_u64).transpose()?,
+        account_fingerprint: row.get(11),
+        openbao_mount: row.get(12),
+        openbao_path: row.get(13),
+        openbao_field: row.get(14),
         extra_headers,
-        budget_usd: row.get(14),
-        max_requests: row.get::<_, Option<i64>>(15).map(to_u64).transpose()?,
-        window_secs: row.get::<_, Option<i64>>(16).map(to_u64).transpose()?,
-        cooldown_until_ms: to_u64(row.get(17))?,
-        last_error: row.get(18),
-        last_used_at_ms: row.get::<_, Option<i64>>(19).map(to_u64).transpose()?,
-        created_at_ms: to_u64(row.get(20))?,
-        updated_at_ms: to_u64(row.get(21))?,
+        budget_usd: row.get(16),
+        max_requests: row.get::<_, Option<i64>>(17).map(to_u64).transpose()?,
+        window_secs: row.get::<_, Option<i64>>(18).map(to_u64).transpose()?,
+        cooldown_until_ms: to_u64(row.get(19))?,
+        last_error: row.get(20),
+        last_used_at_ms: row.get::<_, Option<i64>>(21).map(to_u64).transpose()?,
+        created_at_ms: to_u64(row.get(22))?,
+        updated_at_ms: to_u64(row.get(23))?,
     })
 }
 
@@ -3075,6 +3905,12 @@ fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
         checkpoint_cas_digest: row.get(5),
         created_at_ms: to_u64(row.get(6))?,
         updated_at_ms: to_u64(row.get(7))?,
+        owner_spiffe_id: row.get(8),
+        parent_session_id: row.get::<_, Option<String>>(9).map(SessionId::new),
+        root_session_id: row.get::<_, Option<String>>(10).map(SessionId::new),
+        origin_owner_spiffe_id: row.get(11),
+        halted_by_revocation: row.get(12),
+        halted_reason: row.get(13),
         applied_steering_ids: BTreeSet::new(),
         deltas: Vec::new(),
     })

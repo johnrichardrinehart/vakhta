@@ -1,4 +1,5 @@
 pub mod api;
+pub mod authz;
 pub mod classifier_worker;
 pub mod cloud;
 pub mod compute;
@@ -13,6 +14,11 @@ pub mod runner_pool;
 
 pub use api::{
     ControlPlane, ControlPlaneOptions, DeepSearchHit, EscalateApprovalResp, build_router,
+};
+pub use authz::{
+    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal, AuthzRequest,
+    AuthzResource, CedarAuthorizer, DEFAULT_LOCAL_HUMAN_SPIFFE_ID, VakhtaAction,
+    share_permits_action, validate_cedar_policy,
 };
 pub use classifier_worker::{
     ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
@@ -29,11 +35,12 @@ pub use llm_plugins::{
     parse_anthropic_oauth_input, parse_oauth_callback_input,
 };
 pub use llm_proxy::{
-    DEFAULT_MODEL_REFRESH_TTL_MS, LlmBudgetReport, LlmGateway, LlmModelBudgetStatus, LlmModelSpec,
-    LlmProvidersCatalog, LlmProxyError, LlmRouteBudgetStatus, LoginProviderReq, LoginProviderResp,
-    ModelBudgetPatch, ModelRecommendation, OpenBaoKvRef, ProviderSummaryView, PublicCredentialView,
-    PublicLlmRouteView, PublicProviderModelView, UpdateCredentialReq, UpdateProviderBudgetReq,
-    UpdateProviderModelsReq, extract_model_from_request_body,
+    DEFAULT_MODEL_REFRESH_TTL_MS, LlmBillingScope, LlmBudgetReport, LlmGateway,
+    LlmModelBudgetStatus, LlmModelSpec, LlmProvidersCatalog, LlmProxyError, LlmRouteBudgetStatus,
+    LoginProviderReq, LoginProviderResp, ModelBudgetPatch, ModelRecommendation, OpenBaoKvRef,
+    ProviderSummaryView, PublicCredentialView, PublicLlmRouteView, PublicProviderModelView,
+    UpdateCredentialReq, UpdateProviderBudgetReq, UpdateProviderModelsReq,
+    extract_model_from_request_body,
 };
 pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,

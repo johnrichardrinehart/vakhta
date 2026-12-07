@@ -7,6 +7,14 @@ use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 use vakhta_core::session::{HostId, SemanticDelta, SessionId, SessionState, SessionStatus};
 
+fn default_runner_tenancy() -> String {
+    "fleet".to_string()
+}
+
+fn default_isolation_tier() -> String {
+    "host_process".to_string()
+}
+
 /// Live runner metadata tracked in the in-memory runner pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerInfo {
@@ -17,6 +25,16 @@ pub struct RunnerInfo {
     pub last_seen_ms: u64,
     pub max_concurrency: usize,
     pub active_sessions: BTreeSet<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_spiffe_id: Option<String>,
+    #[serde(default = "default_runner_tenancy")]
+    pub tenancy: String,
+    #[serde(default = "default_isolation_tier")]
+    pub isolation_tier: String,
+    #[serde(default)]
+    pub allow_collaborators: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_kind: Option<String>,
 }
 
 /// Public runner view returned by `GET /v1/runners`.
@@ -30,6 +48,16 @@ pub struct RunnerView {
     pub max_concurrency: usize,
     pub active_sessions: BTreeSet<SessionId>,
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_spiffe_id: Option<String>,
+    #[serde(default = "default_runner_tenancy")]
+    pub tenancy: String,
+    #[serde(default = "default_isolation_tier")]
+    pub isolation_tier: String,
+    #[serde(default)]
+    pub allow_collaborators: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_kind: Option<String>,
 }
 
 /// Pending steering prompt waiting for consumption by an owning or claiming runner.
@@ -124,13 +152,43 @@ impl RunnerPool {
         Self::default()
     }
 
-    /// Register or re-register a runner host with a lease TTL and concurrency cap.
+    /// Register or re-register a fleet runner host with default tenancy/isolation metadata.
     pub fn register(
         &self,
         host_id: HostId,
         capabilities: Vec<String>,
         lease_ttl_ms: u64,
         max_concurrency: usize,
+        now_ms: u64,
+    ) -> RunnerInfo {
+        self.register_with_tenancy(
+            host_id,
+            capabilities,
+            lease_ttl_ms,
+            max_concurrency,
+            None,
+            "fleet".to_string(),
+            "host_process".to_string(),
+            false,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Register or re-register a runner host with explicit tenancy, personal owner binding,
+    /// isolation tier, and collaborator opt-in flags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_tenancy(
+        &self,
+        host_id: HostId,
+        capabilities: Vec<String>,
+        lease_ttl_ms: u64,
+        max_concurrency: usize,
+        owner_spiffe_id: Option<String>,
+        tenancy: String,
+        isolation_tier: String,
+        allow_collaborators: bool,
+        attestation_kind: Option<String>,
         now_ms: u64,
     ) -> RunnerInfo {
         let info = RunnerInfo {
@@ -141,6 +199,11 @@ impl RunnerPool {
             last_seen_ms: now_ms,
             max_concurrency,
             active_sessions: BTreeSet::new(),
+            owner_spiffe_id,
+            tenancy,
+            isolation_tier,
+            allow_collaborators,
+            attestation_kind,
         };
         {
             let mut guard = self.state.lock().expect("runner pool lock poisoned");
@@ -148,6 +211,13 @@ impl RunnerPool {
         }
         self.notify.notify_waiters();
         info
+    }
+
+    /// Look up live metadata for a single registered runner host.
+    #[must_use]
+    pub fn get(&self, host_id: &HostId) -> Option<RunnerInfo> {
+        let guard = self.state.lock().expect("runner pool lock poisoned");
+        guard.runners.get(host_id).cloned()
     }
 
     /// Refresh a runner's lease and reported active sessions. Returns `false` if not registered.
@@ -229,6 +299,11 @@ impl RunnerPool {
                 max_concurrency: runner.max_concurrency,
                 active_sessions: runner.active_sessions.clone(),
                 alive: RunnerPoolState::is_alive(runner, now_ms),
+                owner_spiffe_id: runner.owner_spiffe_id.clone(),
+                tenancy: runner.tenancy.clone(),
+                isolation_tier: runner.isolation_tier.clone(),
+                allow_collaborators: runner.allow_collaborators,
+                attestation_kind: runner.attestation_kind.clone(),
             })
             .collect()
     }
@@ -345,15 +420,15 @@ impl RunnerPool {
         now_ms: u64,
     ) -> Option<ClaimedWork> {
         let mut guard = self.state.lock().expect("runner pool lock poisoned");
-        let runner = guard.runners.get(host_id)?;
+        let runner = guard.runners.get(host_id)?.clone();
         let has_capacity =
             runner.max_concurrency == 0 || runner.active_sessions.len() < runner.max_concurrency;
 
-        // Drop steers belonging to deleted or terminated sessions.
+        // Drop steers belonging to deleted, terminated, or revocation-halted sessions.
         guard.pending_steers.retain(|steer| {
-            sessions
-                .get(&steer.session_id)
-                .is_some_and(|session| session.status != SessionStatus::Terminated)
+            sessions.get(&steer.session_id).is_some_and(|session| {
+                session.status != SessionStatus::Terminated && !session.halted_by_revocation
+            })
         });
 
         // 1. Direct PTY op already routed to this runner host.
@@ -439,9 +514,11 @@ impl RunnerPool {
 
         // 4. Claim a Pending session that has a waiting PTY operation.
         if let Some(idx) = guard.unassigned_pty_ops.iter().position(|op| {
-            sessions
-                .get(&op.session_id)
-                .is_some_and(|session| session.status == SessionStatus::Pending)
+            sessions.get(&op.session_id).is_some_and(|session| {
+                session.status == SessionStatus::Pending
+                    && !session.halted_by_revocation
+                    && runner_allows_session_claim(&runner, session, sessions)
+            })
         }) {
             let mut op = guard
                 .unassigned_pty_ops
@@ -475,9 +552,11 @@ impl RunnerPool {
 
         // 5. Claim a Pending session that has a waiting steering prompt.
         if let Some(idx) = guard.pending_steers.iter().position(|steer| {
-            sessions
-                .get(&steer.session_id)
-                .is_some_and(|session| session.status == SessionStatus::Pending)
+            sessions.get(&steer.session_id).is_some_and(|session| {
+                session.status == SessionStatus::Pending
+                    && !session.halted_by_revocation
+                    && runner_allows_session_claim(&runner, session, sessions)
+            })
         }) {
             let steer = guard
                 .pending_steers
@@ -643,6 +722,41 @@ impl RunnerPool {
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
+}
+
+/// Enforce personal-runner ownership and multi-tenant fleet isolation boundaries before a runner
+/// claims a `Pending` session.
+fn runner_allows_session_claim(
+    runner: &RunnerInfo,
+    session: &SessionState,
+    all_sessions: &BTreeMap<SessionId, SessionState>,
+) -> bool {
+    if runner.tenancy == "personal" {
+        if let Some(ref owner) = runner.owner_spiffe_id {
+            if !owner.is_empty()
+                && !session.owner_spiffe_id.is_empty()
+                && session.owner_spiffe_id != *owner
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // On a shared fleet runner without OS/container/microVM isolation, forbid co-locating
+    // sessions belonging to distinct owners on the same host at the same time.
+    if runner.isolation_tier == "host_process" && !session.owner_spiffe_id.is_empty() {
+        for active_sid in &runner.active_sessions {
+            if let Some(active) = all_sessions.get(active_sid) {
+                if !active.owner_spiffe_id.is_empty()
+                    && active.owner_spiffe_id != session.owner_spiffe_id
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

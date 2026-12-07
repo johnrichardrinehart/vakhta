@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
@@ -44,9 +44,16 @@ use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
 };
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
-use vakhta_storage::pg::{PgProjectionStore, TurnDigestSearchHit};
+use vakhta_storage::pg::{
+    CedarPolicyRecord, PermissionBundleRecord, PgProjectionStore, PrincipalGrantRecord,
+    RunnerRegistryRecord, SessionShareRecord, TurnDigestSearchHit,
+};
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
+use crate::authz::{
+    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal, AuthzRequest,
+    AuthzResource, CedarAuthorizer, VakhtaAction, validate_cedar_policy,
+};
 use crate::classifier_worker::{
     ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
 };
@@ -57,9 +64,10 @@ use crate::cloud::{
 use crate::compute::ComputeFabric;
 use crate::llm_plugins::OAuthStartSpec;
 use crate::llm_proxy::{
-    LlmBudgetReport, LlmGateway, LlmProvidersCatalog, LlmProxyError, LoginProviderReq,
-    LoginProviderResp, ProviderSummaryView, PublicCredentialView, PublicLlmRouteView,
-    PublicProviderModelView, UpdateCredentialReq, UpdateProviderBudgetReq, UpdateProviderModelsReq,
+    LlmBillingScope, LlmBudgetReport, LlmGateway, LlmProvidersCatalog, LlmProxyError,
+    LoginProviderReq, LoginProviderResp, ProviderSummaryView, PublicCredentialView,
+    PublicLlmRouteView, PublicProviderModelView, UpdateCredentialReq, UpdateProviderBudgetReq,
+    UpdateProviderModelsReq,
 };
 use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
@@ -98,6 +106,8 @@ pub struct ControlPlaneOptions {
     pub escalation_policy: Option<EscalationPolicy>,
     /// Optional custom dynamic LLM gateway (defaults to built-in plugins backed by PG).
     pub llm_gateway: Option<Arc<LlmGateway>>,
+    /// Optional pluggable authorization engine (defaults to embedded Rust `CedarAuthorizer`).
+    pub authorizer: Option<Arc<dyn Authorizer>>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -118,6 +128,10 @@ impl fmt::Debug for ControlPlaneOptions {
             .field("cloud_policy", &self.cloud_policy)
             .field("escalation_policy", &self.escalation_policy)
             .field("llm_gateway", &self.llm_gateway.is_some())
+            .field(
+                "authorizer",
+                &self.authorizer.as_ref().map(|a| a.engine_name()),
+            )
             .finish()
     }
 }
@@ -141,6 +155,8 @@ pub struct ControlPlane {
     nixbuild_policy: NixBuildPolicy,
     runner_pool: Arc<RunnerPool>,
     llm_gateway: Arc<LlmGateway>,
+    authorizer: Arc<dyn Authorizer>,
+    authz_state: RwLock<AuthzPolicyState>,
 }
 
 impl ControlPlane {
@@ -220,6 +236,10 @@ impl ControlPlane {
             ),
         };
 
+        let authorizer: Arc<dyn Authorizer> = options
+            .authorizer
+            .unwrap_or_else(|| Arc::new(CedarAuthorizer::new()));
+
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
             streams: RwLock::new(streams),
@@ -238,7 +258,120 @@ impl ControlPlane {
             nixbuild_policy: options.nixbuild_policy,
             runner_pool: Arc::new(RunnerPool::new()),
             llm_gateway,
+            authorizer,
+            authz_state: RwLock::new(AuthzPolicyState::default()),
         }))
+    }
+
+    /// Hydrate dynamic authorization state (principals, bundles, grants, Cedar policies, and
+    /// session shares) from PostgreSQL into the control plane on startup.
+    pub async fn load_authz_from_pg(&self) -> Result<(), StorageError> {
+        let Some(ref pg) = self.pg else {
+            return Ok(());
+        };
+        let principals = pg.list_authz_principals().await?;
+        let bundles = pg.list_permission_bundles().await?;
+        let grants = pg.list_principal_grants().await?;
+        let policies = pg.list_cedar_policies().await?;
+        let shares = pg.list_session_shares(None).await?;
+
+        let mut guard = self.authz_state.write().expect("authz lock poisoned");
+        guard.principals = principals
+            .into_iter()
+            .map(|r| (r.spiffe_id.clone(), r))
+            .collect();
+        guard.bundles = bundles.into_iter().map(|r| (r.name.clone(), r)).collect();
+        guard.grants = grants
+            .into_iter()
+            .map(|r| (r.grant_id.clone(), r))
+            .collect();
+        guard.cedar_policies = policies
+            .into_iter()
+            .map(|r| (r.policy_id.clone(), r))
+            .collect();
+        guard.session_shares = shares
+            .into_iter()
+            .map(|r| (r.share_id.clone(), r))
+            .collect();
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn authorizer(&self) -> &Arc<dyn Authorizer> {
+        &self.authorizer
+    }
+
+    fn caller_principal(
+        &self,
+        peer: Option<&MtlsPeerIdentity>,
+        headers: &HeaderMap,
+    ) -> Result<AuthzPrincipal, ApiError> {
+        let identity = resolve_caller_spiffe(peer, headers, self.mtls_enforced)?;
+        Ok(AuthzPrincipal::from_spiffe(identity.as_ref()))
+    }
+
+    fn session_authz_resource(&self, session: &SessionState) -> AuthzResource {
+        let runner = self.runner_pool.get(&session.host_id);
+        let (runner_tenancy, runner_owner_spiffe_id, runner_allow_collaborators) = match runner {
+            Some(r) => (
+                r.tenancy,
+                r.owner_spiffe_id.unwrap_or_default(),
+                r.allow_collaborators,
+            ),
+            None => ("fleet".to_string(), String::new(), true),
+        };
+        AuthzResource::Session {
+            session_id: session.session_id.as_str().to_string(),
+            owner_spiffe_id: session.owner_spiffe_id.clone(),
+            origin_owner_spiffe_id: session.effective_origin_owner().to_string(),
+            host_id: session.host_id.as_str().to_string(),
+            halted_by_revocation: session.halted_by_revocation,
+            runner_tenancy,
+            runner_owner_spiffe_id,
+            runner_allow_collaborators,
+        }
+    }
+
+    fn authorize(
+        &self,
+        principal: &AuthzPrincipal,
+        action: VakhtaAction,
+        resource: AuthzResource,
+    ) -> Result<AuthzDecision, ApiError> {
+        let req = AuthzRequest {
+            principal: principal.clone(),
+            action,
+            resource,
+            now_ms: now_ms(),
+        };
+        let state = self.authz_state.read().expect("authz lock poisoned");
+        let decision = self
+            .authorizer
+            .authorize(&req, &state)
+            .map_err(ApiError::from)?;
+        if !decision.allowed {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, decision.reason));
+        }
+        Ok(decision)
+    }
+
+    fn is_authorized(
+        &self,
+        principal: &AuthzPrincipal,
+        action: VakhtaAction,
+        resource: AuthzResource,
+    ) -> bool {
+        let req = AuthzRequest {
+            principal: principal.clone(),
+            action,
+            resource,
+            now_ms: now_ms(),
+        };
+        let state = self.authz_state.read().expect("authz lock poisoned");
+        self.authorizer
+            .authorize(&req, &state)
+            .map(|d| d.allowed)
+            .unwrap_or(false)
     }
 
     #[must_use]
@@ -552,6 +685,40 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/deltas", post(append_delta))
         .route("/v1/sessions/{id}/steer", post(steer_session))
+        .route("/v1/sessions/{id}/fork", post(fork_session))
+        .route(
+            "/v1/sessions/{id}/shares",
+            post(create_session_share).get(list_session_shares),
+        )
+        .route(
+            "/v1/sessions/{id}/shares/{share_id}/accept",
+            post(accept_session_share),
+        )
+        .route(
+            "/v1/sessions/{id}/shares/{share_id}/decline",
+            post(decline_session_share),
+        )
+        .route(
+            "/v1/sessions/{id}/shares/{share_id}/revoke",
+            post(revoke_session_share),
+        )
+        .route("/v1/shares/incoming", get(list_incoming_shares))
+        .route(
+            "/v1/authz/bundles",
+            get(list_authz_bundles).post(upsert_authz_bundle),
+        )
+        .route("/v1/authz/bundles/{name}", delete(delete_authz_bundle))
+        .route(
+            "/v1/authz/grants",
+            get(list_authz_grants).post(create_authz_grant),
+        )
+        .route("/v1/authz/grants/{grant_id}", delete(revoke_authz_grant))
+        .route("/v1/authz/policies", get(list_authz_policies))
+        .route(
+            "/v1/authz/policies/{policy_id}",
+            put(upsert_authz_policy).delete(delete_authz_policy),
+        )
+        .route("/v1/authz/check", post(check_authz_decision))
         .route("/v1/sessions/{id}/migrate", post(migrate_session))
         .route("/v1/sessions/{id}/events", get(stream_session_events))
         .route("/v1/sessions/{id}/override", post(override_classification))
@@ -835,6 +1002,16 @@ impl From<PubSubError> for ApiError {
     }
 }
 
+impl From<AuthzError> for ApiError {
+    fn from(err: AuthzError) -> Self {
+        let status = match err {
+            AuthzError::InvalidPolicy { .. } => StatusCode::BAD_REQUEST,
+            AuthzError::Evaluation(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
 impl From<LlmProxyError> for ApiError {
     fn from(err: LlmProxyError) -> Self {
         let status = match err {
@@ -964,8 +1141,16 @@ pub struct SessionSummaryView {
 
 async fn create_session(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Json(req): Json<CreateSessionReq>,
 ) -> Result<(StatusCode, Json<SessionSummaryView>), ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::SessionCreate,
+        AuthzResource::Global,
+    )?;
     let ts = now_ms();
     let sid = match req
         .session_id
@@ -985,6 +1170,21 @@ async fn create_session(
         .map(str::trim)
         .filter(|value| !value.is_empty() && *value != HostId::UNASSIGNED)
         .map(HostId::new);
+    if let Some(ref host) = explicit_host {
+        if let Some(runner) = cp.runner_pool.get(host) {
+            cp.authorize(
+                &principal,
+                VakhtaAction::RunnerSchedule,
+                AuthzResource::Runner {
+                    host_id: runner.host_id.as_str().to_string(),
+                    owner_spiffe_id: runner.owner_spiffe_id.unwrap_or_default(),
+                    tenancy: runner.tenancy,
+                    isolation_tier: runner.isolation_tier,
+                    allow_collaborators: runner.allow_collaborators,
+                },
+            )?;
+        }
+    }
     let initial_prompt = req
         .initial_prompt
         .as_deref()
@@ -1005,6 +1205,8 @@ async fn create_session(
             Some(host) => SessionState::new(sid.clone(), host, ts),
             None => SessionState::new_pending(sid.clone(), ts),
         };
+        session.owner_spiffe_id = principal.spiffe_id.clone();
+        session.origin_owner_spiffe_id = principal.spiffe_id.clone();
         let initial_steer = if let Some(ref prompt) = initial_prompt {
             let intent = SteeringIntent {
                 request_id: format!("init-{ts}"),
@@ -1101,17 +1303,31 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-async fn list_sessions(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<SessionSummaryView>> {
+async fn list_sessions(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SessionSummaryView>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
     let guard = cp.inner.read().expect("lock poisoned");
-    let mut views: Vec<SessionSummaryView> = guard
-        .sessions
-        .iter()
-        .map(|(sid, session)| SessionSummaryView {
-            session: session.clone(),
+    let mut views: Vec<SessionSummaryView> = Vec::new();
+    for (sid, session) in &guard.sessions {
+        let res = cp.session_authz_resource(session);
+        if !cp.is_authorized(&principal, VakhtaAction::SessionList, res.clone())
+            && !cp.is_authorized(&principal, VakhtaAction::SessionReadMetadata, res.clone())
+        {
+            continue;
+        }
+        let mut session_view = session.clone();
+        if !cp.is_authorized(&principal, VakhtaAction::SessionReadTranscript, res) {
+            session_view.deltas.clear();
+        }
+        views.push(SessionSummaryView {
+            session: session_view,
             classification: guard.classifier.effective(sid),
             has_human_overrides: guard.classifier.human_overrides.contains_key(sid),
-        })
-        .collect();
+        });
+    }
     views.sort_by(|a, b| {
         a.classification
             .group
@@ -1119,19 +1335,27 @@ async fn list_sessions(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<SessionS
             .then_with(|| a.classification.facet.cmp(&b.classification.facet))
             .then_with(|| a.session.session_id.cmp(&b.session.session_id))
     });
-    Json(views)
+    Ok(Json(views))
 }
 
 async fn get_session(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<SessionSummaryView>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
     let sid = SessionId::new(id);
     let guard = cp.inner.read().expect("lock poisoned");
-    let session =
+    let mut session =
         guard.sessions.get(&sid).cloned().ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?;
+    let res = cp.session_authz_resource(&session);
+    cp.authorize(&principal, VakhtaAction::SessionReadMetadata, res.clone())?;
+    if !cp.is_authorized(&principal, VakhtaAction::SessionReadTranscript, res) {
+        session.deltas.clear();
+    }
     let classification = guard.classifier.effective(&sid);
     let has_human_overrides = guard.classifier.human_overrides.contains_key(&sid);
     Ok(Json(SessionSummaryView {
@@ -1160,15 +1384,21 @@ async fn delete_session(
         StepUpAction::SteerSession,
         &id,
     )?;
+    let mut principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if principal.kind == "guest" {
+        principal
+            .attributes
+            .insert("step_up_verified".to_string(), Value::Bool(true));
+    }
     let sid = SessionId::new(id.clone());
     {
         let mut guard = cp.inner.write().expect("lock poisoned");
-        if guard.sessions.remove(&sid).is_none() {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                format!("session {sid} not found"),
-            ));
-        }
+        let existing = guard.sessions.get(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let res = cp.session_authz_resource(existing);
+        cp.authorize(&principal, VakhtaAction::SessionTerminate, res)?;
+        guard.sessions.remove(&sid);
         guard.classifier.remove_session(&sid);
         guard.memory.session_profiles.remove(&sid);
         cp.persist_locked(&mut guard)?;
@@ -1332,12 +1562,23 @@ async fn steer_session(
         StepUpAction::SteerSession,
         &id,
     )?;
+    let mut principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if principal.kind == "guest" {
+        principal
+            .attributes
+            .insert("step_up_verified".to_string(), Value::Bool(true));
+    }
     let sid = SessionId::new(id);
+    let requested_by = if req.requested_by == "operator" {
+        principal.spiffe_id.clone()
+    } else {
+        req.requested_by
+    };
     let intent = SteeringIntent {
         request_id: req.request_id,
         session_id: sid.clone(),
         prompt: req.prompt,
-        requested_by: req.requested_by,
+        requested_by,
         timestamp_ms: now_ms(),
     };
 
@@ -1346,6 +1587,8 @@ async fn steer_session(
         let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?;
+        let res = cp.session_authz_resource(session);
+        cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
         let receipt = session.apply_steering(&intent)?;
         cp.persist_locked(&mut guard)?;
         receipt
@@ -1477,9 +1720,12 @@ impl Stream for CatchupAndLiveStream {
 
 async fn stream_session_events(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
     let sid = SessionId::new(id);
     // Subscribe before taking the backlog snapshot so no live delta falls between catch-up and live.
     let rx = cp.channel_for(&sid).subscribe();
@@ -1488,6 +1734,8 @@ async fn stream_session_events(
         let session = guard.sessions.get(&sid).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?;
+        let res = cp.session_authz_resource(session);
+        cp.authorize(&principal, VakhtaAction::SessionReadTranscript, res)?;
         session.deltas_since(query.since_seq)
     };
 
@@ -2466,13 +2714,35 @@ async fn search_digests(
         };
     }
 
-    let digest_hits = if let Some(ref pg) = cp.pg {
+    let mut principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if deep && principal.kind == "guest" {
+        principal
+            .attributes
+            .insert("step_up_verified".to_string(), Value::Bool(true));
+    }
+    let allowed_session_ids: BTreeSet<SessionId> = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                let res = cp.session_authz_resource(session);
+                cp.is_authorized(&principal, VakhtaAction::SessionReadTranscript, res)
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect()
+    };
+
+    let digest_hits: Vec<TurnDigestSearchHit> = if let Some(ref pg) = cp.pg {
         pg.search_digests_fts(&query.q, session_filter.as_ref(), query.limit)
             .await?
     } else {
         let guard = cp.inner.read().expect("lock poisoned");
         search_in_memory_digests(&guard, &needle_tokens, session_filter.as_ref(), query.limit)
-    };
+    }
+    .into_iter()
+    .filter(|hit| allowed_session_ids.contains(&hit.delta.session_id))
+    .collect();
 
     if !deep {
         return Ok(Json(digest_hits).into_response());
@@ -2501,6 +2771,9 @@ async fn search_digests(
         let guard = cp.inner.read().expect("lock poisoned");
         let mut items = Vec::new();
         for (sid, session) in &guard.sessions {
+            if !allowed_session_ids.contains(sid) {
+                continue;
+            }
             if let Some(ref target) = session_filter {
                 if sid != target {
                     continue;
@@ -3326,6 +3599,17 @@ pub struct RegisterRunnerReq {
     pub lease_ttl_ms: u64,
     #[serde(default = "default_runner_max_concurrency")]
     pub max_concurrency: usize,
+    /// `"fleet"` (default) or `"personal"` (bound to caller's SPIFFE identity).
+    #[serde(default)]
+    pub tenancy: Option<String>,
+    /// `"host_process"`, `"os_user"`, `"container"`, or `"microvm"`.
+    #[serde(default)]
+    pub isolation_tier: Option<String>,
+    /// For personal runners, whether invited collaborators may steer/PTY sessions on this machine.
+    #[serde(default)]
+    pub allow_collaborators: bool,
+    #[serde(default)]
+    pub attestation_kind: Option<String>,
 }
 
 const fn default_runner_lease_ttl_ms() -> u64 {
@@ -3372,8 +3656,16 @@ pub struct RunnerPollResp {
 
 async fn register_runner(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRunnerReq>,
 ) -> Result<Json<RunnerInfo>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::RunnerRegister,
+        AuthzResource::Global,
+    )?;
     let trimmed = req.host_id.trim();
     if trimmed.is_empty() || trimmed == HostId::UNASSIGNED {
         return Err(ApiError::new(
@@ -3388,13 +3680,71 @@ async fn register_runner(
         ));
     }
 
-    let info = cp.runner_pool.register(
+    let tenancy = match req
+        .tenancy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("fleet") => "fleet".to_string(),
+        Some("personal") => "personal".to_string(),
+        Some(other) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid runner tenancy '{other}' (expected fleet or personal)"),
+            ));
+        }
+    };
+    let isolation_tier = match req
+        .isolation_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("host_process") => "host_process".to_string(),
+        Some("os_user") => "os_user".to_string(),
+        Some("container") => "container".to_string(),
+        Some("microvm") => "microvm".to_string(),
+        Some(other) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid isolation_tier '{other}' (expected host_process, os_user, container, or microvm)"
+                ),
+            ));
+        }
+    };
+    let owner_spiffe_id = if tenancy == "personal" {
+        Some(principal.spiffe_id.clone())
+    } else {
+        None
+    };
+    let ts = now_ms();
+    let info = cp.runner_pool.register_with_tenancy(
         HostId::new(trimmed),
         req.capabilities,
         req.lease_ttl_ms,
         req.max_concurrency,
-        now_ms(),
+        owner_spiffe_id.clone(),
+        tenancy.clone(),
+        isolation_tier.clone(),
+        req.allow_collaborators,
+        req.attestation_kind.clone(),
+        ts,
     );
+    if let Some(ref pg) = cp.pg {
+        let _ = pg
+            .upsert_runner_registry(&RunnerRegistryRecord {
+                host_id: trimmed.to_string(),
+                owner_spiffe_id,
+                tenancy,
+                isolation_tier,
+                allow_collaborators: req.allow_collaborators,
+                attestation_kind: req.attestation_kind,
+                updated_at_ms: ts,
+            })
+            .await;
+    }
     Ok(Json(info))
 }
 
@@ -3423,8 +3773,31 @@ async fn runner_heartbeat(
     }))
 }
 
-async fn list_runners(State(cp): State<Arc<ControlPlane>>) -> Json<Vec<RunnerView>> {
-    Json(cp.runner_pool.list(now_ms()))
+async fn list_runners(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RunnerView>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let visible: Vec<RunnerView> = cp
+        .runner_pool
+        .list(now_ms())
+        .into_iter()
+        .filter(|runner| {
+            cp.is_authorized(
+                &principal,
+                VakhtaAction::RunnerView,
+                AuthzResource::Runner {
+                    host_id: runner.host_id.as_str().to_string(),
+                    owner_spiffe_id: runner.owner_spiffe_id.clone().unwrap_or_default(),
+                    tenancy: runner.tenancy.clone(),
+                    isolation_tier: runner.isolation_tier.clone(),
+                    allow_collaborators: runner.allow_collaborators,
+                },
+            )
+        })
+        .collect();
+    Ok(Json(visible))
 }
 
 async fn poll_runner(
@@ -3627,6 +4000,24 @@ async fn record_pty_audit_delta(
     Ok(())
 }
 
+fn authorize_session_pty(
+    cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
+    headers: &HeaderMap,
+    sid: &SessionId,
+) -> Result<(), ApiError> {
+    let principal = cp.caller_principal(peer, headers)?;
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let res = cp.session_authz_resource(&session);
+    cp.authorize(&principal, VakhtaAction::SessionAttachPty, res)?;
+    Ok(())
+}
+
 async fn pty_open(
     State(cp): State<Arc<ControlPlane>>,
     peer: Option<Extension<MtlsPeerIdentity>>,
@@ -3649,6 +4040,7 @@ async fn pty_open(
     }
 
     let sid = SessionId::new(id);
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -3685,10 +4077,13 @@ async fn pty_open(
 
 async fn pty_read(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<PtyReadReq>>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let resp = execute_pty_op(
         &cp,
@@ -3717,6 +4112,7 @@ async fn pty_write(
         &id,
     )?;
     let sid = SessionId::new(id);
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -3731,10 +4127,13 @@ async fn pty_write(
 
 async fn pty_resize(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<PtyResizeReq>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -3750,9 +4149,12 @@ async fn pty_resize(
 
 async fn pty_close(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
     let resp = execute_pty_op(&cp, &sid, serde_json::json!({ "op": "pty_close" })).await?;
 
     if resp["ok"] == serde_json::json!(true) {
@@ -3827,7 +4229,7 @@ async fn login_llm_provider(
     peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(req): Json<LoginProviderReq>,
+    Json(mut req): Json<LoginProviderReq>,
 ) -> Result<Json<LoginProviderResp>, ApiError> {
     enforce_guest_stepup(
         &cp,
@@ -3836,6 +4238,13 @@ async fn login_llm_provider(
         StepUpAction::SetTrustMode,
         &format!("llm:login:{name}"),
     )?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::CredentialCreate,
+        AuthzResource::Global,
+    )?;
+    req.owner_spiffe_id = Some(principal.spiffe_id);
     let resp = cp.llm_gateway.login_provider(&name, req).await?;
     Ok(Json(resp))
 }
@@ -3885,9 +4294,29 @@ async fn update_llm_provider_budget(
 
 async fn list_llm_credentials(
     State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<PublicCredentialView>>, ApiError> {
-    let creds = cp.llm_gateway.list_credentials(&name).await?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let creds: Vec<PublicCredentialView> = cp
+        .llm_gateway
+        .list_credentials(&name)
+        .await?
+        .into_iter()
+        .filter(|cred| {
+            cp.is_authorized(
+                &principal,
+                VakhtaAction::CredentialReadMetadata,
+                AuthzResource::Credential {
+                    credential_id: cred.id.clone(),
+                    provider_name: cred.provider_name.clone(),
+                    owner_spiffe_id: cred.owner_spiffe_id.clone(),
+                    scope: cred.scope.clone(),
+                },
+            )
+        })
+        .collect();
     Ok(Json(creds))
 }
 
@@ -3905,6 +4334,30 @@ async fn update_llm_credential(
         StepUpAction::SetTrustMode,
         &format!("llm:credential:{name}:{cred_id}"),
     )?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if let Some(existing) = cp.llm_gateway.find_credential(&name, &cred_id).await? {
+        let is_revoke_only = req.enabled == Some(false)
+            && req.priority.is_none()
+            && req.budget_usd.is_none()
+            && req.max_requests.is_none()
+            && req.window_secs.is_none()
+            && !req.clear_cooldown;
+        let action = if is_revoke_only {
+            VakhtaAction::CredentialRevoke
+        } else {
+            VakhtaAction::CredentialUpdate
+        };
+        cp.authorize(
+            &principal,
+            action,
+            AuthzResource::Credential {
+                credential_id: existing.id,
+                provider_name: existing.provider_name,
+                owner_spiffe_id: existing.owner_spiffe_id,
+                scope: existing.scope,
+            },
+        )?;
+    }
     let view = cp
         .llm_gateway
         .update_credential(&name, &cred_id, req)
@@ -3925,6 +4378,19 @@ async fn delete_llm_credential(
         StepUpAction::SetTrustMode,
         &format!("llm:credential:{name}:{cred_id}"),
     )?;
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if let Some(existing) = cp.llm_gateway.find_credential(&name, &cred_id).await? {
+        cp.authorize(
+            &principal,
+            VakhtaAction::CredentialDelete,
+            AuthzResource::Credential {
+                credential_id: existing.id,
+                provider_name: existing.provider_name,
+                owner_spiffe_id: existing.owner_spiffe_id,
+                scope: existing.scope,
+            },
+        )?;
+    }
     let deleted = cp.llm_gateway.delete_credential(&name, &cred_id).await?;
     if !deleted {
         return Err(ApiError::new(
@@ -4121,9 +4587,13 @@ async fn proxy_llm_request(
         ),
     };
 
+    let billing_scope =
+        resolve_llm_billing_scope(&cp, &audit_session, caller_spiffe.as_ref(), &parts.headers)
+            .await?;
+
     let proxy_result = cp
         .llm_gateway
-        .proxy_request(
+        .proxy_request_with_billing(
             &route,
             parts.method,
             &tail,
@@ -4132,6 +4602,7 @@ async fn proxy_llm_request(
             body_bytes.to_vec(),
             Some(audit_session.as_str().to_string()),
             caller_uri.clone(),
+            billing_scope,
         )
         .await;
 
@@ -4193,4 +4664,1152 @@ async fn proxy_llm_request(
     );
 
     proxy_result.map_err(ApiError::from)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-User Billing Resolution, Session Forking, Shares, and Policy API
+// ---------------------------------------------------------------------------
+
+async fn resolve_llm_billing_scope(
+    cp: &ControlPlane,
+    session_id: &SessionId,
+    caller_spiffe: Option<&SpiffeIdentity>,
+    headers: &HeaderMap,
+) -> Result<LlmBillingScope, ApiError> {
+    let session_opt = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(session_id).cloned()
+    };
+
+    let Some(session) = session_opt else {
+        // Direct human LLM proxy call outside a registered session: bind to the caller's own
+        // credentials plus optional org-shared pools.
+        if let Some(id) = caller_spiffe {
+            if matches!(id.principal, SpiffePrincipal::Human { .. }) {
+                return Ok(LlmBillingScope {
+                    eligible_owners: vec![id.to_uri()],
+                    allow_org_pool: true,
+                    actor_spiffe_id: Some(id.to_uri()),
+                    split_agreement_id: None,
+                    split_allocations_json: None,
+                });
+            }
+        }
+        return Ok(LlmBillingScope::default());
+    };
+
+    if session.halted_by_revocation {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "session {} was halted by owner revocation and cannot issue LLM requests",
+                session.session_id
+            ),
+        ));
+    }
+
+    if session.owner_spiffe_id.is_empty() {
+        return Ok(LlmBillingScope::default());
+    }
+
+    let explicit_actor = headers
+        .get("x-vakhta-actor-spiffe-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let last_steer_actor = session
+        .deltas
+        .iter()
+        .rev()
+        .find(|d| d.kind == DeltaKind::SteeringApplied)
+        .and_then(|d| d.payload.get("requested_by"))
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("spiffe://"))
+        .map(str::to_string);
+    let human_caller = caller_spiffe
+        .filter(|id| matches!(id.principal, SpiffePrincipal::Human { .. }))
+        .map(SpiffeIdentity::to_uri);
+    let actor = explicit_actor
+        .or(human_caller)
+        .or(last_steer_actor)
+        .unwrap_or_else(|| session.owner_spiffe_id.clone());
+
+    let active_shares: Vec<SessionShareRecord> = {
+        let guard = cp.authz_state.read().expect("authz lock poisoned");
+        guard
+            .active_collaborative_shares(session.session_id.as_str())
+            .into_iter()
+            .cloned()
+            .collect()
+    };
+
+    // 1. Per-turn actor billing: invoking collaborator pays with their own credential.
+    if let Some(share) = active_shares
+        .iter()
+        .find(|s| s.billing_mode == "per_turn_actor" && s.grantee_spiffe_id == actor)
+    {
+        return Ok(LlmBillingScope {
+            eligible_owners: vec![actor.clone()],
+            allow_org_pool: true,
+            actor_spiffe_id: Some(actor),
+            split_agreement_id: Some(share.share_id.clone()),
+            split_allocations_json: Some(serde_json::json!({
+                "mode": "per_turn_actor",
+                "payer": share.grantee_spiffe_id,
+            })),
+        });
+    }
+
+    // 2. Fractional split (`marginal_split` or `entire_session_split`): route using deficit
+    //    balancing across consenting participants and record exact allocations in the ledger.
+    if let Some(share) = active_shares.iter().find(|s| {
+        matches!(
+            s.billing_mode.as_str(),
+            "marginal_split" | "entire_session_split"
+        )
+    }) {
+        let grantee_pct = share.grantee_cost_pct.min(100);
+        let owner_pct = 100u8.saturating_sub(grantee_pct);
+        let allocations = serde_json::json!({
+            "mode": share.billing_mode,
+            "sunk_cost_usd_at_invite": share.sunk_cost_usd_at_invite,
+            "shares": {
+                share.owner_spiffe_id.clone(): owner_pct,
+                share.grantee_spiffe_id.clone(): grantee_pct,
+            }
+        });
+
+        let eligible_owners = if grantee_pct == 0 {
+            vec![share.owner_spiffe_id.clone()]
+        } else if grantee_pct == 100 {
+            vec![share.grantee_spiffe_id.clone()]
+        } else {
+            let since_ms = if share.billing_mode == "marginal_split" {
+                share.accepted_at_ms.unwrap_or(0)
+            } else {
+                0
+            };
+            let spent_map = cp
+                .llm_gateway
+                .session_spent_by_owner_since(session.session_id.as_str(), since_ms)
+                .await
+                .unwrap_or_default();
+            let owner_spent = spent_map
+                .get(&share.owner_spiffe_id)
+                .copied()
+                .unwrap_or(0.0);
+            let grantee_spent = spent_map
+                .get(&share.grantee_spiffe_id)
+                .copied()
+                .unwrap_or(0.0);
+            let total = owner_spent + grantee_spent;
+            let owner_target = total * (f64::from(owner_pct) / 100.0);
+            let grantee_target = total * (f64::from(grantee_pct) / 100.0);
+            let owner_deficit = owner_target - owner_spent;
+            let grantee_deficit = grantee_target - grantee_spent;
+
+            if grantee_deficit > owner_deficit {
+                vec![
+                    share.grantee_spiffe_id.clone(),
+                    share.owner_spiffe_id.clone(),
+                ]
+            } else {
+                vec![
+                    share.owner_spiffe_id.clone(),
+                    share.grantee_spiffe_id.clone(),
+                ]
+            }
+        };
+
+        return Ok(LlmBillingScope {
+            eligible_owners,
+            allow_org_pool: true,
+            actor_spiffe_id: Some(actor),
+            split_agreement_id: Some(share.share_id.clone()),
+            split_allocations_json: Some(allocations),
+        });
+    }
+
+    // 3. Default strict owner binding: only the session owner's credentials (plus org pools).
+    Ok(LlmBillingScope {
+        eligible_owners: vec![session.owner_spiffe_id.clone()],
+        allow_org_pool: true,
+        actor_spiffe_id: Some(actor),
+        split_agreement_id: None,
+        split_allocations_json: None,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ForkSessionReq {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+async fn fork_session(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(parent_id): Path<String>,
+    body: Option<Json<ForkSessionReq>>,
+) -> Result<(StatusCode, Json<SessionSummaryView>), ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let parent_sid = SessionId::new(parent_id);
+    let ts = now_ms();
+
+    let new_sid = match req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => SessionId::new(explicit),
+        None => {
+            let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+            SessionId::new(format!("sess-fork-{ts:x}-{seq:x}"))
+        }
+    };
+
+    let explicit_host = req
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != HostId::UNASSIGNED)
+        .map(HostId::new);
+    if let Some(ref host) = explicit_host {
+        if let Some(runner) = cp.runner_pool.get(host) {
+            cp.authorize(
+                &principal,
+                VakhtaAction::RunnerSchedule,
+                AuthzResource::Runner {
+                    host_id: runner.host_id.as_str().to_string(),
+                    owner_spiffe_id: runner.owner_spiffe_id.unwrap_or_default(),
+                    tenancy: runner.tenancy,
+                    isolation_tier: runner.isolation_tier,
+                    allow_collaborators: runner.allow_collaborators,
+                },
+            )?;
+        }
+    }
+
+    let (forked_session, view) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        if guard.sessions.contains_key(&new_sid) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("session {new_sid} already exists"),
+            ));
+        }
+        let parent = guard.sessions.get(&parent_sid).cloned().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("parent session {parent_sid} not found"),
+            )
+        })?;
+        let parent_res = cp.session_authz_resource(&parent);
+        cp.authorize(&principal, VakhtaAction::SessionFork, parent_res)?;
+
+        let mut child = match explicit_host {
+            Some(host) => SessionState::new(new_sid.clone(), host, ts),
+            None => SessionState::new_pending(new_sid.clone(), ts),
+        };
+        child.owner_spiffe_id = principal.spiffe_id.clone();
+        child.parent_session_id = Some(parent.session_id.clone());
+        child.root_session_id = Some(parent.effective_root_session_id().clone());
+        child.origin_owner_spiffe_id = parent.effective_origin_owner().to_string();
+        child.checkpoint_cas_digest = parent.checkpoint_cas_digest.clone();
+        child.deltas = parent
+            .deltas
+            .iter()
+            .map(|d| {
+                let mut cloned = d.clone();
+                cloned.session_id = new_sid.clone();
+                cloned
+            })
+            .collect();
+        child.next_seq = parent.next_seq;
+
+        let classification = guard.classifier.effective(&parent_sid);
+        guard.sessions.insert(new_sid.clone(), child.clone());
+        guard
+            .classifier
+            .apply_automated(new_sid.clone(), classification.clone());
+        cp.persist_locked(&mut guard)?;
+        (
+            child.clone(),
+            SessionSummaryView {
+                session: child,
+                classification,
+                has_human_overrides: false,
+            },
+        )
+    };
+
+    let _ = cp.channel_for(&new_sid);
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session(&forked_session, &[]).await?;
+    }
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSessionShareReq {
+    pub grantee_spiffe_id: String,
+    /// `"read_only"` or `"collaborative"`.
+    pub mode: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub invite_brief: Option<String>,
+    #[serde(default)]
+    pub invite_goal: Option<String>,
+    /// `"none"`, `"entire_session_split"`, `"marginal_split"`, or `"per_turn_actor"`.
+    #[serde(default)]
+    pub billing_mode: Option<String>,
+    /// Grantee cost split percentage (`0..=100`).
+    #[serde(default)]
+    pub grantee_cost_pct: u8,
+}
+
+async fn create_session_share(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<CreateSessionShareReq>,
+) -> Result<(StatusCode, Json<SessionShareRecord>), ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(session_id.clone());
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let res = cp.session_authz_resource(&session);
+    cp.authorize(&principal, VakhtaAction::SessionShare, res)?;
+
+    let grantee = req.grantee_spiffe_id.trim();
+    if grantee.is_empty() || !grantee.starts_with("spiffe://") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grantee_spiffe_id must be a valid spiffe:// URI",
+        ));
+    }
+    let mode = req.mode.trim();
+    if !matches!(mode, "read_only" | "collaborative") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "mode must be 'read_only' or 'collaborative'",
+        ));
+    }
+    if req.grantee_cost_pct > 100 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grantee_cost_pct must be between 0 and 100 inclusive",
+        ));
+    }
+
+    let billing_mode = match (mode, req.billing_mode.as_deref().map(str::trim)) {
+        ("read_only", None | Some("none")) => "none".to_string(),
+        ("read_only", Some(other)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("read_only shares cannot set billing_mode '{other}'"),
+            ));
+        }
+        ("collaborative", None) => "marginal_split".to_string(),
+        (
+            "collaborative",
+            Some(m @ ("entire_session_split" | "marginal_split" | "per_turn_actor")),
+        ) => m.to_string(),
+        ("collaborative", Some(other)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid collaborative billing_mode '{other}' (expected entire_session_split, marginal_split, or per_turn_actor)"
+                ),
+            ));
+        }
+        _ => unreachable!(),
+    };
+
+    let permissions = if !req.permissions.is_empty() {
+        for p in &req.permissions {
+            if VakhtaAction::parse(p).is_none() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown permission action '{p}'"),
+                ));
+            }
+        }
+        req.permissions
+    } else if mode == "read_only" {
+        vec![
+            VakhtaAction::SessionList.as_str().to_string(),
+            VakhtaAction::SessionReadMetadata.as_str().to_string(),
+            VakhtaAction::SessionReadTranscript.as_str().to_string(),
+        ]
+    } else {
+        vec![
+            VakhtaAction::SessionList.as_str().to_string(),
+            VakhtaAction::SessionReadMetadata.as_str().to_string(),
+            VakhtaAction::SessionReadTranscript.as_str().to_string(),
+            VakhtaAction::SessionSteer.as_str().to_string(),
+            VakhtaAction::SessionAttachPty.as_str().to_string(),
+            VakhtaAction::SessionFork.as_str().to_string(),
+        ]
+    };
+
+    let sunk_cost_usd_at_invite = cp
+        .llm_gateway
+        .session_spent_usd(&session_id)
+        .await
+        .unwrap_or(0.0);
+    let ts = now_ms();
+    let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let share_id = format!("share-{ts:x}-{seq:x}");
+    // Read-only shares activate immediately; collaborative shares always require explicit grantee
+    // consent to the billing agreement before steering/forking activates.
+    let (status, accepted_at_ms, join_turn_seq) = if mode == "read_only" {
+        ("accepted".to_string(), Some(ts), Some(session.next_seq))
+    } else {
+        ("pending".to_string(), None, None)
+    };
+
+    let rec = SessionShareRecord {
+        share_id: share_id.clone(),
+        session_id,
+        owner_spiffe_id: if session.owner_spiffe_id.is_empty() {
+            principal.spiffe_id.clone()
+        } else {
+            session.owner_spiffe_id.clone()
+        },
+        grantee_spiffe_id: grantee.to_string(),
+        mode: mode.to_string(),
+        permissions,
+        invite_brief: req.invite_brief,
+        invite_goal: req.invite_goal,
+        billing_mode,
+        grantee_cost_pct: req.grantee_cost_pct,
+        sunk_cost_usd_at_invite,
+        join_turn_seq,
+        status,
+        accepted_at_ms,
+        revoked_at_ms: None,
+        revoked_by: None,
+        revoke_reason: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session_share(&rec).await?;
+    }
+    cp.authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .session_shares
+        .insert(share_id, rec.clone());
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn list_session_shares(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Vec<SessionShareRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(session_id.clone());
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let can_view_all = session.owner_spiffe_id == principal.spiffe_id
+        || session.effective_origin_owner() == principal.spiffe_id
+        || cp.is_authorized(
+            &principal,
+            VakhtaAction::SessionShare,
+            cp.session_authz_resource(&session),
+        );
+
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    let shares: Vec<SessionShareRecord> = guard
+        .session_shares
+        .values()
+        .filter(|s| {
+            s.session_id == session_id
+                && (can_view_all || s.grantee_spiffe_id == principal.spiffe_id)
+        })
+        .cloned()
+        .collect();
+    Ok(Json(shares))
+}
+
+async fn list_incoming_shares(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SessionShareRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    let shares: Vec<SessionShareRecord> = guard
+        .session_shares
+        .values()
+        .filter(|s| s.grantee_spiffe_id == principal.spiffe_id)
+        .cloned()
+        .collect();
+    Ok(Json(shares))
+}
+
+async fn accept_session_share(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path((session_id, share_id)): Path<(String, String)>,
+) -> Result<Json<SessionShareRecord>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(session_id.clone());
+    let join_turn_seq = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        let session = guard.sessions.get(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        session.next_seq
+    };
+    let ts = now_ms();
+    let updated = {
+        let mut guard = cp.authz_state.write().expect("authz lock poisoned");
+        let share = guard.session_shares.get_mut(&share_id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' not found"),
+            )
+        })?;
+        if share.session_id != session_id {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' does not belong to session '{session_id}'"),
+            ));
+        }
+        if share.grantee_spiffe_id != principal.spiffe_id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only the invited grantee may accept this collaboration agreement",
+            ));
+        }
+        if share.status == "revoked" {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "share invitation was revoked by the session owner",
+            ));
+        }
+        share.status = "accepted".to_string();
+        share.accepted_at_ms = Some(ts);
+        share.join_turn_seq = Some(join_turn_seq);
+        share.updated_at_ms = ts;
+        share.clone()
+    };
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session_share(&updated).await?;
+    }
+    Ok(Json(updated))
+}
+
+async fn decline_session_share(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path((session_id, share_id)): Path<(String, String)>,
+) -> Result<Json<SessionShareRecord>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let ts = now_ms();
+    let updated = {
+        let mut guard = cp.authz_state.write().expect("authz lock poisoned");
+        let share = guard.session_shares.get_mut(&share_id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' not found"),
+            )
+        })?;
+        if share.session_id != session_id {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' does not belong to session '{session_id}'"),
+            ));
+        }
+        if share.grantee_spiffe_id != principal.spiffe_id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only the invited grantee may decline this collaboration agreement",
+            ));
+        }
+        share.status = "declined".to_string();
+        share.updated_at_ms = ts;
+        share.clone()
+    };
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_session_share(&updated).await?;
+    }
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeShareReq {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RevokeShareResp {
+    pub revoked: bool,
+    pub share_id: String,
+    pub session_id: String,
+    pub grantee_spiffe_id: String,
+    pub halted_forks: Vec<String>,
+}
+
+async fn revoke_session_share(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path((session_id, share_id)): Path<(String, String)>,
+    body: Option<Json<RevokeShareReq>>,
+) -> Result<Json<RevokeShareResp>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(session_id.clone());
+    let reason = body
+        .and_then(|Json(v)| v.reason)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "owner annulled collaboration agreement".to_string());
+    let ts = now_ms();
+
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let is_owner_or_origin = session.owner_spiffe_id == principal.spiffe_id
+        || session.effective_origin_owner() == principal.spiffe_id
+        || cp.is_authorized(
+            &principal,
+            VakhtaAction::SessionShare,
+            cp.session_authz_resource(&session),
+        );
+    if !is_owner_or_origin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only the session owner or origin owner may annul this share agreement",
+        ));
+    }
+
+    let grantee_spiffe_id = {
+        let mut guard = cp.authz_state.write().expect("authz lock poisoned");
+        let share = guard.session_shares.get_mut(&share_id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' not found"),
+            )
+        })?;
+        if share.session_id != session_id {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("share '{share_id}' does not belong to session '{session_id}'"),
+            ));
+        }
+        share.status = "revoked".to_string();
+        share.revoked_at_ms = Some(ts);
+        share.revoked_by = Some(principal.spiffe_id.clone());
+        share.revoke_reason = Some(reason.clone());
+        share.updated_at_ms = ts;
+        share.grantee_spiffe_id.clone()
+    };
+
+    // Cascade-halt every transitive fork derived from `session_id` owned by `grantee_spiffe_id`.
+    let mut halted_forks: Vec<String> = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let mut to_halt: BTreeSet<SessionId> = BTreeSet::new();
+        for (child_sid, s) in &guard.sessions {
+            if s.parent_session_id.as_ref() == Some(&sid) && s.owner_spiffe_id == grantee_spiffe_id
+            {
+                to_halt.insert(child_sid.clone());
+            }
+        }
+        loop {
+            let before = to_halt.len();
+            let snapshot_ids: Vec<(SessionId, Option<SessionId>)> = guard
+                .sessions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.parent_session_id.clone()))
+                .collect();
+            for (child_sid, parent_opt) in snapshot_ids {
+                if let Some(p) = parent_opt {
+                    if to_halt.contains(&p) {
+                        to_halt.insert(child_sid);
+                    }
+                }
+            }
+            if to_halt.len() == before {
+                break;
+            }
+        }
+
+        let mut halted = Vec::with_capacity(to_halt.len());
+        for h_sid in &to_halt {
+            if let Some(s) = guard.sessions.get_mut(h_sid) {
+                s.halted_by_revocation = true;
+                s.halted_reason = Some(reason.clone());
+                s.status = SessionStatus::Terminated;
+                s.updated_at_ms = ts;
+                halted.push(h_sid.as_str().to_string());
+            }
+        }
+        cp.persist_locked(&mut guard)?;
+        halted
+    };
+
+    for h_sid in &halted_forks {
+        cp.runner_pool
+            .remove_session(&SessionId::new(h_sid.clone()));
+    }
+
+    if let Some(ref pg) = cp.pg {
+        let pg_halted = pg
+            .revoke_session_share_and_halt_forks(
+                &share_id,
+                &session_id,
+                &grantee_spiffe_id,
+                &principal.spiffe_id,
+                &reason,
+                ts,
+            )
+            .await?;
+        for h in pg_halted {
+            if !halted_forks.contains(&h) {
+                halted_forks.push(h);
+            }
+        }
+    }
+    halted_forks.sort();
+
+    Ok(Json(RevokeShareResp {
+        revoked: true,
+        share_id,
+        session_id,
+        grantee_spiffe_id,
+        halted_forks,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertBundleReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub actions: Vec<String>,
+    #[serde(default = "default_wildcard_selector")]
+    pub resource_selector: String,
+    #[serde(default = "default_permit_effect")]
+    pub effect: String,
+}
+
+fn default_wildcard_selector() -> String {
+    "*".to_string()
+}
+
+fn default_permit_effect() -> String {
+    "permit".to_string()
+}
+
+async fn list_authz_bundles(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PermissionBundleRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: "bundles".to_string(),
+        },
+    )?;
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    Ok(Json(guard.bundles.values().cloned().collect()))
+}
+
+async fn upsert_authz_bundle(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertBundleReq>,
+) -> Result<Json<PermissionBundleRecord>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("bundle:{}", req.name),
+        },
+    )?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bundle name cannot be empty",
+        ));
+    }
+    if !matches!(req.effect.as_str(), "permit" | "forbid") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "effect must be 'permit' or 'forbid'",
+        ));
+    }
+    for act in &req.actions {
+        if act != "*" && VakhtaAction::parse(act).is_none() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unknown atomic permission '{act}'"),
+            ));
+        }
+    }
+    let ts = now_ms();
+    let rec = PermissionBundleRecord {
+        name: name.to_string(),
+        description: req.description,
+        actions: req.actions,
+        resource_selector: req.resource_selector,
+        effect: req.effect,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_permission_bundle(&rec).await?;
+    }
+    cp.authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .bundles
+        .insert(name.to_string(), rec.clone());
+    Ok(Json(rec))
+}
+
+async fn delete_authz_bundle(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("bundle:{name}"),
+        },
+    )?;
+    if let Some(ref pg) = cp.pg {
+        pg.delete_permission_bundle(&name).await?;
+    }
+    let removed = cp
+        .authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .bundles
+        .remove(&name)
+        .is_some();
+    Ok(Json(
+        serde_json::json!({ "deleted": removed, "name": name }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGrantReq {
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    pub principal_spiffe_id: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub bundle_name: Option<String>,
+    #[serde(default = "default_wildcard_selector")]
+    pub resource_selector: String,
+    #[serde(default = "default_permit_effect")]
+    pub effect: String,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
+async fn list_authz_grants(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PrincipalGrantRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: "grants".to_string(),
+        },
+    )?;
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    Ok(Json(guard.grants.values().cloned().collect()))
+}
+
+async fn create_authz_grant(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGrantReq>,
+) -> Result<(StatusCode, Json<PrincipalGrantRecord>), ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: "grants".to_string(),
+        },
+    )?;
+    if req.action.is_none() && req.bundle_name.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grant must specify either 'action' or 'bundle_name'",
+        ));
+    }
+    if let Some(ref act) = req.action {
+        if act != "*" && VakhtaAction::parse(act).is_none() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unknown atomic permission '{act}'"),
+            ));
+        }
+    }
+    if !matches!(req.effect.as_str(), "permit" | "forbid") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "effect must be 'permit' or 'forbid'",
+        ));
+    }
+    let ts = now_ms();
+    let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let grant_id = req
+        .grant_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("grant-{ts:x}-{seq:x}"));
+    let rec = PrincipalGrantRecord {
+        grant_id: grant_id.clone(),
+        principal_spiffe_id: req.principal_spiffe_id,
+        action: req.action,
+        bundle_name: req.bundle_name,
+        resource_selector: req.resource_selector,
+        effect: req.effect,
+        conditions: serde_json::json!({}),
+        granted_by: principal.spiffe_id,
+        expires_at_ms: req.expires_at_ms,
+        revoked_at_ms: None,
+        created_at_ms: ts,
+    };
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_principal_grant(&rec).await?;
+    }
+    cp.authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .grants
+        .insert(grant_id, rec.clone());
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn revoke_authz_grant(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(grant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("grant:{grant_id}"),
+        },
+    )?;
+    let ts = now_ms();
+    if let Some(ref pg) = cp.pg {
+        pg.revoke_principal_grant(&grant_id, ts).await?;
+    }
+    let mut found = false;
+    if let Some(grant) = cp
+        .authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .grants
+        .get_mut(&grant_id)
+    {
+        grant.revoked_at_ms = Some(ts);
+        found = true;
+    }
+    Ok(Json(serde_json::json!({
+        "revoked": found,
+        "grant_id": grant_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertCedarPolicyReq {
+    #[serde(default)]
+    pub description: String,
+    pub cedar_src: String,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+async fn list_authz_policies(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CedarPolicyRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: "cedar".to_string(),
+        },
+    )?;
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    Ok(Json(guard.cedar_policies.values().cloned().collect()))
+}
+
+async fn upsert_authz_policy(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Json(req): Json<UpsertCedarPolicyReq>,
+) -> Result<Json<CedarPolicyRecord>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("cedar:{policy_id}"),
+        },
+    )?;
+    validate_cedar_policy(&policy_id, &req.cedar_src)?;
+    let ts = now_ms();
+    let rec = CedarPolicyRecord {
+        policy_id: policy_id.clone(),
+        description: req.description,
+        cedar_src: req.cedar_src,
+        enabled: req.enabled,
+        updated_by: principal.spiffe_id,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_cedar_policy(&rec).await?;
+    }
+    cp.authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .cedar_policies
+        .insert(policy_id, rec.clone());
+    Ok(Json(rec))
+}
+
+async fn delete_authz_policy(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("cedar:{policy_id}"),
+        },
+    )?;
+    if let Some(ref pg) = cp.pg {
+        pg.delete_cedar_policy(&policy_id).await?;
+    }
+    let removed = cp
+        .authz_state
+        .write()
+        .expect("authz lock poisoned")
+        .cedar_policies
+        .remove(&policy_id)
+        .is_some();
+    Ok(Json(serde_json::json!({
+        "deleted": removed,
+        "policy_id": policy_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckAuthzReq {
+    #[serde(default)]
+    pub principal_spiffe_id: Option<String>,
+    pub action: VakhtaAction,
+    pub resource: AuthzResource,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckAuthzResp {
+    pub engine: String,
+    pub decision: AuthzDecision,
+}
+
+async fn check_authz_decision(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<CheckAuthzReq>,
+) -> Result<Json<CheckAuthzResp>, ApiError> {
+    let caller = cp.caller_principal(peer.as_deref(), &headers)?;
+    let target_principal = match req.principal_spiffe_id {
+        Some(ref spiffe) if spiffe != &caller.spiffe_id => {
+            cp.authorize(
+                &caller,
+                VakhtaAction::AuthzPolicyRead,
+                AuthzResource::Policy {
+                    target: "check".to_string(),
+                },
+            )?;
+            let parsed = SpiffeIdentity::parse(spiffe)
+                .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+            AuthzPrincipal::from_spiffe(Some(&parsed))
+        }
+        _ => caller,
+    };
+
+    let state = cp.authz_state.read().expect("authz lock poisoned");
+    let decision = cp.authorizer.authorize(
+        &AuthzRequest {
+            principal: target_principal,
+            action: req.action,
+            resource: req.resource,
+            now_ms: now_ms(),
+        },
+        &state,
+    )?;
+    Ok(Json(CheckAuthzResp {
+        engine: cp.authorizer.engine_name().to_string(),
+        decision,
+    }))
 }
