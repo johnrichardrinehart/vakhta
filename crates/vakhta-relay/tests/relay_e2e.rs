@@ -101,7 +101,7 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
     let (status, app_js) = raw_http(relay_addr, "GET", "/tabnet/app.js", None).await;
     assert_eq!(status, 200);
     assert!(app_js.contains("/ws/udp"));
-    assert!(app_js.contains("/v1/tabnet/sessions"));
+    assert!(app_js.contains("/ws/tabnet/shell"));
 
     // 4. Reject invalid invite secret (401) and non-guest SPIFFE principal (403).
     let (status, _) = raw_http(
