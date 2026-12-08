@@ -325,39 +325,42 @@ export function renderStatusText(state) {
   const host = state.hostId === "unassigned" ? "pool" : state.hostId;
   const pin = state.pinnedHostId ? " pinned" : "";
   const mode = state.readOnly ? " [RO]" : "";
-  return `vakhta ${dot} ${state.sessionId} (${host}${pin})${mode}`;
+  let activity = "";
+  if (state.lastError) {
+    activity = ` · ! ${compactOneLine(state.lastError, 48)}`;
+  } else if (state.inFlight && !state.inFlight.done) {
+    const fl = state.inFlight;
+    if (fl.text) activity = " · streaming…";
+    else if (fl.thinking) activity = " · thinking…";
+    else if (fl.toolOrder.length > 0) activity = " · running tool…";
+    else activity = " · working…";
+  } else if (state.pendingPrompt) {
+    activity = " · waiting…";
+  } else if (!state.connected) {
+    activity = state.reconnecting ? " · reconnecting…" : " · connecting…";
+  }
+  return `vakhta ${dot} ${state.sessionId} (${host}${pin})${mode}${activity}`;
 }
 
 export function renderWidgetLines(state, options = {}) {
   if (!state) return undefined;
-  const maxLines = options.maxLines ?? 14;
-  const nativeMode = Boolean(options.nativeMode);
-  const fl = state.inFlight;
-  const hasLiveActivity = Boolean(
-    fl || state.pendingPrompt || state.lastError || !state.connected,
-  );
-
-  // In native session mirror mode, keep the screen clean when idle (the footer
-  // status pill still shows the attached session). Show the live widget only
-  // while streaming, connecting, waiting on a runner, or reporting an error.
-  if (nativeMode && !hasLiveActivity) {
+  // In native session mirror mode, live thinking, tool calls, and assistant
+  // text render directly in the omp transcript instead of an above-editor box.
+  if (options.nativeMode) {
     return undefined;
   }
-
+  const maxLines = options.maxLines ?? 14;
+  const fl = state.inFlight;
   const dot = state.connected ? "●" : state.reconnecting ? "◌" : "○";
   const host = state.hostId === "unassigned" ? "<pool>" : state.hostId;
   const pin = state.pinnedHostId ? " pinned" : "";
   const mode = state.readOnly ? "READ-ONLY" : "STEER";
   const lines = [
     `vakhta ${dot} ${state.sessionId}  host=${host}${pin}  epoch=${state.epoch}  seq=${state.lastSeq}  [${mode}]`,
+    state.readOnly
+      ? "  observing live stream · /vakhta attach <id> for write · /vakhta switch · /vakhta detach"
+      : "  type any prompt to steer this session · /vakhta switch · /vakhta detach",
   ];
-  if (!nativeMode) {
-    lines.push(
-      state.readOnly
-        ? "  observing live stream · /vakhta attach <id> for write · /vakhta switch · /vakhta detach"
-        : "  type any prompt to steer this session · /vakhta switch · /vakhta detach",
-    );
-  }
 
   if (state.lastError) {
     lines.push(`  ! ${compactOneLine(state.lastError, 110)}`);

@@ -234,6 +234,7 @@ export function buildNativeOmpSessionLines(
   let lastToolCallId = null;
   let lastToolName = "bash";
   let messageCount = 0;
+  const pendingToolCalls = new Map();
 
   const pushMessage = (id, timestampMs, message) => {
     lines.push(
@@ -261,6 +262,7 @@ export function buildNativeOmpSessionLines(
 
     switch (delta.kind) {
       case "steering_applied": {
+        pendingToolCalls.clear();
         const prompt = String(payload.prompt ?? delta.summary ?? "").trim();
         if (!prompt) break;
         pushMessage(`vkt-${seq}`, ts, {
@@ -281,6 +283,7 @@ export function buildNativeOmpSessionLines(
         const args = parseToolArguments(delta, casOutput);
         lastToolCallId = toolCallId;
         lastToolName = toolName;
+        pendingToolCalls.set(toolCallId, { toolName, ts });
         pushMessage(`vkt-${seq}`, ts, {
           role: "assistant",
           content: [
@@ -309,6 +312,7 @@ export function buildNativeOmpSessionLines(
         const toolCallId = String(
           payload.tool_call_id || lastToolCallId || `vkt-tc-${seq}`,
         );
+        pendingToolCalls.delete(toolCallId);
         const text =
           (casOutput ?? delta.summary ?? "").trim() || "(empty tool output)";
         pushMessage(`vkt-${seq}`, ts, {
@@ -323,6 +327,7 @@ export function buildNativeOmpSessionLines(
       }
 
       case "turn_digest": {
+        pendingToolCalls.clear();
         const rawText = (casOutput ?? delta.summary ?? "")
           .replace(/^(?:[ \t]*\r?\n)+/, "")
           .trimEnd();
@@ -406,6 +411,49 @@ export function buildNativeOmpSessionLines(
 
       default:
         break;
+    }
+  }
+
+  // Pair any in-flight tool_call deltas that have not finished yet with a
+  // synthetic pending toolResult so omp renders them natively in real time
+  // instead of dropping dangling tool calls during session load.
+  for (const [toolCallId, meta] of pendingToolCalls.entries()) {
+    pushMessage(`vkt-pending-${toolCallId}`, meta.ts, {
+      role: "toolResult",
+      toolCallId,
+      toolName: meta.toolName,
+      content: [{ type: "text", text: "Running…" }],
+      isError: false,
+      timestamp: meta.ts,
+    });
+  }
+
+  // Stream live in-flight thinking and assistant text directly into the native
+  // transcript as a trailing assistant message rather than an editor widget.
+  const inFlight = options.inFlight;
+  if (inFlight && !inFlight.done) {
+    const liveThinking =
+      typeof inFlight.thinking === "string" ? inFlight.thinking.trim() : "";
+    const liveText =
+      typeof inFlight.text === "string"
+        ? inFlight.text.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd()
+        : "";
+    if (liveThinking || liveText) {
+      const content = [];
+      if (liveThinking)
+        content.push({ type: "thinking", thinking: liveThinking });
+      if (liveText) content.push({ type: "text", text: liveText });
+      const now = Date.now();
+      pushMessage("vkt-live-assistant", now, {
+        role: "assistant",
+        content,
+        api: activeApi,
+        provider: activeProvider,
+        model: activeModel,
+        usage: ZERO_USAGE,
+        stopReason: "stop",
+        timestamp: now,
+      });
     }
   }
 

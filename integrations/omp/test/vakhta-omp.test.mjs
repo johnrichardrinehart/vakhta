@@ -684,6 +684,51 @@ describe("vakhta omp extension lifecycle", () => {
       assert.equal(legacySegments[2].kind, "text");
       assert.equal(legacySegments[2].text, "The switch did not take effect.");
 
+      // In-flight running tool_call (no tool_result yet) and streaming thinking/text
+      // render directly into the native session mirror with zero above-editor widget.
+      const liveBuilt = buildNativeOmpSessionLines(
+        "sess-live",
+        { session: { session_id: "sess-live", host_id: "uz801-0" } },
+        [
+          {
+            delta: {
+              seq: 1,
+              kind: "tool_call",
+              payload: {
+                tool: "bash",
+                tool_call_id: "tc-run",
+                input: { command: "sleep 1" },
+              },
+              timestamp_ms: 1700000000100,
+            },
+            casOutput: null,
+          },
+        ],
+        {
+          inFlight: {
+            thinking: "Checking host",
+            text: "Halfway through streaming...",
+            done: false,
+          },
+        },
+      );
+      const liveEntries = liveBuilt.lines.map((l) => JSON.parse(l));
+      assert.equal(liveEntries[2].message.role, "toolResult");
+      assert.equal(liveEntries[2].message.content[0].text, "Running…");
+      assert.equal(liveEntries[3].message.role, "assistant");
+      assert.equal(liveEntries[3].message.content[0].type, "thinking");
+      assert.equal(
+        liveEntries[3].message.content[1].text,
+        "Halfway through streaming...",
+      );
+      assert.equal(
+        renderWidgetLines(
+          createAttachedState({ session: { session_id: "sess-live" } }),
+          { nativeMode: true },
+        ),
+        undefined,
+      );
+
       vakhtaExtension(harness.pi, {
         bin: mockBin,
         env: {

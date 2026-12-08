@@ -328,6 +328,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
           provider: ctx.model?.provider,
           model: ctx.model?.id,
           api: ctx.model?.api,
+          inFlight: attachedState.inFlight,
         },
       );
       const draft =
@@ -352,20 +353,24 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     }
   };
 
-  const scheduleNativeRefresh = (immediate = false) => {
+  const scheduleNativeRefresh = (
+    immediate = false,
+    delayMs = hydrationDebounceMs,
+  ) => {
     if (!nativeMirrorActive) return;
-    if (refreshTimer) {
-      clearTimeout(refreshTimer);
-      refreshTimer = null;
-    }
     if (immediate) {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
       void flushNativeMirror();
       return;
     }
+    if (refreshTimer) return;
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
       void flushNativeMirror();
-    }, hydrationDebounceMs);
+    }, delayMs);
     refreshTimer.unref();
   };
 
@@ -454,6 +459,9 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             attachedState,
             evt,
           );
+          if (evt.delta.kind === "tool_call" && attachedState.inFlight) {
+            attachedState.inFlight = null;
+          }
           if (widgetChanged || statusChanged) {
             syncUI(ctx);
           }
@@ -481,6 +489,14 @@ export default function vakhtaExtension(pi, testOptions = {}) {
           attachedState,
           evt,
         );
+        if (nativeMirrorActive && evt.event === "stream_chunk" && evt.chunk) {
+          const kind = evt.chunk.kind;
+          if (kind === "thinking_delta" || kind === "assistant_text_delta") {
+            scheduleNativeRefresh(false, 220);
+          }
+          syncUI(ctx);
+          return;
+        }
         if (card && !nativeMirrorActive) {
           postTranscript(card.content, {
             event: "delta",
