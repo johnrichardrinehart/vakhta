@@ -11,6 +11,7 @@
     runners: [],
     activeSessionId: null,
     seenSeqs: new Set(),
+    liveCards: new Map(),
     casCache: new Map(),
     ttlTimer: null,
     pollTimer: null,
@@ -399,20 +400,207 @@
     els.activeSessionMeta.textContent = `${c.group || "ungrouped"} / ${c.facet || "general"} · ${owner}`;
   }
 
-  async function appendDeltaCard(delta) {
-    if (!delta || state.seenSeqs.has(delta.seq)) return;
-    state.seenSeqs.add(delta.seq);
+  function scrollLogIfAuto() {
+    if (els.autoScrollToggle.checked) {
+      els.streamLog.scrollTop = els.streamLog.scrollHeight;
+    }
+  }
+
+  function getOrCreateLiveCard(chunk) {
+    const reqId = chunk.request_id || "active";
+    const existing = state.liveCards.get(reqId);
+    if (existing) {
+      return existing;
+    }
 
     if (els.streamLog.querySelector(".empty-state")) {
       els.streamLog.innerHTML = "";
     }
 
     const card = document.createElement("article");
-    card.className = "delta-card";
-    const payload = delta.payload || {};
+    card.className = "delta-card delta-card--live";
+
+    const payload = chunk.payload || {};
     const metaParts = [];
     if (payload.host_id) metaParts.push(payload.host_id);
     if (payload.model) metaParts.push(payload.model);
+
+    const header = document.createElement("div");
+    header.className = "delta-card-header";
+    const left = document.createElement("div");
+    const statusPill = document.createElement("span");
+    statusPill.className = "pill pill-live";
+    statusPill.textContent = "LIVE";
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "muted";
+    labelSpan.textContent = metaParts.length
+      ? ` ${metaParts.join(" · ")} · streaming…`
+      : " streaming…";
+    left.appendChild(statusPill);
+    left.appendChild(labelSpan);
+
+    const right = document.createElement("div");
+    right.className = "muted";
+    right.textContent = new Date(
+      chunk.timestamp_ms || Date.now(),
+    ).toLocaleTimeString();
+
+    header.appendChild(left);
+    header.appendChild(right);
+
+    const thinkingWrap = document.createElement("details");
+    thinkingWrap.className = "thinking-box";
+    thinkingWrap.hidden = true;
+    const thinkingSummary = document.createElement("summary");
+    thinkingSummary.textContent = "thinking";
+    const thinkingEl = document.createElement("pre");
+    thinkingEl.className = "thinking-body";
+    thinkingWrap.appendChild(thinkingSummary);
+    thinkingWrap.appendChild(thinkingEl);
+
+    const toolPrepEl = document.createElement("div");
+    toolPrepEl.className = "tool-prep-banner";
+    toolPrepEl.hidden = true;
+
+    const textEl = document.createElement("pre");
+    textEl.className = "delta-body";
+    textEl.hidden = true;
+
+    card.appendChild(header);
+    card.appendChild(thinkingWrap);
+    card.appendChild(toolPrepEl);
+    card.appendChild(textEl);
+    els.streamLog.appendChild(card);
+
+    const entry = {
+      card,
+      statusPill,
+      labelSpan,
+      thinkingWrap,
+      thinkingEl,
+      toolPrepEl,
+      textEl,
+      hasContent: false,
+      toolArgsLen: 0,
+    };
+    state.liveCards.set(reqId, entry);
+    scrollLogIfAuto();
+    return entry;
+  }
+
+  function handleStreamChunk(chunk) {
+    if (!chunk || !chunk.kind) return;
+    const entry = getOrCreateLiveCard(chunk);
+
+    if (chunk.kind === "turn_start") {
+      els.streamLog.appendChild(entry.card);
+      scrollLogIfAuto();
+      return;
+    }
+
+    if (chunk.kind === "thinking_delta" && chunk.text) {
+      entry.thinkingWrap.hidden = false;
+      entry.thinkingEl.textContent += chunk.text;
+      entry.hasContent = true;
+      els.streamLog.appendChild(entry.card);
+      scrollLogIfAuto();
+      return;
+    }
+
+    if (chunk.kind === "assistant_text_delta" && chunk.text) {
+      entry.textEl.hidden = false;
+      entry.textEl.textContent += chunk.text;
+      entry.hasContent = true;
+      els.streamLog.appendChild(entry.card);
+      scrollLogIfAuto();
+      return;
+    }
+
+    if (chunk.kind === "tool_call_delta" && chunk.text) {
+      entry.toolArgsLen += chunk.text.length;
+      entry.toolPrepEl.hidden = false;
+      entry.toolPrepEl.textContent = `Preparing tool call… (${entry.toolArgsLen} chars)`;
+      els.streamLog.appendChild(entry.card);
+      scrollLogIfAuto();
+      return;
+    }
+
+    if (chunk.kind === "tool_output_delta" && chunk.text) {
+      entry.textEl.hidden = false;
+      entry.textEl.textContent += chunk.text;
+      entry.hasContent = true;
+      els.streamLog.appendChild(entry.card);
+      scrollLogIfAuto();
+      return;
+    }
+
+    if (chunk.kind === "turn_end") {
+      entry.card.classList.remove("delta-card--live");
+      entry.statusPill.className = "pill pill-muted";
+      entry.statusPill.textContent = "DONE";
+      entry.toolPrepEl.hidden = true;
+      entry.labelSpan.textContent = entry.labelSpan.textContent.replace(
+        "streaming…",
+        "turn complete",
+      );
+      scrollLogIfAuto();
+    }
+  }
+
+  async function appendDeltaCard(delta) {
+    if (!delta || state.seenSeqs.has(delta.seq)) return;
+    state.seenSeqs.add(delta.seq);
+
+    const payload = delta.payload || {};
+    const reqId = payload.request_id || "";
+    if (reqId && state.liveCards.has(reqId)) {
+      const live = state.liveCards.get(reqId);
+      if (delta.kind === "tool_call" || delta.kind === "tool_result") {
+        live.toolPrepEl.hidden = true;
+        live.toolArgsLen = 0;
+      } else if (delta.kind === "turn_digest") {
+        live.card.classList.remove("delta-card--live");
+        live.statusPill.className = "pill pill-cyan";
+        live.statusPill.textContent = `#${delta.seq} turn_digest`;
+        live.labelSpan.textContent = ` epoch ${delta.epoch}`;
+        live.toolPrepEl.hidden = true;
+        if (!live.hasContent && delta.cas_digest) {
+          const fullText = await fetchCasText(delta.cas_digest);
+          if (fullText !== null) {
+            live.textEl.hidden = false;
+            live.textEl.textContent = fullText
+              .replace(/^\r?\n+/, "")
+              .replace(/\r?\n+$/, "");
+          }
+        }
+        state.liveCards.delete(reqId);
+        scrollLogIfAuto();
+        return;
+      }
+    }
+
+    if (els.streamLog.querySelector(".empty-state")) {
+      els.streamLog.innerHTML = "";
+    }
+
+    const card = document.createElement("article");
+    let extraClass = "";
+    let pillClass = "pill pill-cyan";
+    if (delta.kind === "tool_call") {
+      extraClass = " delta-card--tool-call";
+      pillClass = "pill pill-amber";
+    } else if (delta.kind === "tool_result") {
+      extraClass = payload.is_error
+        ? " delta-card--tool-error"
+        : " delta-card--tool-result";
+      pillClass = payload.is_error ? "pill pill-danger" : "pill pill-green";
+    }
+    card.className = `delta-card${extraClass}`;
+
+    const metaParts = [];
+    if (payload.host_id) metaParts.push(payload.host_id);
+    if (payload.model) metaParts.push(payload.model);
+    if (payload.tool) metaParts.push(payload.tool);
     if (delta.timestamp_ms) {
       metaParts.push(new Date(delta.timestamp_ms).toLocaleTimeString());
     }
@@ -422,7 +610,7 @@
     header.innerHTML = `
       <div>
         <strong>#${delta.seq}</strong>
-        <span class="pill pill-cyan">${escapeHtml(delta.kind || "delta")}</span>
+        <span class="${pillClass}">${escapeHtml(delta.kind || "delta")}</span>
         <span class="muted">epoch ${delta.epoch}</span>
       </div>
       <div class="muted">${escapeHtml(metaParts.join(" · "))}</div>
@@ -438,9 +626,14 @@
     card.appendChild(body);
     els.streamLog.appendChild(card);
 
-    if (els.autoScrollToggle.checked) {
-      els.streamLog.scrollTop = els.streamLog.scrollHeight;
+    if (reqId && state.liveCards.has(reqId)) {
+      const live = state.liveCards.get(reqId);
+      if (live.card.parentNode === els.streamLog) {
+        els.streamLog.appendChild(live.card);
+      }
     }
+
+    scrollLogIfAuto();
 
     if (delta.cas_digest) {
       const fullText = await fetchCasText(delta.cas_digest);
@@ -448,9 +641,7 @@
         body.textContent = fullText
           .replace(/^\r?\n+/, "")
           .replace(/\r?\n+$/, "");
-        if (els.autoScrollToggle.checked) {
-          els.streamLog.scrollTop = els.streamLog.scrollHeight;
-        }
+        scrollLogIfAuto();
       }
     }
   }
@@ -466,6 +657,7 @@
     if (!sessionId) return;
     state.activeSessionId = sessionId;
     state.seenSeqs.clear();
+    state.liveCards.clear();
     els.streamLog.innerHTML =
       '<div class="empty-state">Loading session transcript…</div>';
     renderSessions();
@@ -497,6 +689,12 @@
         try {
           const delta = JSON.parse(ev.data);
           appendDeltaCard(delta);
+        } catch (_) {}
+      });
+      es.addEventListener("stream_chunk", (ev) => {
+        try {
+          const chunk = JSON.parse(ev.data);
+          handleStreamChunk(chunk);
         } catch (_) {}
       });
       es.addEventListener("open", () => {

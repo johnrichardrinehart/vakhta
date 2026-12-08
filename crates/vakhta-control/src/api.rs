@@ -38,7 +38,7 @@ use vakhta_core::now_ms;
 use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
 use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SessionStatus,
-    SteeringIntent, SteeringReceipt,
+    SessionStreamChunk, SteeringIntent, SteeringReceipt, StreamChunkKind,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
@@ -136,10 +136,16 @@ impl fmt::Debug for ControlPlaneOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+enum SessionBroadcastEvent {
+    Delta(SemanticDelta),
+    Chunk(SessionStreamChunk),
+}
+
 /// Shared control-plane runtime holding authoritative state, CAS, notifiers, and live streams.
 pub struct ControlPlane {
     inner: RwLock<ControlPlaneSnapshot>,
-    streams: RwLock<BTreeMap<SessionId, broadcast::Sender<SemanticDelta>>>,
+    streams: RwLock<BTreeMap<SessionId, broadcast::Sender<SessionBroadcastEvent>>>,
     topic_streams: RwLock<BTreeMap<String, broadcast::Sender<TopicMessage>>>,
     snapshot_store: Arc<dyn SnapshotStore>,
     cas: Arc<MultiBackendCas>,
@@ -206,7 +212,7 @@ impl ControlPlane {
 
         let mut streams = BTreeMap::new();
         for sid in restored.sessions.keys() {
-            let (tx, _) = broadcast::channel(256);
+            let (tx, _) = broadcast::channel(1024);
             streams.insert(sid.clone(), tx);
         }
 
@@ -419,17 +425,22 @@ impl ControlPlane {
         self.snapshot_store.save(state).map_err(ApiError::from)
     }
 
-    fn channel_for(&self, session_id: &SessionId) -> broadcast::Sender<SemanticDelta> {
+    fn channel_for(&self, session_id: &SessionId) -> broadcast::Sender<SessionBroadcastEvent> {
         let mut streams = self.streams.write().expect("lock poisoned");
         streams
             .entry(session_id.clone())
-            .or_insert_with(|| broadcast::channel(256).0)
+            .or_insert_with(|| broadcast::channel(1024).0)
             .clone()
     }
 
     fn publish_delta(&self, delta: &SemanticDelta) {
         let tx = self.channel_for(&delta.session_id);
-        let _ = tx.send(delta.clone());
+        let _ = tx.send(SessionBroadcastEvent::Delta(delta.clone()));
+    }
+
+    fn publish_stream_chunk_event(&self, chunk: &SessionStreamChunk) {
+        let tx = self.channel_for(&chunk.session_id);
+        let _ = tx.send(SessionBroadcastEvent::Chunk(chunk.clone()));
     }
 
     fn topic_channel_for(&self, topic: &str) -> broadcast::Sender<TopicMessage> {
@@ -684,6 +695,7 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions", post(create_session).get(list_sessions))
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/deltas", post(append_delta))
+        .route("/v1/sessions/{id}/stream", post(publish_stream_chunk))
         .route("/v1/sessions/{id}/steer", post(steer_session))
         .route("/v1/sessions/{id}/fork", post(fork_session))
         .route(
@@ -1456,6 +1468,56 @@ async fn delete_session(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct StreamChunkReq {
+    pub epoch: u64,
+    #[serde(default)]
+    pub request_id: String,
+    pub kind: StreamChunkKind,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+async fn publish_stream_chunk(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    Json(req): Json<StreamChunkReq>,
+) -> Result<Json<SessionStreamChunk>, ApiError> {
+    let sid = SessionId::new(id);
+    {
+        let guard = cp.inner.read().expect("lock poisoned");
+        let session = guard.sessions.get(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        if session.epoch.value() != req.epoch {
+            return Err(ApiError::from(SessionError::StaleEpoch {
+                session_id: sid,
+                provided: req.epoch,
+                current: session.epoch.value(),
+            }));
+        }
+    }
+    let chunk = SessionStreamChunk {
+        session_id: sid,
+        epoch: Epoch(req.epoch),
+        request_id: req.request_id,
+        timestamp_ms: now_ms(),
+        kind: req.kind,
+        text: req.text,
+        tool_call_id: req.tool_call_id,
+        tool_name: req.tool_name,
+        payload: req.payload,
+    };
+    cp.publish_stream_chunk_event(&chunk);
+    Ok(Json(chunk))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AppendDeltaReq {
     pub epoch: u64,
     pub kind: DeltaKind,
@@ -1940,7 +2002,7 @@ pub struct EventsQuery {
 struct CatchupAndLiveStream {
     backlog: std::vec::IntoIter<SemanticDelta>,
     last_sent_seq: u64,
-    live: BroadcastStream<SemanticDelta>,
+    live: BroadcastStream<SessionBroadcastEvent>,
 }
 
 impl Stream for CatchupAndLiveStream {
@@ -1962,7 +2024,7 @@ impl Stream for CatchupAndLiveStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Ready(Some(Err(_))) => continue,
-                Poll::Ready(Some(Ok(delta))) => {
+                Poll::Ready(Some(Ok(SessionBroadcastEvent::Delta(delta)))) => {
                     if delta.seq <= self.last_sent_seq {
                         continue;
                     }
@@ -1972,6 +2034,11 @@ impl Stream for CatchupAndLiveStream {
                         .id(delta.seq.to_string())
                         .event("semantic_delta")
                         .data(data);
+                    return Poll::Ready(Some(Ok(event)));
+                }
+                Poll::Ready(Some(Ok(SessionBroadcastEvent::Chunk(chunk)))) => {
+                    let data = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
+                    let event = Event::default().event("stream_chunk").data(data);
                     return Poll::Ready(Some(Ok(event)));
                 }
             }

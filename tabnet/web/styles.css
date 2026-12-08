@@ -456,6 +456,75 @@ select {
   font-size: 12.5px;
 }
 
+.delta-card--live {
+  border-color: var(--accent, #7c9cff);
+}
+
+.delta-card--tool-call {
+  border-left: 3px solid #f59e0b;
+}
+
+.delta-card--tool-result {
+  border-left: 3px solid #22c55e;
+}
+
+.delta-card--tool-error {
+  border-left: 3px solid #ef4444;
+}
+
+.pill-live {
+  background: rgba(124, 156, 255, 0.2);
+  color: #93c5fd;
+  border: 1px solid rgba(124, 156, 255, 0.45);
+}
+
+.pill-amber {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.pill-green {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+.pill-danger {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.thinking-box {
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.thinking-box summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.thinking-body {
+  margin: 0.4rem 0 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-style: italic;
+  color: var(--muted);
+}
+
+.tool-prep-banner {
+  padding: 0.4rem 0.75rem;
+  font-size: 12px;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.08);
+  border-bottom: 1px solid var(--border);
+}
+
 .transport-footer {
   display: flex;
   align-items: center;

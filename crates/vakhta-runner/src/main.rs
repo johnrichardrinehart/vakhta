@@ -1,28 +1,33 @@
 mod llm_shim;
 mod pty;
+mod stream;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use vakhta_client::{
     CliError, ClientConnectionConfig, ModelRecommendation, VakhtaClient, build_auth_headers,
     fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
     send_json_request_with_headers,
 };
-use vakhta_core::session::DeltaKind;
+use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
 use crate::llm_shim::LlmLoopbackShim;
 use crate::pty::PtyManager;
+use crate::stream::{
+    NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,
+};
 
 const MAX_SUMMARY_CHARS: usize = 240;
 
@@ -525,9 +530,25 @@ async fn handle_steer(
         }
     }
 
-    let mut cmd = if is_psi_command(&cfg.agent_cmd) {
+    let is_psi = is_psi_command(&cfg.agent_cmd);
+    let mut psi_stream_path: Option<PathBuf> = None;
+
+    let mut cmd = if is_psi {
         let mut c = Command::new(&cfg.agent_cmd);
         c.args(build_psi_args(&prompt, &jsonl_path, &resolved_model));
+        if let Ok(ext_dir) = ensure_psi_stream_extension(&cfg.session_dir).await {
+            let stream_path = turn_stream_path(&cfg.session_dir, &session_id, &request_id);
+            let _ = tokio::fs::remove_file(&stream_path).await;
+            let ext_env = match std::env::var("PSI_EXTENSIONS_DIR") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    format!("{}:{existing}", ext_dir.display())
+                }
+                _ => ext_dir.display().to_string(),
+            };
+            c.env("PSI_EXTENSIONS_DIR", ext_env)
+                .env("VAKHTA_STREAM_PATH", &stream_path);
+            psi_stream_path = Some(stream_path);
+        }
         c
     } else {
         let mut c = Command::new("/bin/sh");
@@ -544,18 +565,127 @@ async fn handle_steer(
         shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
     }
 
-    let (stdout_str, stderr_str, exit_code) = match cmd.output().await {
-        Ok(output) => (
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-            output.status.code().unwrap_or(-1),
-        ),
-        Err(err) => (
-            String::new(),
-            format!("failed to spawn agent command '{}': {err}", cfg.agent_cmd),
-            -1,
-        ),
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut publisher = TurnStreamPublisher::new(
+        client.clone(),
+        auth_headers.clone(),
+        session_id.clone(),
+        epoch,
+        request_id.clone(),
+        cfg.host_id.clone(),
+    );
+    publisher
+        .emit_turn_start(resolved_model.model, resolved_model.tier)
+        .await;
+
+    let (stdout_str, stderr_str, exit_code) = match cmd.spawn() {
+        Ok(mut child) => {
+            let (raw_tx, mut raw_rx) = if psi_stream_path.is_none() {
+                let (tx, rx) = mpsc::unbounded_channel::<String>();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+
+            let stdout_handle = child.stdout.take().map(|mut out| {
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = out.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        all.extend_from_slice(&buf[..n]);
+                        if let Some(ref tx) = raw_tx {
+                            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        }
+                    }
+                    all
+                })
+            });
+            let stderr_handle = child.stderr.take().map(|mut err| {
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let _ = err.read_to_end(&mut all).await;
+                    all
+                })
+            });
+
+            let mut tailer = psi_stream_path.clone().map(NdjsonTailer::new);
+            let mut ticker = tokio::time::interval(Duration::from_millis(25));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let wait_fut = child.wait();
+            tokio::pin!(wait_fut);
+
+            let exit_code = loop {
+                tokio::select! {
+                    status = &mut wait_fut => {
+                        break status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                    }
+                    _ = ticker.tick() => {
+                        if let Some(ref mut t) = tailer {
+                            for ev in t.read_new_events().await {
+                                publisher.emit_psi_event(ev).await;
+                            }
+                        }
+                        if let Some(ref mut rx) = raw_rx {
+                            while let Ok(chunk) = rx.try_recv() {
+                                publisher
+                                    .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
+                                    .await;
+                            }
+                        }
+                        publisher.flush_if_due().await;
+                    }
+                }
+            };
+
+            let stdout_bytes = match stdout_handle {
+                Some(h) => h.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let stderr_bytes = match stderr_handle {
+                Some(h) => h.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+
+            if let Some(ref mut t) = tailer {
+                for ev in t.drain_final().await {
+                    publisher.emit_psi_event(ev).await;
+                }
+            }
+            if let Some(ref mut rx) = raw_rx {
+                while let Ok(chunk) = rx.try_recv() {
+                    publisher
+                        .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
+                        .await;
+                }
+            }
+            if let Some(ref path) = psi_stream_path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+
+            (
+                String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                exit_code,
+            )
+        }
+        Err(err) => {
+            if let Some(ref path) = psi_stream_path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            (
+                String::new(),
+                format!("failed to spawn agent command '{}': {err}", cfg.agent_cmd),
+                -1,
+            )
+        }
     };
+
+    publisher.emit_turn_end(exit_code).await;
 
     let summary = summarize_output(&stdout_str, &stderr_str, exit_code);
     let artifact_text = combine_artifact_text(&stdout_str, &stderr_str);
@@ -564,13 +694,16 @@ async fn handle_steer(
         _ => None,
     };
 
-    let payload = build_turn_digest_payload(
+    let mut payload = build_turn_digest_payload(
         &cfg.host_id,
         &request_id,
         exit_code,
         &cfg.agent_cmd,
         &resolved_model,
     );
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("streamed".to_string(), json!(publisher.streamed_any));
+    }
 
     let _ = send_json_request_with_headers(
         &client,

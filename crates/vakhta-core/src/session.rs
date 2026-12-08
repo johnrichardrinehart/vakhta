@@ -109,6 +109,36 @@ pub enum DeltaKind {
     ArtifactStored,
 }
 
+/// Classification of an ephemeral real-time streaming chunk emitted during an active turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamChunkKind {
+    TurnStart,
+    ThinkingDelta,
+    AssistantTextDelta,
+    ToolCallDelta,
+    ToolOutputDelta,
+    TurnEnd,
+}
+
+/// Ephemeral real-time stream chunk broadcast to live SSE subscribers during a turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStreamChunk {
+    pub session_id: SessionId,
+    pub epoch: Epoch,
+    pub request_id: String,
+    pub timestamp_ms: u64,
+    pub kind: StreamChunkKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
 /// Ordered semantic delta emitted by a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticDelta {

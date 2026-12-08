@@ -1,9 +1,9 @@
 mod llm_cli;
 mod raw_tty;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -26,7 +26,9 @@ use vakhta_core::identity::{HardwareKeyKind, SpiffeIdentity};
 use vakhta_core::memory::{FeedbackKind, Provenance, Scope};
 use vakhta_core::now_ms;
 use vakhta_core::pubsub::TopicMessage;
-use vakhta_core::session::{HostId, SemanticDelta, SessionId};
+use vakhta_core::session::{
+    DeltaKind, HostId, SemanticDelta, SessionId, SessionStreamChunk, StreamChunkKind,
+};
 use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
 #[derive(Debug, Parser)]
@@ -1313,11 +1315,21 @@ async fn fetch_cas_text(
 fn format_attach_delta(delta: &SemanticDelta, full_text: Option<&str>) -> String {
     let host = delta.payload.get("host_id").and_then(Value::as_str);
     let model = delta.payload.get("model").and_then(Value::as_str);
-    let meta = match (host, model) {
-        (Some(h), Some(m)) => format!(" ({h} · {m})"),
-        (Some(h), None) => format!(" ({h})"),
-        (None, Some(m)) => format!(" ({m})"),
-        (None, None) => String::new(),
+    let tool = delta.payload.get("tool").and_then(Value::as_str);
+    let mut parts = Vec::new();
+    if let Some(h) = host {
+        parts.push(h);
+    }
+    if let Some(m) = model {
+        parts.push(m);
+    }
+    if let Some(t) = tool {
+        parts.push(t);
+    }
+    let meta = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(" · "))
     };
 
     if let Some(body) = full_text {
@@ -1339,6 +1351,190 @@ fn format_attach_delta(delta: &SemanticDelta, full_text: Option<&str>) -> String
         delta.kind,
         delta.summary
     )
+}
+
+#[derive(Debug, Default)]
+struct AttachStreamRenderState {
+    active_line_open: bool,
+    in_thinking: bool,
+    streamed_requests: BTreeSet<String>,
+    color: bool,
+}
+
+impl AttachStreamRenderState {
+    fn new(color: bool) -> Self {
+        Self {
+            color,
+            ..Self::default()
+        }
+    }
+
+    fn render_chunk(&mut self, chunk: &SessionStreamChunk) -> String {
+        let mut out = String::new();
+        let (dim, cyan, reset) = if self.color {
+            ("\x1b[2m", "\x1b[36m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        match chunk.kind {
+            StreamChunkKind::TurnStart => {
+                if self.active_line_open {
+                    out.push('\n');
+                    self.active_line_open = false;
+                }
+                self.in_thinking = false;
+                let host = chunk
+                    .payload
+                    .get("host_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("runner");
+                let model = chunk.payload.get("model").and_then(Value::as_str);
+                match model {
+                    Some(m) => out.push_str(&format!(
+                        "{cyan}▶{reset} {dim}running turn on {host} ({m})…{reset}\n"
+                    )),
+                    None => out.push_str(&format!(
+                        "{cyan}▶{reset} {dim}running turn on {host}…{reset}\n"
+                    )),
+                }
+            }
+            StreamChunkKind::ThinkingDelta => {
+                if let Some(ref text) = chunk.text {
+                    if !text.is_empty() {
+                        if !chunk.request_id.is_empty() {
+                            self.streamed_requests.insert(chunk.request_id.clone());
+                        }
+                        if !self.in_thinking {
+                            if self.active_line_open {
+                                out.push('\n');
+                            }
+                            out.push_str(&format!("{dim}thinking: {reset}"));
+                            self.in_thinking = true;
+                        }
+                        out.push_str(&format!("{dim}{text}{reset}"));
+                        self.active_line_open = !text.ends_with('\n');
+                    }
+                }
+            }
+            StreamChunkKind::AssistantTextDelta => {
+                if let Some(ref text) = chunk.text {
+                    if !text.is_empty() {
+                        if !chunk.request_id.is_empty() {
+                            self.streamed_requests.insert(chunk.request_id.clone());
+                        }
+                        if self.in_thinking {
+                            if self.active_line_open {
+                                out.push('\n');
+                            }
+                            self.in_thinking = false;
+                        }
+                        out.push_str(text);
+                        self.active_line_open = !text.ends_with('\n');
+                    }
+                }
+            }
+            StreamChunkKind::ToolOutputDelta => {
+                if let Some(ref text) = chunk.text {
+                    if !text.is_empty() {
+                        if self.in_thinking {
+                            if self.active_line_open {
+                                out.push('\n');
+                            }
+                            self.in_thinking = false;
+                        }
+                        out.push_str(text);
+                        self.active_line_open = !text.ends_with('\n');
+                    }
+                }
+            }
+            StreamChunkKind::ToolCallDelta => {}
+            StreamChunkKind::TurnEnd => {
+                if self.active_line_open {
+                    out.push('\n');
+                    self.active_line_open = false;
+                }
+                self.in_thinking = false;
+            }
+        }
+        out
+    }
+
+    fn render_delta(&mut self, delta: &SemanticDelta, full_text: Option<&str>) -> String {
+        let mut out = String::new();
+        if self.active_line_open {
+            out.push('\n');
+            self.active_line_open = false;
+        }
+        self.in_thinking = false;
+
+        if delta.kind == DeltaKind::TurnDigest {
+            if let Some(req_id) = delta.payload.get("request_id").and_then(Value::as_str) {
+                if !req_id.is_empty() && self.streamed_requests.remove(req_id) {
+                    let host = delta.payload.get("host_id").and_then(Value::as_str);
+                    let model = delta.payload.get("model").and_then(Value::as_str);
+                    let meta = match (host, model) {
+                        (Some(h), Some(m)) => format!(" ({h} · {m})"),
+                        (Some(h), None) => format!(" ({h})"),
+                        (None, Some(m)) => format!(" ({m})"),
+                        (None, None) => String::new(),
+                    };
+                    let (dim, reset) = if self.color {
+                        ("\x1b[2m", "\x1b[0m")
+                    } else {
+                        ("", "")
+                    };
+                    out.push_str(&format!(
+                        "{dim}[seq={} epoch={} TurnDigest{meta} · complete]{reset}\n",
+                        delta.seq,
+                        delta.epoch.value(),
+                    ));
+                    return out;
+                }
+            }
+        }
+
+        out.push_str(&format_attach_delta(delta, full_text));
+        out
+    }
+}
+
+async fn handle_attach_sse_event(
+    client: &VakhtaClient,
+    event_name: &str,
+    payload: &str,
+    summary_only: bool,
+    auth_headers: &[(&'static str, String)],
+    render: &mut AttachStreamRenderState,
+) {
+    if event_name == "stream_chunk" {
+        if let Ok(chunk) = serde_json::from_str::<SessionStreamChunk>(payload) {
+            let rendered = render.render_chunk(&chunk);
+            if !rendered.is_empty() {
+                print!("{rendered}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+        return;
+    }
+
+    if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload) {
+        let already_streamed = delta.kind == DeltaKind::TurnDigest
+            && delta
+                .payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .is_some_and(|req| render.streamed_requests.contains(req));
+        let full_text = if summary_only || already_streamed {
+            None
+        } else if let Some(ref digest) = delta.cas_digest {
+            fetch_cas_text(client, digest, auth_headers).await
+        } else {
+            None
+        };
+        let rendered = render.render_delta(&delta, full_text.as_deref());
+        print!("{rendered}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 async fn run_attach(
@@ -1388,6 +1584,9 @@ async fn run_attach(
     }
 
     let mut pending = String::new();
+    let mut current_event = "semantic_delta".to_string();
+    let mut render = AttachStreamRenderState::new(use_color());
+
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -1397,31 +1596,37 @@ async fn run_attach(
         while let Some(pos) = pending.find('\n') {
             let line = pending[..pos].trim_end_matches('\r').to_string();
             pending.drain(..=pos);
+            if line.is_empty() {
+                current_event = "semantic_delta".to_string();
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                current_event = ev.trim().to_string();
+                continue;
+            }
             if let Some(payload) = line.strip_prefix("data:") {
-                if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
-                    let full_text = if summary_only {
-                        None
-                    } else if let Some(ref digest) = delta.cas_digest {
-                        fetch_cas_text(client, digest, auth_headers).await
-                    } else {
-                        None
-                    };
-                    print!("{}", format_attach_delta(&delta, full_text.as_deref()));
-                }
+                handle_attach_sse_event(
+                    client,
+                    &current_event,
+                    payload.trim(),
+                    summary_only,
+                    auth_headers,
+                    &mut render,
+                )
+                .await;
             }
         }
     }
     if let Some(payload) = pending.trim_end_matches('\r').strip_prefix("data:") {
-        if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload.trim()) {
-            let full_text = if summary_only {
-                None
-            } else if let Some(ref digest) = delta.cas_digest {
-                fetch_cas_text(client, digest, auth_headers).await
-            } else {
-                None
-            };
-            print!("{}", format_attach_delta(&delta, full_text.as_deref()));
-        }
+        handle_attach_sse_event(
+            client,
+            &current_event,
+            payload.trim(),
+            summary_only,
+            auth_headers,
+            &mut render,
+        )
+        .await;
     }
     Ok(())
 }
@@ -3349,5 +3554,60 @@ mod tests {
         assert!(tty_out.contains("http://127.0.0.1:8444/portal?session=sess-1#ticket=abc.def"));
         assert!(tty_out.contains("scope: sess-1"));
         assert!(tty_out.contains("ttl: 300s"));
+    }
+
+    #[test]
+    fn attach_stream_renderer_streams_tokens_and_deduplicates_final_turn_digest() {
+        let mut render = AttachStreamRenderState::new(false);
+        let start = SessionStreamChunk {
+            session_id: SessionId::new("sess-1"),
+            epoch: vakhta_core::session::Epoch(1),
+            request_id: "req-1".to_string(),
+            timestamp_ms: 1_000,
+            kind: StreamChunkKind::TurnStart,
+            text: None,
+            tool_call_id: None,
+            tool_name: None,
+            payload: json!({ "host_id": "uz801-0", "model": "claude-sonnet-5-5" }),
+        };
+        assert!(
+            render
+                .render_chunk(&start)
+                .contains("running turn on uz801-0")
+        );
+
+        let think = SessionStreamChunk {
+            kind: StreamChunkKind::ThinkingDelta,
+            text: Some("checking date".to_string()),
+            ..start.clone()
+        };
+        assert_eq!(render.render_chunk(&think), "thinking: checking date");
+
+        let tok = SessionStreamChunk {
+            kind: StreamChunkKind::AssistantTextDelta,
+            text: Some("Done!".to_string()),
+            ..start.clone()
+        };
+        assert_eq!(render.render_chunk(&tok), "\nDone!");
+
+        let end = SessionStreamChunk {
+            kind: StreamChunkKind::TurnEnd,
+            text: None,
+            ..start
+        };
+        assert_eq!(render.render_chunk(&end), "\n");
+
+        let digest = SemanticDelta {
+            session_id: SessionId::new("sess-1"),
+            epoch: vakhta_core::session::Epoch(1),
+            seq: 5,
+            timestamp_ms: 2_000,
+            kind: DeltaKind::TurnDigest,
+            summary: "Done!".to_string(),
+            cas_digest: Some("abc".to_string()),
+            payload: json!({ "host_id": "uz801-0", "model": "claude-sonnet-5-5", "request_id": "req-1" }),
+        };
+        let rendered_digest = render.render_delta(&digest, Some("Done!"));
+        assert!(rendered_digest.contains("TurnDigest (uz801-0 · claude-sonnet-5-5) · complete"));
     }
 }

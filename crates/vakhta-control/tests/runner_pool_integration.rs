@@ -855,3 +855,128 @@ async fn host_pin_blocks_other_runners_and_force_migrates_active_session() {
     assert_eq!(st, StatusCode::OK, "unpin failed: {unpinned}");
     assert!(unpinned["session"]["pinned_host_id"].is_null());
 }
+
+#[tokio::test]
+async fn live_stream_chunks_and_tool_deltas_deliver_over_sse_with_epoch_fencing() {
+    use http_body_util::BodyExt as _;
+
+    let (_tmp, _cp, router) = build_test_router();
+
+    let (st, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "session_id": "sess-stream-1",
+            "host_id": "uz801-0"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create failed: {created}");
+
+    // Stale epoch is rejected with 409 Conflict.
+    let (stale_st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-stream-1/stream",
+        Some(json!({
+            "epoch": 99,
+            "request_id": "req-1",
+            "kind": "assistant_text_delta",
+            "text": "should fail"
+        })),
+    )
+    .await;
+    assert_eq!(stale_st, StatusCode::CONFLICT);
+
+    // Open SSE subscription before publishing live chunks and tool deltas.
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/sessions/sess-stream-1/events?since_seq=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("sse response");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+
+    // Publish live assistant token chunk + durable tool_call + tool_result.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-stream-1/stream",
+        Some(json!({
+            "epoch": 1,
+            "request_id": "req-1",
+            "kind": "assistant_text_delta",
+            "text": "Running date now..."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-stream-1/deltas",
+        Some(json!({
+            "epoch": 1,
+            "kind": "tool_call",
+            "summary": "bash: date",
+            "artifact_text": "$ date",
+            "payload": { "tool": "bash", "request_id": "req-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-stream-1/deltas",
+        Some(json!({
+            "epoch": 1,
+            "kind": "tool_result",
+            "summary": "bash (ok): Mon Dec 7",
+            "artifact_text": "Mon Dec 7 2026",
+            "payload": { "tool": "bash", "request_id": "req-1", "is_error": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Read SSE frames until we have seen both stream_chunk and tool_result.
+    let mut collected = String::new();
+    for _ in 0..10 {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), sse_body.frame())
+            .await
+            .expect("sse timeout");
+        let Some(Ok(frame)) = next else {
+            break;
+        };
+        if let Ok(bytes) = frame.into_data() {
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        if collected.contains("event: stream_chunk")
+            && collected.contains("Running date now...")
+            && collected.contains("tool_call")
+            && collected.contains("tool_result")
+        {
+            break;
+        }
+    }
+    assert!(
+        collected.contains("event: stream_chunk") && collected.contains("Running date now..."),
+        "expected live stream_chunk in SSE: {collected}"
+    );
+    assert!(
+        collected.contains("event: semantic_delta")
+            && collected.contains("tool_call")
+            && collected.contains("tool_result"),
+        "expected live tool_call and tool_result deltas in SSE: {collected}"
+    );
+}
