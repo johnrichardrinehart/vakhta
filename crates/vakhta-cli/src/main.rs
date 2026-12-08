@@ -172,6 +172,9 @@ enum Commands {
         /// Show compact single-line turn summaries instead of fetching full CAS turn output.
         #[arg(long)]
         summary_only: bool,
+        /// Output structured newline-delimited JSON (NDJSON) events instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Mint a one-click ephemeral browser monitoring URL (tabnet) via vakhta-relay.
@@ -1606,27 +1609,54 @@ impl AttachStreamRenderState {
     }
 }
 
+fn format_attach_json_chunk(chunk: &SessionStreamChunk) -> String {
+    serde_json::to_string(&json!({
+        "event": "stream_chunk",
+        "chunk": chunk,
+    }))
+    .unwrap_or_default()
+}
+
+fn format_attach_json_delta(delta: &SemanticDelta, cas_output: Option<&str>) -> String {
+    serde_json::to_string(&json!({
+        "event": "delta",
+        "delta": delta,
+        "cas_output": cas_output,
+    }))
+    .unwrap_or_default()
+}
+
 async fn handle_attach_sse_event(
     client: &VakhtaClient,
     event_name: &str,
     payload: &str,
     summary_only: bool,
+    as_json: bool,
     auth_headers: &[(&'static str, String)],
     render: &mut AttachStreamRenderState,
 ) {
     if event_name == "stream_chunk" {
         if let Ok(chunk) = serde_json::from_str::<SessionStreamChunk>(payload) {
-            let rendered = render.render_chunk(&chunk);
-            if !rendered.is_empty() {
-                print!("{rendered}");
-                let _ = std::io::stdout().flush();
+            if as_json {
+                let line = format_attach_json_chunk(&chunk);
+                if !line.is_empty() {
+                    println!("{line}");
+                    let _ = std::io::stdout().flush();
+                }
+            } else {
+                let rendered = render.render_chunk(&chunk);
+                if !rendered.is_empty() {
+                    print!("{rendered}");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         return;
     }
 
     if let Ok(delta) = serde_json::from_str::<SemanticDelta>(payload) {
-        let already_streamed = delta.kind == DeltaKind::TurnDigest
+        let already_streamed = !as_json
+            && delta.kind == DeltaKind::TurnDigest
             && delta
                 .payload
                 .get("request_id")
@@ -1639,9 +1669,17 @@ async fn handle_attach_sse_event(
         } else {
             None
         };
-        let rendered = render.render_delta(&delta, full_text.as_deref());
-        print!("{rendered}");
-        let _ = std::io::stdout().flush();
+        if as_json {
+            let line = format_attach_json_delta(&delta, full_text.as_deref());
+            if !line.is_empty() {
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+        } else {
+            let rendered = render.render_delta(&delta, full_text.as_deref());
+            print!("{rendered}");
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 
@@ -1652,10 +1690,24 @@ async fn run_attach(
     since_seq: u64,
     by: &str,
     summary_only: bool,
+    as_json: bool,
     auth_headers: &[(&'static str, String)],
 ) -> Result<(), CliError> {
     let path = format!("/v1/sessions/{id}/events?since_seq={since_seq}");
     let mut resp = client.open_sse(&path, auth_headers).await?;
+
+    if as_json {
+        println!(
+            "{}",
+            json!({
+                "event": "connected",
+                "session_id": id,
+                "read_only": read_only,
+                "since_seq": since_seq,
+            })
+        );
+        let _ = std::io::stdout().flush();
+    }
 
     if !read_only {
         let client_owned = client.clone();
@@ -1718,6 +1770,7 @@ async fn run_attach(
                     &current_event,
                     payload.trim(),
                     summary_only,
+                    as_json,
                     auth_headers,
                     &mut render,
                 )
@@ -1731,6 +1784,7 @@ async fn run_attach(
             &current_event,
             payload.trim(),
             summary_only,
+            as_json,
             auth_headers,
             &mut render,
         )
@@ -2065,6 +2119,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     0,
                     "operator",
                     false,
+                    args.json,
                     &auth_headers,
                 )
                 .await?;
@@ -2224,8 +2279,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             rows,
             cols,
             summary_only,
+            json: as_json,
         } => {
             if pty {
+                if as_json {
+                    return Err(CliError::Http(
+                        "--json is not supported with --pty attach mode".into(),
+                    ));
+                }
                 run_attach_pty(&client, &id, read_only, cmd, rows, cols, &auth_headers).await?;
             } else {
                 run_attach(
@@ -2235,6 +2296,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     since_seq,
                     &by,
                     summary_only,
+                    as_json,
                     &auth_headers,
                 )
                 .await?;
@@ -3871,5 +3933,53 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn attach_json_flag_and_ndjson_formatters() {
+        let cli = Cli::try_parse_from(["vakhta", "attach", "sess-1", "--read-only", "--json"])
+            .expect("attach json");
+        assert!(matches!(
+            cli.command,
+            Commands::Attach {
+                read_only: true,
+                json: true,
+                ..
+            }
+        ));
+
+        let chunk = SessionStreamChunk {
+            session_id: SessionId::new("sess-1"),
+            epoch: vakhta_core::session::Epoch(2),
+            request_id: "req-1".into(),
+            kind: StreamChunkKind::AssistantTextDelta,
+            text: Some("hello".into()),
+            tool_call_id: None,
+            tool_name: None,
+            payload: Value::Null,
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let chunk_val: Value =
+            serde_json::from_str(&format_attach_json_chunk(&chunk)).expect("valid chunk json");
+        assert_eq!(chunk_val["event"], "stream_chunk");
+        assert_eq!(chunk_val["chunk"]["kind"], "assistant_text_delta");
+        assert_eq!(chunk_val["chunk"]["text"], "hello");
+
+        let delta = SemanticDelta {
+            session_id: SessionId::new("sess-1"),
+            epoch: vakhta_core::session::Epoch(2),
+            seq: 5,
+            timestamp_ms: 1_700_000_000_100,
+            kind: DeltaKind::TurnDigest,
+            summary: "short summary".into(),
+            payload: json!({"exit_code": 0}),
+            cas_digest: Some("deadbeef".into()),
+        };
+        let delta_val: Value =
+            serde_json::from_str(&format_attach_json_delta(&delta, Some("full output")))
+                .expect("valid delta json");
+        assert_eq!(delta_val["event"], "delta");
+        assert_eq!(delta_val["delta"]["seq"], 5);
+        assert_eq!(delta_val["cas_output"], "full output");
     }
 }
