@@ -45,7 +45,9 @@ export function createAttachedState(sessionMeta, options = {}) {
     group: classification.group ?? "ungrouped",
     facet: classification.facet ?? "general",
     readOnly: Boolean(options.readOnly),
-    connected: false,
+    driverMode: Boolean(options.driverMode),
+    toolLocality: options.toolLocality ?? null,
+    connected: Boolean(options.driverMode),
     reconnecting: false,
     lastSeq: options.sinceSeq ?? 0,
     pendingPrompt: null,
@@ -394,7 +396,11 @@ export function renderStatusText(state, options = {}) {
         : "○";
   const host = state.hostId === "unassigned" ? "pool" : state.hostId;
   const pin = state.pinnedHostId ? " pinned" : "";
-  const mode = state.readOnly ? " [RO]" : "";
+  const mode = state.readOnly
+    ? " [RO]"
+    : state.driverMode
+      ? ` [driver · tools=${state.toolLocality || "remote"}]`
+      : "";
   let activity = "";
   if (state.lastError) {
     activity = ` · ! ${compactOneLine(state.lastError, 48)}`;

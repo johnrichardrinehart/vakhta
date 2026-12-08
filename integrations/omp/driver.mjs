@@ -1,0 +1,390 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { casGetToFile, casPutFile } from "./client.mjs";
+import { writeNativeSessionMirror } from "./session-mirror.mjs";
+
+const BLOB_SHA256_RE = /blob:sha256:([0-9a-fA-F]{64})/g;
+
+/**
+ * Extract all unique lowercase 64-hex SHA-256 digests referenced via `blob:sha256:<hex>`.
+ */
+export function extractBlobSha256Digests(text) {
+  const seen = new Set();
+  const str = String(text ?? "");
+  let match;
+  BLOB_SHA256_RE.lastIndex = 0;
+  while ((match = BLOB_SHA256_RE.exec(str)) !== null) {
+    seen.add(match[1].toLowerCase());
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Resolve omp's content-addressed blob directory (`~/.omp/agent/blobs`).
+ */
+export function resolveOmpBlobsDir(options = {}) {
+  if (options.blobsDir) return options.blobsDir;
+  const home = options.homeDir ?? homedir();
+  return join(home, ".omp", "agent", "blobs");
+}
+
+/**
+ * Ensure all `blob:sha256:<hex>` digests referenced in `text` exist locally in
+ * `~/.omp/agent/blobs/<hex>` by downloading missing objects from `/v1/cas`.
+ */
+export async function hydrateBlobsFromCas(text, options = {}) {
+  const digests = extractBlobSha256Digests(text);
+  if (digests.length === 0) return { hydrated: [], failed: [] };
+
+  const blobsDir = resolveOmpBlobsDir(options);
+  mkdirSync(blobsDir, { recursive: true });
+
+  const hydrated = [];
+  const failed = [];
+  for (const digest of digests) {
+    const destPath = join(blobsDir, digest);
+    if (existsSync(destPath)) continue;
+    const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      await casGetToFile(digest, tmpPath, options.cliOptions ?? {});
+      renameSync(tmpPath, destPath);
+      hydrated.push(digest);
+    } catch (err) {
+      failed.push({
+        digest,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return { hydrated, failed };
+}
+
+/**
+ * Upload any `blob:sha256:<hex>` objects referenced in `text` that exist locally
+ * in `~/.omp/agent/blobs/<hex>` and have not yet been uploaded to `/v1/cas`.
+ */
+export async function uploadBlobsToCas(text, uploadedSet = new Set(), options = {}) {
+  const digests = extractBlobSha256Digests(text);
+  if (digests.length === 0) return { uploaded: [], failed: [] };
+
+  const blobsDir = resolveOmpBlobsDir(options);
+  const uploaded = [];
+  const failed = [];
+
+  for (const digest of digests) {
+    if (uploadedSet.has(digest)) continue;
+    const candidates = [
+      join(blobsDir, digest),
+      join(blobsDir, `${digest}.png`),
+      join(blobsDir, `${digest}.webp`),
+      join(blobsDir, `${digest}.jpg`),
+      join(blobsDir, `${digest}.jpeg`),
+      join(blobsDir, `${digest}.gif`),
+    ];
+    const foundPath = candidates.find((p) => existsSync(p));
+    if (!foundPath) continue;
+    try {
+      await casPutFile(foundPath, options.cliOptions ?? {});
+      uploadedSet.add(digest);
+      uploaded.push(digest);
+    } catch (err) {
+      failed.push({
+        digest,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return { uploaded, failed };
+}
+
+function sanitizeSessionFileName(sessionId) {
+  return String(sessionId || "session").replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+function isValidOmpSessionJsonl(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return false;
+  const firstLine = trimmed.split(/\r?\n/, 1)[0];
+  try {
+    const parsed = JSON.parse(firstLine);
+    return parsed && typeof parsed === "object" && parsed.type === "session";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write a driver-mode local omp v3 session `.jsonl` file from the authoritative
+ * checkpoint text (or fall back to synthesizing one from historical deltas).
+ */
+export function writeDriverCheckpointFile(
+  sessionId,
+  sessionMeta,
+  checkpointText,
+  fallbackRecords = [],
+  options = {},
+) {
+  if (isValidOmpSessionJsonl(checkpointText)) {
+    const mirrorDir =
+      options.mirrorDir ||
+      join(
+        options.homeDir || homedir(),
+        ".omp",
+        "agent",
+        "sessions",
+        "vakhta-mirrors",
+      );
+    mkdirSync(mirrorDir, { recursive: true });
+    const filePath = join(
+      mirrorDir,
+      `${sanitizeSessionFileName(sessionId)}.jsonl`,
+    );
+
+    // Ensure the session header carries a clear vakhta title so omp's header
+    // displays the attached session ID and host cleanly.
+    const lines = String(checkpointText).replace(/\r\n/g, "\n").split("\n");
+    try {
+      const header = JSON.parse(lines[0]);
+      const session = sessionMeta?.session ?? sessionMeta ?? {};
+      const host =
+        session.host_id && session.host_id !== "unassigned"
+          ? session.host_id
+          : "pool";
+      const pin = session.pinned_host_id ? " pinned" : "";
+      if (!header.title) {
+        header.title = `vakhta: ${sessionId} (${host}${pin})`;
+        header.titleSource = "user";
+      }
+      if (!header.cwd && options.cwd) {
+        header.cwd = options.cwd;
+      }
+      lines[0] = JSON.stringify(header);
+    } catch {
+      // Leave header unmodified if parsing unexpectedly fails.
+    }
+
+    const content = `${lines.filter((l) => l.length > 0).join("\n")}\n`;
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, filePath);
+    return { filePath, fromCheckpoint: true };
+  }
+
+  const mirror = writeNativeSessionMirror(
+    sessionId,
+    sessionMeta,
+    fallbackRecords,
+    options,
+  );
+  return { filePath: mirror.filePath, fromCheckpoint: false };
+}
+
+/**
+ * Extract a concise single-line summary from the latest assistant message in a
+ * v3 omp/psi JSONL session file.
+ */
+export function extractLastAssistantSummary(jsonlText, maxChars = 200) {
+  const lines = String(jsonlText ?? "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed);
+      if (entry?.type !== "message" || entry?.message?.role !== "assistant") {
+        continue;
+      }
+      const blocks = Array.isArray(entry.message.content)
+        ? entry.message.content
+        : [];
+      const text = blocks
+        .filter((b) => b?.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (text) {
+        return text.length <= maxChars
+          ? text
+          : `${text.slice(0, maxChars - 1)}…`;
+      }
+    } catch {
+      // Skip malformed line.
+    }
+  }
+  return "driver turn checkpoint";
+}
+
+export function protocolToOmpApi(protocol) {
+  switch (String(protocol ?? "").toLowerCase()) {
+    case "anthropic":
+      return "anthropic-messages";
+    case "openai":
+      return "openai-completions";
+    case "google":
+    case "gemini":
+      return "google-generative-ai";
+    default:
+      return "openai-completions";
+  }
+}
+
+/**
+ * Convert a `vakhta llm-shim --json` route descriptor into an `omp`
+ * `pi.registerProvider(name, config)` configuration object.
+ */
+export function buildProviderConfig(route, localToken) {
+  const api = protocolToOmpApi(route.protocol);
+  const rawModels =
+    Array.isArray(route.models) && route.models.length > 0
+      ? route.models
+      : [
+          route.protocol === "anthropic"
+            ? "claude-sonnet-4-5"
+            : route.protocol === "google"
+              ? "gemini-2.5-pro"
+              : "gpt-4.1",
+        ];
+
+  const models = rawModels.map((m) => {
+    const id = typeof m === "string" ? m : String(m?.id ?? m?.name ?? "");
+    const name = typeof m === "string" ? m : String(m?.name ?? m?.id ?? id);
+    return {
+      id,
+      name,
+      api,
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow:
+        typeof m === "object" && Number.isFinite(m?.contextWindow)
+          ? m.contextWindow
+          : 200_000,
+      maxTokens:
+        typeof m === "object" && Number.isFinite(m?.maxTokens)
+          ? m.maxTokens
+          : 16_384,
+    };
+  });
+
+  return {
+    baseUrl: route.base_url,
+    apiKey: localToken,
+    api,
+    models,
+  };
+}
+
+/**
+ * Find the best registered omp Model object matching `preferredModel` across
+ * the session-bound `vakhta-*` providers.
+ */
+export function selectPreferredOmpModel(
+  modelRegistry,
+  registeredProviders,
+  preferredModel,
+) {
+  if (!modelRegistry || !Array.isArray(registeredProviders)) return null;
+  const all =
+    typeof modelRegistry.getAll === "function" ? modelRegistry.getAll() : [];
+  const candidates = all.filter((m) =>
+    registeredProviders.includes(m?.provider),
+  );
+  if (candidates.length === 0) return null;
+
+  const pref = String(preferredModel ?? "").trim();
+  if (pref) {
+    const bare = pref.includes("/") ? pref.slice(pref.indexOf("/") + 1) : pref;
+    const exact = candidates.find(
+      (m) => m.id === pref || m.id === bare || `${m.provider}/${m.id}` === pref,
+    );
+    if (exact) return exact;
+    const partial = candidates.find(
+      (m) => m.id.includes(bare) || bare.includes(m.id),
+    );
+    if (partial) return partial;
+  }
+  return candidates[0];
+}
+
+/**
+ * Convert MCP `tools/call` content blocks into omp tool result content blocks,
+ * hydrating any `blob:sha256:<hex>` images from `/v1/cas`.
+ */
+export async function convertMcpContentToOmp(content, options = {}) {
+  if (!Array.isArray(content) || content.length === 0) {
+    return [{ type: "text", text: "(no output)" }];
+  }
+  const out = [];
+  const blobsDir = resolveOmpBlobsDir(options);
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "text" && typeof item.text === "string") {
+      out.push({ type: "text", text: item.text });
+      continue;
+    }
+    if (item.type === "image" && typeof item.data === "string") {
+      const mimeType = item.mimeType || "image/png";
+      const match = item.data.match(/^blob:sha256:([0-9a-fA-F]{64})$/);
+      if (match) {
+        const digest = match[1].toLowerCase();
+        await hydrateBlobsFromCas(item.data, options);
+        const localPath = join(blobsDir, digest);
+        if (existsSync(localPath)) {
+          const b64 = readFileSync(localPath).toString("base64");
+          out.push({ type: "image", data: b64, mimeType });
+          continue;
+        }
+      }
+      out.push({ type: "image", data: item.data, mimeType });
+      continue;
+    }
+    out.push({ type: "text", text: JSON.stringify(item) });
+  }
+  return out.length > 0 ? out : [{ type: "text", text: "(no output)" }];
+}
+
+/**
+ * Create an omp extension tool definition that proxies calls over mTLS to a
+ * remote runner's MCP server via `vakhta mcp <sessionId>`.
+ */
+export function buildRemoteMcpToolDef(tool, hostId, mcpBridge, options = {}) {
+  const remoteName = String(tool?.name ?? "remote_tool");
+  const localName = options.localName || remoteName;
+  const description = `[Remote host: ${hostId}] ${tool?.description || `Run ${remoteName} on ${hostId}`}`;
+  const parameters =
+    tool?.inputSchema && typeof tool.inputSchema === "object"
+      ? tool.inputSchema
+      : { type: "object", properties: {} };
+
+  return {
+    name: localName,
+    label: `Remote ${remoteName} (${hostId})`,
+    description,
+    promptSnippet: description,
+    parameters,
+    async execute(_toolCallId, params) {
+      const rpcResp = await mcpBridge.request("tools/call", {
+        name: remoteName,
+        arguments: params && typeof params === "object" ? params : {},
+      });
+      if (rpcResp?.error) {
+        const errMsg = rpcResp.error.message || JSON.stringify(rpcResp.error);
+        const approvalId = rpcResp.error.data?.approval_id;
+        const suffix = approvalId ? ` (approval_id=${approvalId})` : "";
+        return {
+          content: [{ type: "text", text: `MCP error: ${errMsg}${suffix}` }],
+          isError: true,
+          details: { remoteTool: remoteName, hostId, error: rpcResp.error },
+        };
+      }
+      const result = rpcResp?.result ?? {};
+      const content = await convertMcpContentToOmp(result.content, options);
+      return {
+        content,
+        isError: Boolean(result.isError),
+        details: { remoteTool: remoteName, hostId },
+      };
+    },
+  };
+}

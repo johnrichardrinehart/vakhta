@@ -284,3 +284,318 @@ export function spawnAttachStream(sessionId, options = {}) {
 
   return { child, stop };
 }
+
+export async function driverAcquire(sessionId, params = {}, options = {}) {
+  const args = ["driver", "acquire", sessionId, "--json"];
+  if (params.driverId) args.push("--driver-id", params.driverId);
+  if (params.tools) args.push("--tools", params.tools);
+  if (params.ttlSecs !== undefined)
+    args.push("--ttl-secs", String(params.ttlSecs));
+  if (params.drainTimeoutSecs !== undefined) {
+    args.push("--drain-timeout-secs", String(params.drainTimeoutSecs));
+  }
+  if (params.force) args.push("--force");
+  return runVakhtaJson(args, {
+    timeoutMs: Math.max(
+      options.timeoutMs ?? 30_000,
+      ((params.drainTimeoutSecs ?? 15) + 15) * 1000,
+    ),
+    ...options,
+  });
+}
+
+export async function driverHeartbeat(sessionId, params = {}, options = {}) {
+  const args = [
+    "driver",
+    "heartbeat",
+    sessionId,
+    "--driver-id",
+    params.driverId,
+    "--epoch",
+    String(params.epoch),
+    "--json",
+  ];
+  if (params.ttlSecs !== undefined)
+    args.push("--ttl-secs", String(params.ttlSecs));
+  if (params.tools) args.push("--tools", params.tools);
+  return runVakhtaJson(args, options);
+}
+
+export async function driverCheckpoint(sessionId, params = {}, options = {}) {
+  const args = [
+    "driver",
+    "checkpoint",
+    sessionId,
+    "--driver-id",
+    params.driverId,
+    "--epoch",
+    String(params.epoch),
+    "--checkpoint-file",
+    params.checkpointFile,
+    "--json",
+  ];
+  if (params.summary) args.push("--summary", params.summary);
+  if (params.model) args.push("--model", params.model);
+  return runVakhtaJson(args, options);
+}
+
+export async function driverRelease(sessionId, params = {}, options = {}) {
+  const args = [
+    "driver",
+    "release",
+    sessionId,
+    "--driver-id",
+    params.driverId,
+    "--epoch",
+    String(params.epoch),
+    "--json",
+  ];
+  return runVakhtaJson(args, options);
+}
+
+export async function casPutFile(filePath, options = {}) {
+  return runVakhtaJson(["cas", "put", filePath, "--json"], options);
+}
+
+export async function casGetToFile(digest, outPath, options = {}) {
+  const result = await runVakhta(["cas", "get", digest, "-o", outPath], options);
+  if (result.code !== 0) {
+    const detail =
+      (result.stderr || result.stdout || "").trim() ||
+      `exit code ${result.code}`;
+    throw new Error(`vakhta cas get ${digest} failed: ${detail}`);
+  }
+  return outPath;
+}
+
+/**
+ * Spawn `vakhta llm-shim <sessionId> --json` and resolve once its readiness line arrives.
+ */
+export function spawnLlmShim(sessionId, options = {}) {
+  const { env } = resolveVakhtaEnv(options.env ?? process.env, {
+    envFile: options.envFile,
+    homeDir: options.homeDir,
+  });
+  const bin = resolveVakhtaBin(env, options.bin);
+  const args = ["llm-shim", sessionId, "--json"];
+  if (options.bind) args.push("--bind", options.bind);
+
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const child = spawn(bin, args, {
+    env,
+    cwd: options.cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore closed pipe.
+    }
+    if (!child.killed) {
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (!child.killed) child.kill("SIGKILL");
+      }, 400).unref();
+    }
+  };
+
+  return new Promise((resolve, reject) => {
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let settled = false;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        stop();
+        reject(err);
+      } else {
+        resolve(value);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(
+        new Error(
+          `vakhta llm-shim timed out after ${timeoutMs}ms${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`,
+        ),
+      );
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", (chunk) => {
+      if (settled) return;
+      stdoutBuf += chunk;
+      const nl = stdoutBuf.indexOf("\n");
+      if (nl === -1) return;
+      const line = stdoutBuf.slice(0, nl).trim();
+      if (!line) return;
+      try {
+        const info = JSON.parse(line);
+        finish(null, { info, child, stop });
+      } catch (err) {
+        finish(new Error(`vakhta llm-shim returned invalid JSON: ${err.message}`));
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk;
+    });
+
+    child.on("error", (err) => {
+      finish(new Error(`failed to execute ${bin} llm-shim: ${err.message}`));
+    });
+
+    child.on("close", (code, signal) => {
+      if (!settled) {
+        const detail =
+          stderrBuf.trim() || `exited (${code ?? signal ?? "unknown"})`;
+        finish(new Error(`vakhta llm-shim closed before ready: ${detail}`));
+      } else if (!stopped) {
+        options.onClose?.({ code, signal, stderr: stderrBuf.trim() });
+      }
+    });
+  });
+}
+
+/**
+ * Spawn `vakhta mcp <sessionId>` as a persistent stdio JSON-RPC 2.0 MCP client.
+ */
+export function spawnMcpBridge(sessionId, options = {}) {
+  const { env } = resolveVakhtaEnv(options.env ?? process.env, {
+    envFile: options.envFile,
+    homeDir: options.homeDir,
+  });
+  const bin = resolveVakhtaBin(env, options.bin);
+  const child = spawn(bin, ["mcp", sessionId], {
+    env,
+    cwd: options.cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let nextId = 1;
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  let stopped = false;
+  const pending = new Map();
+
+  const rejectAllPending = (reason) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pending.clear();
+  };
+
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+
+  child.stdout.on("data", (chunk) => {
+    stdoutBuf += chunk;
+    let idx;
+    while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const key = msg?.id !== undefined && msg?.id !== null ? String(msg.id) : null;
+        if (key && pending.has(key)) {
+          const entry = pending.get(key);
+          pending.delete(key);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+      } catch {
+        // Ignore malformed noise on stdout.
+      }
+    }
+  });
+
+  child.stderr.on("data", (chunk) => {
+    stderrBuf += chunk;
+  });
+
+  child.on("error", (err) => {
+    rejectAllPending(`vakhta mcp process error: ${err.message}`);
+  });
+
+  child.on("close", (code, signal) => {
+    const detail =
+      stderrBuf.trim() || `closed (${code ?? signal ?? "eof"})`;
+    rejectAllPending(`vakhta mcp bridge closed: ${detail}`);
+    if (!stopped) {
+      options.onClose?.({ code, signal, stderr: stderrBuf.trim() });
+    }
+  });
+
+  const request = (method, params = {}, reqTimeoutMs = 315_000) => {
+    if (stopped) {
+      return Promise.reject(new Error("vakhta mcp bridge is stopped"));
+    }
+    const id = nextId++;
+    const key = String(id);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(key);
+        reject(new Error(`vakhta mcp ${method} timed out after ${reqTimeoutMs}ms`));
+      }, reqTimeoutMs);
+      timer.unref();
+
+      pending.set(key, { resolve, reject, timer });
+      try {
+        const line = JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params,
+        });
+        child.stdin.write(`${line}\n`);
+      } catch (err) {
+        pending.delete(key);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  };
+
+  const notify = (method, params = {}) => {
+    if (stopped) return;
+    try {
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`,
+      );
+    } catch {
+      // Ignore write to closing stdin.
+    }
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    rejectAllPending("vakhta mcp bridge stopped");
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore closed pipe.
+    }
+    if (!child.killed) {
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (!child.killed) child.kill("SIGKILL");
+      }, 400).unref();
+    }
+  };
+
+  return { child, request, notify, stop };
+}

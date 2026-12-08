@@ -143,7 +143,7 @@
             runHook preInstall
             pkgRoot="$out/lib/node_modules/vakhta-omp-extension"
             mkdir -p "$pkgRoot"
-            cp package.json index.mjs client.mjs env.mjs session-mirror.mjs stream-state.mjs README.md "$pkgRoot/"
+            cp package.json index.mjs client.mjs driver.mjs env.mjs session-mirror.mjs stream-state.mjs README.md "$pkgRoot/"
             runHook postInstall
           '';
           meta = {

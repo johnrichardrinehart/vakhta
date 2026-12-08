@@ -9,7 +9,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { parseEnvShellFile, resolveVakhtaEnv } from "../env.mjs";
+import {
+  parseAttachDefaultToolsToml,
+  parseEnvShellFile,
+  resolveDefaultToolsLocality,
+  resolveVakhtaEnv,
+} from "../env.mjs";
+import { extractBlobSha256Digests } from "../driver.mjs";
 import vakhtaExtension, {
   BELOW_WIDGET_KEY,
   CUSTOM_MESSAGE_TYPE,
@@ -48,11 +54,15 @@ function waitFor(predicate, timeoutMs = 4000) {
 function createMockVakhtaBin(dir, logPath) {
   const scriptPath = join(dir, "mock-vakhta");
   const script = `#!${process.execPath}
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, server: process.env.VAKHTA_SERVER_URL || null }) + "\\n");
 
+const casDir = ${JSON.stringify(join(dir, "mock-cas"))};
+mkdirSync(casDir, { recursive: true });
 const cmd = args[0];
 
 if (cmd === "sessions") {
@@ -116,6 +126,116 @@ if (cmd === "steer") {
 if (cmd === "pin" || cmd === "unpin" || cmd === "rm") {
   console.log(JSON.stringify({ ok: true }));
   process.exit(0);
+}
+
+if (cmd === "cas") {
+  const sub = args[1];
+  if (sub === "put") {
+    const filePath = args[2];
+    const bytes = readFileSync(filePath);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(casDir, digest), bytes);
+    console.log(JSON.stringify({ digest, blob_ref: "blob:sha256:" + digest, size: bytes.length }));
+    process.exit(0);
+  }
+  if (sub === "get") {
+    const digest = args[2];
+    const outIdx = args.indexOf("-o");
+    const src = join(casDir, digest);
+    const bytes = existsSync(src) ? readFileSync(src) : Buffer.from("mock-png-bytes");
+    if (outIdx !== -1 && args[outIdx + 1]) {
+      mkdirSync(dirname(args[outIdx + 1]), { recursive: true });
+      writeFileSync(args[outIdx + 1], bytes);
+    } else {
+      process.stdout.write(bytes);
+    }
+    process.exit(0);
+  }
+}
+
+if (cmd === "driver") {
+  const sub = args[1];
+  const sessionId = args[2];
+  if (sub === "acquire") {
+    const seedBlob = "a".repeat(64);
+    const ckpt = [
+      JSON.stringify({ type: "session", version: 3, id: "vakhta-" + sessionId, timestamp: "2026-12-08T12:00:00.000Z" }),
+      JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-12-08T12:00:01.000Z", message: { role: "user", content: [{ type: "image", data: "blob:sha256:" + seedBlob, mimeType: "image/png" }, { type: "text", text: "Inspect this screenshot" }] } }),
+      ""
+    ].join("\\n");
+    console.log(JSON.stringify({
+      session: { session_id: sessionId, host_id: "uz801-0", pinned_host_id: "uz801-0", epoch: 3, status: "active", preferred_model: "anthropic/claude-opus-5-5" },
+      lease: { driver_id: "omp-test", epoch: 3, tool_locality: "remote" },
+      checkpoint_text: ckpt,
+      preferred_model: "anthropic/claude-opus-5-5"
+    }));
+    process.exit(0);
+  }
+  if (sub === "heartbeat" || sub === "checkpoint" || sub === "release") {
+    console.log(JSON.stringify({ ok: true, sub, session_id: sessionId }));
+    process.exit(0);
+  }
+}
+
+if (cmd === "llm-shim") {
+  const sessionId = args[1];
+  console.log(JSON.stringify({
+    bind_addr: "127.0.0.1:41234",
+    port: 41234,
+    local_token: "vakhta-local-mock",
+    session_id: sessionId,
+    routes: [
+      {
+        name: "claude-pro-max",
+        protocol: "anthropic",
+        base_url: "http://127.0.0.1:41234/s/" + sessionId + "/r/claude-pro-max",
+        models: ["claude-opus-5-5", "claude-sonnet-5-5"]
+      }
+    ]
+  }));
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
+}
+
+if (cmd === "mcp") {
+  let buf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const req = JSON.parse(line);
+      if (req.id === undefined) continue;
+      if (req.method === "initialize") {
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+      } else if (req.method === "tools/list") {
+        console.log(JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            tools: [
+              { name: "host_exec", description: "Run shell command on uz801-0", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+              { name: "host_fs_read", description: "Read file on uz801-0", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }
+            ]
+          }
+        }));
+      } else if (req.method === "tools/call") {
+        console.log(JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            content: [{ type: "text", text: "remote:" + req.params.name + ":" + JSON.stringify(req.params.arguments) }]
+          }
+        }));
+      }
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
 }
 
 if (cmd === "attach") {
@@ -785,7 +905,7 @@ describe("vakhta omp extension lifecycle", () => {
 
       await harness.emit("session_start", {});
       const vakhtaCmd = harness.commands.get("vakhta");
-      await vakhtaCmd.handler("attach sess-alpha", harness.ctx);
+      await vakhtaCmd.handler("attach sess-alpha --ro", harness.ctx);
 
       await waitFor(() => {
         const latest = switchedPaths[switchedPaths.length - 1];
@@ -799,7 +919,7 @@ describe("vakhta omp extension lifecycle", () => {
       assert.equal(harness.messages.length, 0);
       assert.equal(editorDraft, "draft in progress");
 
-      await vakhtaCmd.handler("switch sess-beta", harness.ctx);
+      await vakhtaCmd.handler("switch sess-beta --ro", harness.ctx);
       await waitFor(() => {
         const latest = switchedPaths[switchedPaths.length - 1];
         return (
@@ -818,6 +938,200 @@ describe("vakhta omp extension lifecycle", () => {
         join(dir, "local-session.jsonl"),
       );
       assert.equal(harness.statuses.has(STATUS_KEY), false);
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes full exclusive driver takeover with LLM shim, CAS blob sync, remote MCP tools, live tool toggle, and clean detach", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-driver-"));
+    const logPath = join(dir, "invocations.jsonl");
+    const mockBin = createMockVakhtaBin(dir, logPath);
+    const harness = createHarness();
+    const switchedPaths = [];
+    const registeredProviders = new Map();
+    const unregisteredProviders = [];
+    let activeTools = ["bash", "read", "write", "vakhta"];
+    let currentModel = { provider: "google", id: "gemini-4-carbon" };
+    let currentSessionFile = join(dir, "local-session.jsonl");
+    writeFileSync(
+      currentSessionFile,
+      '{"type":"session","version":3,"id":"local"}\n',
+      "utf8",
+    );
+
+    // Config precedence check for attach.default_tools
+    assert.equal(
+      parseAttachDefaultToolsToml("[attach]\ndefault_tools = \"local\"\n"),
+      "local",
+    );
+    assert.equal(
+      resolveDefaultToolsLocality(undefined, { VAKHTA_ATTACH_TOOLS: "local" }),
+      "local",
+    );
+    assert.equal(
+      resolveDefaultToolsLocality("remote", { VAKHTA_ATTACH_TOOLS: "local" }),
+      "remote",
+    );
+
+    // Wire full omp ExtensionAPI runtime capabilities into harness
+    harness.pi.registerProvider = (name, config) => {
+      registeredProviders.set(name, config);
+    };
+    harness.pi.unregisterProvider = (name) => {
+      unregisteredProviders.push(name);
+      registeredProviders.delete(name);
+    };
+    harness.pi.setModel = async (model) => {
+      currentModel = model;
+      harness.ctx.model = model;
+      return true;
+    };
+    harness.pi.getActiveTools = () => [...activeTools];
+    harness.pi.setActiveTools = async (next) => {
+      activeTools = [...next];
+    };
+
+    harness.ctx.cwd = dir;
+    harness.ctx.model = currentModel;
+    harness.ctx.modelRegistry = {
+      getAll: () => {
+        const list = [];
+        for (const [provider, cfg] of registeredProviders.entries()) {
+          for (const m of cfg.models || []) {
+            list.push({ ...m, provider });
+          }
+        }
+        return list;
+      },
+    };
+    harness.ctx.sessionManager = {
+      getSessionFile: () => currentSessionFile,
+    };
+    harness.ctx.switchSession = async (path) => {
+      switchedPaths.push(path);
+      currentSessionFile = path;
+      await harness.emit("session_switch", { type: "session_switch" });
+      return { cancelled: false };
+    };
+
+    try {
+      vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+        },
+        homeDir: dir,
+        mirrorDir: join(dir, "mirrors"),
+        blobsDir: join(dir, "blobs"),
+        driverHeartbeatIntervalMs: 60_000,
+      });
+
+      await harness.emit("session_start", {});
+      const vakhtaCmd = harness.commands.get("vakhta");
+      await vakhtaCmd.handler("attach sess-alpha", harness.ctx);
+
+      // 1. Checkpoint hydrated + seed CAS blob downloaded into blobsDir
+      const seedBlob = "a".repeat(64);
+      assert.equal(
+        readFileSync(join(dir, "blobs", seedBlob), "utf8"),
+        "mock-png-bytes",
+      );
+      assert.ok(switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"));
+      assert.deepEqual(
+        extractBlobSha256Digests(readFileSync(currentSessionFile, "utf8")),
+        [seedBlob],
+      );
+
+      // 2. LLM shim provider registered and preferred model selected
+      assert.ok(registeredProviders.has("vakhta-claude-pro-max"));
+      assert.equal(currentModel.provider, "vakhta-claude-pro-max");
+      assert.equal(currentModel.id, "claude-opus-5-5");
+
+      // 3. Remote MCP tools discovered, registered, and swapped into activeTools
+      assert.deepEqual(activeTools, ["host_exec", "host_fs_read", "vakhta"]);
+      const hostExecTool = harness.tools.get("host_exec");
+      assert.ok(hostExecTool, "host_exec remote tool should be registered");
+      const execResult = await hostExecTool.execute("tc-1", {
+        command: "uname -m",
+      });
+      assert.equal(execResult.isError, false);
+      assert.ok(execResult.content[0].text.includes("remote:host_exec"));
+
+      // 4. Native prompt input is NOT intercepted in driver mode (so paste + local omp loop run)
+      const inputRes = await harness.emit("input", {
+        text: "Check the pasted screenshot",
+        source: "interactive",
+      });
+      assert.equal(inputRes, undefined);
+
+      // 5. before_agent_start appends remote host driver context
+      const beforeRes = await harness.emit("before_agent_start", {
+        systemPrompt: "Base prompt",
+      });
+      assert.ok(beforeRes?.systemPrompt?.includes("sess-alpha"));
+      assert.ok(beforeRes?.systemPrompt?.includes("uz801-0"));
+
+      // 6. Simulate a completed turn with a newly pasted image blob -> agent_end uploads blob & checkpoints
+      const newBlob = "b".repeat(64);
+      writeFileSync(join(dir, "blobs", newBlob), "new-pasted-screenshot-png");
+      const updatedJsonl =
+        readFileSync(currentSessionFile, "utf8") +
+        JSON.stringify({
+          type: "message",
+          id: "m2",
+          parentId: "m1",
+          timestamp: "2026-12-08T12:01:00.000Z",
+          message: {
+            role: "user",
+            content: [{ type: "image", data: `blob:sha256:${newBlob}`, mimeType: "image/png" }],
+          },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "message",
+          id: "m3",
+          parentId: "m2",
+          timestamp: "2026-12-08T12:01:05.000Z",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Analyzed the pasted screenshot cleanly." }],
+          },
+        }) +
+        "\n";
+      writeFileSync(currentSessionFile, updatedJsonl, "utf8");
+      await harness.emit("agent_end", { messages: [] });
+
+      // 7. Toggle tools local -> remote live via /vakhta tools
+      await vakhtaCmd.handler("tools local", harness.ctx);
+      assert.deepEqual(activeTools, ["bash", "read", "write", "vakhta"]);
+      await vakhtaCmd.handler("tools remote", harness.ctx);
+      assert.deepEqual(activeTools, ["host_exec", "host_fs_read", "vakhta"]);
+
+      // 8. Detach releases lease, restores local tools, unregisters provider, restores model & local session
+      await vakhtaCmd.handler("detach", harness.ctx);
+      assert.deepEqual(activeTools, ["bash", "read", "write", "vakhta"]);
+      assert.deepEqual(unregisteredProviders, ["vakhta-claude-pro-max"]);
+      assert.equal(currentModel.id, "gemini-4-carbon");
+      assert.equal(
+        switchedPaths[switchedPaths.length - 1],
+        join(dir, "local-session.jsonl"),
+      );
+
+      const invocations = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l).args);
+      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "acquire"));
+      assert.ok(invocations.some((a) => a[0] === "cas" && a[1] === "get"));
+      assert.ok(invocations.some((a) => a[0] === "cas" && a[1] === "put"));
+      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "checkpoint"));
+      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "heartbeat"));
+      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "release"));
+      assert.ok(invocations.some((a) => a[0] === "llm-shim" && a[1] === "sess-alpha"));
+      assert.ok(invocations.some((a) => a[0] === "mcp" && a[1] === "sess-alpha"));
     } finally {
       await harness.emit("session_shutdown", {});
       rmSync(dir, { recursive: true, force: true });
