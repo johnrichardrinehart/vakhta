@@ -202,6 +202,12 @@ enum Commands {
         json: bool,
     },
 
+    /// List, approve, deny, or revoke public tabnet browser shell access requests.
+    TabRequests {
+        #[command(subcommand)]
+        action: TabRequestCommands,
+    },
+
     /// Send an idempotent steering prompt to a session.
     Steer {
         /// Session identifier.
@@ -297,6 +303,64 @@ enum Commands {
         /// Target escalation stage (`tier2`, `tier3`, or `timeout`).
         #[arg(long, value_enum)]
         tier: CliEscalationTier,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TabRequestCommands {
+    /// List pending and active tabnet access requests with SAS verification codes.
+    List {
+        /// Output raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a pending tabnet access request (with optional scope/privilege narrowing).
+    Approve {
+        /// Request identifier (for example `tab-000001`).
+        id: String,
+        /// Force read-only privileges regardless of what the visitor requested.
+        #[arg(long)]
+        read_only: bool,
+        /// Explicitly allowlist specific privilege names (repeatable).
+        #[arg(long = "allow")]
+        narrow_permissions: Vec<String>,
+        /// Explicitly withhold specific privilege names (repeatable).
+        #[arg(long = "deny-perm")]
+        deny_permissions: Vec<String>,
+        /// Restrict access to specific session IDs (repeatable).
+        #[arg(long = "session")]
+        session_ids: Vec<String>,
+        /// Override approved lifetime in seconds (60..=3600).
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Override WebSocket reconnect grace period in seconds (0..=300).
+        #[arg(long)]
+        grace: Option<u64>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deny a pending tabnet access request.
+    Deny {
+        /// Request identifier.
+        id: String,
+        /// Optional reason shown to the requester.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Immediately revoke an approved tabnet grant and terminate its sandboxed shell.
+    Revoke {
+        /// Request identifier.
+        id: String,
+        /// Optional audit reason.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1022,6 +1086,50 @@ async fn run_watch_url(
         );
     }
     Ok(())
+}
+
+fn format_tab_requests_styled(requests: &[Value], color: bool) -> String {
+    if requests.is_empty() {
+        return "No tabnet access requests.\n".to_string();
+    }
+    let (bold, yellow, green, dim, reset) = if color {
+        ("\x1b[1m", "\x1b[33m", "\x1b[32m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
+    let mut out = String::new();
+    for item in requests {
+        let id = item["request_id"].as_str().unwrap_or("?");
+        let sas = item["sas_code"].as_str().unwrap_or("?");
+        let status = item["status"].as_str().unwrap_or("?");
+        let who = item["requester_name"].as_str().unwrap_or("?");
+        let ip = item["client_ip"].as_str().unwrap_or("-");
+        let reason = item["reason"].as_str().unwrap_or("");
+        let perms = item["requested_permissions"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let st_color = match status {
+            "pending" => yellow,
+            "approved" => green,
+            _ => dim,
+        };
+        out.push_str(&format!(
+            "  {bold}{id}{reset}  SAS:{yellow}{sas}{reset}  {st_color}{status:<8}{reset}  {who} ({ip})\n    {dim}perms:{reset} {perms}\n"
+        ));
+        if !reason.is_empty() {
+            out.push_str(&format!("    {dim}reason:{reset} {reason}\n"));
+        }
+        if let Some(warn) = item["partial_grant_warning"].as_str() {
+            out.push_str(&format!("    {yellow}warning:{reset} {warn}\n"));
+        }
+    }
+    out
 }
 
 fn format_new_session_styled(resp: &Value, initial_prompt: Option<&str>, color: bool) -> String {
@@ -2529,6 +2637,125 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+        Commands::TabRequests { action } => match action {
+            TabRequestCommands::List { json: as_json } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    "/v1/tab-requests",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let list = val.as_array().cloned().unwrap_or_default();
+                    print!("{}", format_tab_requests_styled(&list, use_color()));
+                }
+            }
+            TabRequestCommands::Approve {
+                id,
+                read_only,
+                narrow_permissions,
+                deny_permissions,
+                session_ids,
+                ttl,
+                grace,
+                json: as_json,
+            } => {
+                let mut body = serde_json::Map::new();
+                body.insert("read_only".to_string(), json!(read_only));
+                if !narrow_permissions.is_empty() {
+                    body.insert("narrow_permissions".to_string(), json!(narrow_permissions));
+                }
+                if !deny_permissions.is_empty() {
+                    body.insert("deny_permissions".to_string(), json!(deny_permissions));
+                }
+                if !session_ids.is_empty() {
+                    body.insert("session_ids".to_string(), json!(session_ids));
+                }
+                if let Some(secs) = ttl {
+                    body.insert("ttl_secs".to_string(), json!(secs));
+                }
+                if let Some(g) = grace {
+                    body.insert("reconnect_grace_secs".to_string(), json!(g));
+                }
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/tab-requests/{id}/approve"),
+                    Some(Value::Object(body)),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let req = &val["request"];
+                    let sas = req["sas_code"].as_str().unwrap_or("?");
+                    let who = req["requester_name"].as_str().unwrap_or("?");
+                    let granted = req["granted_permissions"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let grace_s = req["reconnect_grace_secs"].as_u64().unwrap_or(30);
+                    println!("Approved {id} for {who} (SAS {sas}, grace {grace_s}s)");
+                    println!("  granted: {granted}");
+                    if let Some(warn) = val["partial_grant_warning"].as_str() {
+                        let (yellow, reset) = if use_color() {
+                            ("\x1b[1;33m", "\x1b[0m")
+                        } else {
+                            ("", "")
+                        };
+                        eprintln!("{yellow}WARNING: {warn}{reset}");
+                    }
+                }
+            }
+            TabRequestCommands::Deny {
+                id,
+                reason,
+                json: as_json,
+            } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/tab-requests/{id}/deny"),
+                    Some(json!({ "reason": reason })),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("Denied {id}");
+                }
+            }
+            TabRequestCommands::Revoke {
+                id,
+                reason,
+                json: as_json,
+            } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/tab-requests/{id}/revoke"),
+                    Some(json!({ "reason": reason })),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("Revoked {id}");
+                }
+            }
+        },
         Commands::Compute { action } => match action {
             ComputeCommands::Hosts => {
                 let val = send_json_request_with_headers(
@@ -3609,5 +3836,40 @@ mod tests {
         };
         let rendered_digest = render.render_delta(&digest, Some("Done!"));
         assert!(rendered_digest.contains("TurnDigest (uz801-0 · claude-sonnet-5-5) · complete"));
+    }
+
+    #[test]
+    fn tab_requests_cli_subcommands_parse() {
+        let cli = Cli::try_parse_from(["vakhta", "tab-requests", "list"]).expect("list");
+        assert!(matches!(
+            cli.command,
+            Commands::TabRequests {
+                action: TabRequestCommands::List { json: false }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "tab-requests",
+            "approve",
+            "tab-000001",
+            "--read-only",
+            "--ttl",
+            "600",
+            "--grace",
+            "45",
+        ])
+        .expect("approve");
+        assert!(matches!(
+            cli.command,
+            Commands::TabRequests {
+                action: TabRequestCommands::Approve {
+                    read_only: true,
+                    ttl: Some(600),
+                    grace: Some(45),
+                    ..
+                }
+            }
+        ));
     }
 }

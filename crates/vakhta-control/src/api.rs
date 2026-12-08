@@ -80,6 +80,10 @@ use crate::openbao::{
 };
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
+use crate::tab_access::{
+    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS, TabAccessRegistry,
+    TabAccessRequestView, TabShellCredentials, TabStatusEvent,
+};
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
 #[derive(Default)]
@@ -108,6 +112,8 @@ pub struct ControlPlaneOptions {
     pub llm_gateway: Option<Arc<LlmGateway>>,
     /// Optional pluggable authorization engine (defaults to embedded Rust `CedarAuthorizer`).
     pub authorizer: Option<Arc<dyn Authorizer>>,
+    /// Operator-configured reconnect grace period for approved ephemeral tab shells (default 30s).
+    pub tab_reconnect_grace_secs: Option<u64>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -163,6 +169,7 @@ pub struct ControlPlane {
     llm_gateway: Arc<LlmGateway>,
     authorizer: Arc<dyn Authorizer>,
     authz_state: RwLock<AuthzPolicyState>,
+    tab_access: Arc<TabAccessRegistry>,
 }
 
 impl ControlPlane {
@@ -245,6 +252,12 @@ impl ControlPlane {
         let authorizer: Arc<dyn Authorizer> = options
             .authorizer
             .unwrap_or_else(|| Arc::new(CedarAuthorizer::new()));
+        let tab_access = Arc::new(TabAccessRegistry::new(
+            "vakhta.internal",
+            options
+                .tab_reconnect_grace_secs
+                .unwrap_or(DEFAULT_RECONNECT_GRACE_SECS),
+        ));
 
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
@@ -266,6 +279,7 @@ impl ControlPlane {
             llm_gateway,
             authorizer,
             authz_state: RwLock::new(AuthzPolicyState::default()),
+            tab_access,
         }))
     }
 
@@ -338,17 +352,113 @@ impl ControlPlane {
         }
     }
 
+    fn authorize_tab_principal(
+        &self,
+        principal: &AuthzPrincipal,
+        action: VakhtaAction,
+        resource: AuthzResource,
+        now: u64,
+    ) -> Result<AuthzDecision, ApiError> {
+        let grant = self
+            .tab_access
+            .resolve_active_grant(&principal.spiffe_id, now)
+            .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, reason))?;
+
+        let res_label = resource.resource_uid();
+        if !grant.granted_permissions.contains(action.as_str()) {
+            self.tab_access.record_audit(
+                &grant.request_id,
+                action.as_str(),
+                &res_label,
+                false,
+                now,
+            );
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "ephemeral tab grant '{}' does not include privilege '{}'",
+                    grant.request_id,
+                    action.as_str()
+                ),
+            ));
+        }
+
+        if let AuthzResource::Session { ref session_id, .. } = resource {
+            if let Some(ref allowed_sessions) = grant.granted_session_ids {
+                if !allowed_sessions.contains(session_id) {
+                    self.tab_access.record_audit(
+                        &grant.request_id,
+                        action.as_str(),
+                        &res_label,
+                        false,
+                        now,
+                    );
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "ephemeral tab grant '{}' is not authorized for session '{}'",
+                            grant.request_id, session_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Delegate resource-level boundary enforcement to the approver's live Cedar principal.
+        let approver_principal = SpiffeIdentity::parse(&grant.approver_spiffe_id)
+            .ok()
+            .map(|id| AuthzPrincipal::from_spiffe(Some(&id)))
+            .unwrap_or_else(|| AuthzPrincipal {
+                spiffe_id: grant.approver_spiffe_id.clone(),
+                kind: "human".to_string(),
+                attributes: BTreeMap::new(),
+            });
+        let req = AuthzRequest {
+            principal: approver_principal,
+            action,
+            resource,
+            now_ms: now,
+        };
+        let state = self.authz_state.read().expect("authz lock poisoned");
+        let decision = self
+            .authorizer
+            .authorize(&req, &state)
+            .map_err(ApiError::from)?;
+        self.tab_access.record_audit(
+            &grant.request_id,
+            action.as_str(),
+            &res_label,
+            decision.allowed,
+            now,
+        );
+        if !decision.allowed {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, decision.reason));
+        }
+        eprintln!(
+            "[audit:tab-access] grant={} approver={} action={} resource={} allowed=true",
+            grant.request_id,
+            grant.approver_spiffe_id,
+            action.as_str(),
+            res_label
+        );
+        Ok(decision)
+    }
+
     fn authorize(
         &self,
         principal: &AuthzPrincipal,
         action: VakhtaAction,
         resource: AuthzResource,
     ) -> Result<AuthzDecision, ApiError> {
+        let now = now_ms();
+        if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+            return self.authorize_tab_principal(principal, action, resource, now);
+        }
         let req = AuthzRequest {
             principal: principal.clone(),
             action,
             resource,
-            now_ms: now_ms(),
+            now_ms: now,
         };
         let state = self.authz_state.read().expect("authz lock poisoned");
         let decision = self
@@ -367,11 +477,17 @@ impl ControlPlane {
         action: VakhtaAction,
         resource: AuthzResource,
     ) -> bool {
+        let now = now_ms();
+        if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+            return self
+                .authorize_tab_principal(principal, action, resource, now)
+                .is_ok();
+        }
         let req = AuthzRequest {
             principal: principal.clone(),
             action,
             resource,
-            now_ms: now_ms(),
+            now_ms: now,
         };
         let state = self.authz_state.read().expect("authz lock poisoned");
         self.authorizer
@@ -793,6 +909,22 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
         .route("/v1/stepup/{id}/verify", post(verify_stepup_challenge))
         .route("/v1/stepup/{id}/reject", post(reject_stepup_challenge))
+        .route(
+            "/v1/tab-requests",
+            get(list_tab_requests).post(create_tab_request),
+        )
+        .route("/v1/tab-requests/{id}", get(get_tab_request))
+        .route(
+            "/v1/tab-requests/{id}/events",
+            get(stream_tab_request_events),
+        )
+        .route("/v1/tab-requests/{id}/approve", post(approve_tab_request))
+        .route("/v1/tab-requests/{id}/deny", post(deny_tab_request))
+        .route("/v1/tab-requests/{id}/revoke", post(revoke_tab_request))
+        .route(
+            "/v1/tab-requests/{id}/credentials",
+            post(fetch_tab_request_credentials),
+        )
         .route("/v1/llm/providers", get(list_llm_providers))
         .route("/v1/llm/providers/{name}", delete(delete_llm_provider))
         .route(
@@ -1092,6 +1224,22 @@ fn enforce_guest_stepup(
     };
     if !matches!(identity.principal, SpiffePrincipal::Guest { .. }) {
         return Ok(());
+    }
+
+    let uri = identity.to_uri();
+    if TabAccessRegistry::is_tab_principal(&uri) {
+        if let Ok(grant) = cp.tab_access.resolve_active_grant(&uri, now_ms()) {
+            let needed = match action {
+                StepUpAction::SteerSession => Some(VakhtaAction::SessionSteer),
+                StepUpAction::ReadDeepArchive => Some(VakhtaAction::SearchRead),
+                _ => None,
+            };
+            if let Some(act) = needed {
+                if grant.granted_permissions.contains(act.as_str()) {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     let token = headers
@@ -3342,6 +3490,435 @@ async fn reject_stepup_challenge(
     };
 
     Ok(Json(rejected))
+}
+
+// ---------------------------------------------------------------------------
+// Public Tabnet Access Knock Requests, Approval Attenuation & Ephemeral Grants
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CreateTabRequestHttp {
+    requester_name: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    client_ip: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    requested_permissions: Vec<String>,
+    #[serde(default)]
+    requested_session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    requested_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveTabRequestHttp {
+    #[serde(default)]
+    approver_spiffe_id: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    narrow_permissions: Option<Vec<String>>,
+    #[serde(default)]
+    deny_permissions: Vec<String>,
+    #[serde(default)]
+    session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    reconnect_grace_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DenyOrRevokeTabRequestHttp {
+    #[serde(default)]
+    approver_spiffe_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchTabCredentialsHttp {
+    grant_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TabRequestSecretQuery {
+    #[serde(default)]
+    claim_secret: Option<String>,
+}
+
+fn sample_authz_resource_for_action(action: VakhtaAction, owner_spiffe_id: &str) -> AuthzResource {
+    match action {
+        VakhtaAction::SessionCreate
+        | VakhtaAction::SessionList
+        | VakhtaAction::SessionReadMetadata
+        | VakhtaAction::SessionReadTranscript
+        | VakhtaAction::SessionSteer
+        | VakhtaAction::SessionAttachPty
+        | VakhtaAction::SessionFork
+        | VakhtaAction::SessionShare
+        | VakhtaAction::SessionTerminate
+        | VakhtaAction::SessionMigrate
+        | VakhtaAction::SessionOverride => AuthzResource::Session {
+            session_id: "*".to_string(),
+            owner_spiffe_id: owner_spiffe_id.to_string(),
+            origin_owner_spiffe_id: owner_spiffe_id.to_string(),
+            host_id: "unassigned".to_string(),
+            halted_by_revocation: false,
+            runner_tenancy: "shared".to_string(),
+            runner_owner_spiffe_id: String::new(),
+            runner_allow_collaborators: true,
+        },
+        VakhtaAction::RunnerView
+        | VakhtaAction::RunnerSchedule
+        | VakhtaAction::RunnerRegister
+        | VakhtaAction::RunnerManage => AuthzResource::Runner {
+            host_id: "*".to_string(),
+            owner_spiffe_id: owner_spiffe_id.to_string(),
+            tenancy: "shared".to_string(),
+            isolation_tier: "standard".to_string(),
+            allow_collaborators: true,
+        },
+        _ => AuthzResource::Global,
+    }
+}
+
+async fn create_tab_request(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<CreateTabRequestHttp>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (view, claim_secret) = cp
+        .tab_access
+        .create_request(
+            CreateTabRequestInput {
+                requester_name: req.requester_name,
+                reason: req.reason,
+                client_ip: req.client_ip,
+                user_agent: req.user_agent,
+                requested_permissions: req.requested_permissions,
+                requested_session_ids: req.requested_session_ids,
+                requested_ttl_secs: req.requested_ttl_secs,
+            },
+            now_ms(),
+        )
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+
+    let scope_desc = view
+        .requested_session_ids
+        .as_ref()
+        .map_or_else(|| "all approver sessions".to_string(), |ids| ids.join(", "));
+    let ip_desc = view.client_ip.as_deref().unwrap_or("unknown-ip");
+    let detail = format!(
+        "Tabnet access knock {} from '{}' ({ip_desc}) · SAS {} · perms [{}] · scope: {} · ttl: {}s · reason: {} · run: vakhta tab-requests approve {}",
+        view.request_id,
+        view.requester_name,
+        view.sas_code,
+        view.requested_permissions.join(", "),
+        scope_desc,
+        view.requested_ttl_secs,
+        if view.reason.is_empty() {
+            "-"
+        } else {
+            view.reason.as_str()
+        },
+        view.request_id
+    );
+    let _ = cp
+        .notifier
+        .notify(ApprovalNotification {
+            approval_id: view.request_id.clone(),
+            awakeable_id: format!("tab-sas-{}", view.sas_code),
+            session_id: scope_desc,
+            host_id: "tabnet-edge".to_string(),
+            capability: Capability::EphemeralLeaseFallback,
+            resource: format!("tabnet:{}", view.request_id),
+            justification: detail,
+            trust_mode: TrustMode::Untrusted,
+        })
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "request": view,
+            "claim_secret": claim_secret,
+        })),
+    ))
+}
+
+async fn list_tab_requests(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TabAccessRequestView>>, ApiError> {
+    let caller = resolve_caller_spiffe(peer.as_deref(), &headers, cp.mtls_enforced)?;
+    if let Some(ref id) = caller {
+        if matches!(id.principal, SpiffePrincipal::Guest { .. }) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only human operators can list pending tab access requests",
+            ));
+        }
+    }
+    Ok(Json(cp.tab_access.list_requests(now_ms())))
+}
+
+async fn get_tab_request(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TabRequestSecretQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let secret = headers
+        .get("x-tab-claim-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query
+                .claim_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some((view, grant_token)) = cp.tab_access.get_request(&id, secret, now_ms()) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("tab access request '{id}' not found"),
+        ));
+    };
+    Ok(Json(serde_json::json!({
+        "request": view,
+        "grant_token": grant_token,
+    })))
+}
+
+struct TabStatusSseStream {
+    initial: Option<TabStatusEvent>,
+    live: BroadcastStream<TabStatusEvent>,
+    include_grant_token: bool,
+}
+
+impl Stream for TabStatusSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let format_ev = |ev: TabStatusEvent, include_token: bool| {
+            let token = if include_token { ev.grant_token } else { None };
+            let data = serde_json::to_string(&serde_json::json!({
+                "request": ev.view,
+                "grant_token": token,
+            }))
+            .unwrap_or_else(|_| "{}".to_string());
+            Event::default().event("tab_status").data(data)
+        };
+        if let Some(ev) = self.initial.take() {
+            return Poll::Ready(Some(Ok(format_ev(ev, self.include_grant_token))));
+        }
+        loop {
+            match Pin::new(&mut self.live).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(_))) => continue,
+                Poll::Ready(Some(Ok(ev))) => {
+                    return Poll::Ready(Some(Ok(format_ev(ev, self.include_grant_token))));
+                }
+            }
+        }
+    }
+}
+
+async fn stream_tab_request_events(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TabRequestSecretQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let secret = headers
+        .get("x-tab-claim-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query
+                .claim_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let rx = cp.tab_access.subscribe(&id);
+    let Some((view, grant_token)) = cp.tab_access.get_request(&id, secret, now_ms()) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("tab access request '{id}' not found"),
+        ));
+    };
+    let include_grant_token = secret.is_some_and(|s| cp.tab_access.verify_claim_secret(&id, s));
+    let stream = TabStatusSseStream {
+        initial: Some(TabStatusEvent { view, grant_token }),
+        live: BroadcastStream::new(rx),
+        include_grant_token,
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn resolve_tab_approver_principal(
+    cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
+    headers: &HeaderMap,
+    body_approver: Option<&str>,
+) -> Result<AuthzPrincipal, ApiError> {
+    if cp.mtls_enforced || cp.require_spiffe_auth || peer.is_some() || body_approver.is_some() {
+        let approver = resolve_human_approver(cp, peer, headers, body_approver)?;
+        return Ok(AuthzPrincipal::from_spiffe(Some(&approver)));
+    }
+    cp.caller_principal(peer, headers)
+}
+
+async fn approve_tab_request(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveTabRequestHttp>,
+) -> Result<Json<Value>, ApiError> {
+    let approver_principal = resolve_tab_approver_principal(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        req.approver_spiffe_id.as_deref(),
+    )?;
+    if approver_principal.kind == "guest" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "guest principals cannot approve tab access requests",
+        ));
+    }
+
+    let approver_uri = approver_principal.spiffe_id.clone();
+    let (view, grant_spiffe_id, grant_ttl_secs) = cp
+        .tab_access
+        .approve_request(
+            &id,
+            ApproveTabRequestInput {
+                approver_spiffe_id: approver_uri.clone(),
+                read_only: req.read_only,
+                narrow_permissions: req.narrow_permissions,
+                deny_permissions: req.deny_permissions,
+                session_ids: req.session_ids,
+                ttl_secs: req.ttl_secs,
+                reconnect_grace_secs: req.reconnect_grace_secs,
+            },
+            |action| {
+                let sample = sample_authz_resource_for_action(action, &approver_uri);
+                cp.is_authorized(&approver_principal, action, sample)
+            },
+            now_ms(),
+        )
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+
+    let (cert_pem, key_pem) =
+        if let (Some(openbao), Some(token)) = (&cp.openbao, &cp.openbao_ephemeral_token) {
+            match openbao
+                .issue_ephemeral_client_cert(token, &grant_spiffe_id, grant_ttl_secs)
+                .await
+            {
+                Ok((c, k)) => (Some(c), Some(k)),
+                Err(err) => {
+                    eprintln!(
+                        "vakhtad: warning: failed to mint OpenBao cert for {grant_spiffe_id}: {err}"
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+    cp.tab_access.finalize_approval(&id, cert_pem, key_pem);
+
+    Ok(Json(serde_json::json!({
+        "request": view,
+        "partial_grant_warning": view.partial_grant_warning,
+    })))
+}
+
+async fn deny_tab_request(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DenyOrRevokeTabRequestHttp>,
+) -> Result<Json<TabAccessRequestView>, ApiError> {
+    let approver = resolve_tab_approver_principal(
+        &cp,
+        peer.as_deref(),
+        &headers,
+        req.approver_spiffe_id.as_deref(),
+    )?;
+    if approver.kind == "guest" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "guest principals cannot deny tab access requests",
+        ));
+    }
+    let denied = cp
+        .tab_access
+        .deny_request(&id, req.reason, now_ms())
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    Ok(Json(denied))
+}
+
+async fn revoke_tab_request(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DenyOrRevokeTabRequestHttp>,
+) -> Result<Json<TabAccessRequestView>, ApiError> {
+    let tab_secret = headers
+        .get("x-tab-claim-secret")
+        .or_else(|| headers.get("x-tab-grant-token"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let self_revoking =
+        tab_secret.is_some_and(|s| cp.tab_access.verify_claim_or_grant_secret(&id, s));
+    if !self_revoking {
+        let approver = resolve_tab_approver_principal(
+            &cp,
+            peer.as_deref(),
+            &headers,
+            req.approver_spiffe_id.as_deref(),
+        )?;
+        if approver.kind == "guest" {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only an approver or the tab holder can revoke a tab grant",
+            ));
+        }
+    }
+
+    let revoked = cp
+        .tab_access
+        .revoke_request(&id, req.reason, now_ms())
+        .map_err(|msg| ApiError::new(StatusCode::NOT_FOUND, msg))?;
+    Ok(Json(revoked))
+}
+
+async fn fetch_tab_request_credentials(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+    Json(req): Json<FetchTabCredentialsHttp>,
+) -> Result<Json<TabShellCredentials>, ApiError> {
+    let creds = cp
+        .tab_access
+        .fetch_shell_credentials(&id, &req.grant_token, now_ms())
+        .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
+    Ok(Json(creds))
 }
 
 // ---------------------------------------------------------------------------

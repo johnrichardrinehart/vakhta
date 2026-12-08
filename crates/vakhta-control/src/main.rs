@@ -237,6 +237,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    if let Some(raw_grace) = non_empty_env("VAKHTA_TAB_RECONNECT_GRACE_SECS") {
+        if let Ok(secs) = raw_grace.parse::<u64>() {
+            options.tab_reconnect_grace_secs = Some(secs);
+        }
+    }
+
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
     cp.load_authz_from_pg().await?;
     {

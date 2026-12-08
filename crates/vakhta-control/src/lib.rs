@@ -11,6 +11,7 @@ pub mod notifier;
 pub mod openbao;
 pub mod restate;
 pub mod runner_pool;
+pub mod tab_access;
 
 pub use api::{
     ControlPlane, ControlPlaneOptions, DeepSearchHit, EscalateApprovalResp, build_router,
@@ -62,4 +63,8 @@ pub use restate::{
 };
 pub use runner_pool::{
     ClaimedWork, PendingPtyOp, PendingSteer, RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem,
+};
+pub use tab_access::{
+    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS, TabAccessRegistry,
+    TabAccessRequestView, TabAccessStatus, TabShellCredentials, WithheldPermission,
 };

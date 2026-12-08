@@ -361,6 +361,67 @@ impl OpenBaoClient {
         })
     }
 
+    /// Issue a fresh ephemeral client certificate + private key pair from `/v1/{pki_mount}/issue/{pki_role}`.
+    ///
+    /// Used for short-lived approved tabnet sandbox shells (`spiffe://.../guest/tab-<id>`).
+    pub async fn issue_ephemeral_client_cert(
+        &self,
+        token: &str,
+        spiffe_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, String), OpenBaoError> {
+        if token.trim().is_empty() {
+            return Err(OpenBaoError::AuthRequired);
+        }
+        let identity = SpiffeIdentity::parse(spiffe_id)?;
+        let url = format!(
+            "{}/v1/{}/issue/{}",
+            self.base_url,
+            self.config.pki_mount.trim_matches('/'),
+            self.config.pki_role.trim_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Vault-Token", token)
+            .json(&json!({
+                "common_name": identity.common_name(),
+                "uri_sans": identity.to_uri(),
+                "ip_sans": "127.0.0.1",
+                "ttl": format!("{ttl_secs}s"),
+            }))
+            .send()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(OpenBaoError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|err| OpenBaoError::Http(format!("decode PKI issue response: {err}")))?;
+        let data = &val["data"];
+        let cert = data["certificate"]
+            .as_str()
+            .ok_or_else(|| OpenBaoError::InvalidCertificate("missing data.certificate".into()))?;
+        let ca = data["issuing_ca"].as_str().unwrap_or("");
+        let key = data["private_key"]
+            .as_str()
+            .ok_or_else(|| OpenBaoError::InvalidCertificate("missing data.private_key".into()))?;
+        let full_chain = if ca.is_empty() {
+            format!("{cert}\n")
+        } else {
+            format!("{cert}\n{ca}\n")
+        };
+        Ok((full_chain, format!("{key}\n")))
+    }
+
     /// Sign an OpenSSH public key via `/v1/{ssh_mount}/sign/{ssh_role}` with short-lived TTL bounds.
     pub async fn sign_ssh_public_key(
         &self,

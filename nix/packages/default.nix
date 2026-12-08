@@ -150,6 +150,7 @@
           inherit (inputs) nixpkgs;
           inherit pkgs system;
           vakhtadPkg = config.packages.vakhtad;
+          vakhtaCliPkg = config.packages.vakhta-cli;
           vakhtaRelayPkg = config.packages.vakhta-relay;
           vakhtaTabnetPkg = config.packages.vakhta-tabnet-wasm;
           vakhtaModule = import ../modules/vakhta.nix;

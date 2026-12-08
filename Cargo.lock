@@ -2874,6 +2874,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "hmac 0.12.1",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

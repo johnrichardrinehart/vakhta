@@ -329,6 +329,18 @@ in
         default = null;
         description = "Optional package providing compiled tabnet.wasm, wasm_exec.js, and static browser UI assets.";
       };
+
+      cliPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Optional vakhta-cli package placed on the restricted PATH of approved in-tab sandbox shells.";
+      };
+
+      doorbellCodeFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime file containing a doorbell code required for public tabnet knock requests.";
+      };
     };
 
     clientPkiExportDir = lib.mkOption {
@@ -462,12 +474,39 @@ in
             ${pkgs.openssl}/bin/openssl rand -hex 24 > /run/vakhta/relay-invite.secret
           fi
           invite="$(tr -d '\r\n' < /run/vakhta/relay-invite.secret)"
+          mkdir -p /run/vakhta/tab-shells
+          chmod 0700 /run/vakhta/tab-shells
+          sandbox_path="${
+            lib.makeBinPath (
+              lib.optionals (cfg.relay.cliPackage != null) [ cfg.relay.cliPackage ]
+              ++ [
+                pkgs.bashInteractive
+                pkgs.coreutils
+                pkgs.jq
+                pkgs.gnugrep
+                pkgs.less
+                pkgs.gnused
+                pkgs.gawk
+              ]
+            )
+          }"
           args=(
             serve
             --listen "${cfg.relay.listenAddress}"
             --invite-secret "$invite"
             --control-plane-url "${if cfg.mtls.enable then "https" else "http"}://127.0.0.1:8443"
+            --shell-bin "${pkgs.bashInteractive}/bin/bash"
+            --shell-path "$sandbox_path"
+            --shell-work-root /run/vakhta/tab-shells
           )
+          ${lib.optionalString (cfg.relay.doorbellCodeFile != null) ''
+            if [ -r ${lib.escapeShellArg cfg.relay.doorbellCodeFile} ]; then
+              doorbell="$(tr -d '\r\n' < ${lib.escapeShellArg cfg.relay.doorbellCodeFile})"
+              if [ -n "$doorbell" ]; then
+                args+=(--doorbell-code "$doorbell")
+              fi
+            fi
+          ''}
           ${lib.optionalString (cfg.relay.tabnetPackage != null) ''
             args+=(--tabnet-dir ${lib.escapeShellArg (toString cfg.relay.tabnetPackage)})
           ''}

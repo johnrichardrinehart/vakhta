@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
@@ -20,6 +20,10 @@ use vakhta_client::{ClientConnectionConfig, VakhtaClient};
 use vakhta_core::identity::{SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::now_ms;
 
+use crate::shell::{
+    ShellClientMsg, ShellGrantCredentials, ShellSandboxConfig, TabShellManager, default_shell_cols,
+    default_shell_rows,
+};
 use crate::ws::{
     DEFAULT_MAX_FRAME_SIZE, WsError, WsMessage, WsRole, WsStream, compute_accept_key,
     connect_websocket, find_header_end,
@@ -201,6 +205,14 @@ pub struct RelayConfig {
     /// Optional upstream `vakhtad` mTLS connection config (using a strictly read-only guest cert)
     /// backing `/v1/tabnet/*` browser monitoring endpoints.
     pub control_plane: Option<ClientConnectionConfig>,
+    /// Optional doorbell code required on public `POST /v1/tabnet/knock` requests.
+    pub doorbell_code: Option<String>,
+    /// Optional shell binary launched inside approved in-VM tabnet sandboxes (for example `/bin/sh`).
+    pub shell_bin: Option<PathBuf>,
+    /// Restricted `PATH` exported inside approved in-VM tabnet sandboxes (containing `vakhta` + POSIX utils).
+    pub shell_path: Option<String>,
+    /// Ephemeral RAM directory root where per-tab sandbox homes and short-lived certs live.
+    pub shell_work_root: Option<PathBuf>,
 }
 
 impl RelayConfig {
@@ -222,6 +234,10 @@ impl RelayConfig {
             public_ws_base: None,
             tabnet_dir: None,
             control_plane: None,
+            doorbell_code: None,
+            shell_bin: None,
+            shell_path: None,
+            shell_work_root: None,
         }
     }
 
@@ -288,11 +304,45 @@ pub const TABNET_APP_JS: &str = include_str!("../../../tabnet/web/app.js");
 /// Built-in browser stylesheet served at `GET /tabnet/styles.css`.
 pub const TABNET_STYLES_CSS: &str = include_str!("../../../tabnet/web/styles.css");
 
+const KNOCK_RATE_LIMIT_MAX: usize = 10;
+const KNOCK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+struct KnockRateLimiter {
+    hits: Mutex<BTreeMap<String, VecDeque<Instant>>>,
+}
+
+impl KnockRateLimiter {
+    fn new() -> Self {
+        Self {
+            hits: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.hits.lock().expect("rate limiter poisoned");
+        let queue = guard.entry(ip.to_string()).or_default();
+        while queue
+            .front()
+            .is_some_and(|ts| now.duration_since(*ts) > KNOCK_RATE_LIMIT_WINDOW)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= KNOCK_RATE_LIMIT_MAX {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
 /// Bound blind WebSocket-to-UDP edge relay server.
 pub struct RelayServer {
     listener: TcpListener,
     config: Arc<RelayConfig>,
     upstream: Option<VakhtaClient>,
+    shell_manager: Option<Arc<TabShellManager>>,
+    rate_limiter: Arc<KnockRateLimiter>,
 }
 
 impl RelayServer {
@@ -306,11 +356,33 @@ impl RelayServer {
                 })?),
                 None => None,
             };
+        let shell_manager = config.control_plane.as_ref().map(|cp_cfg| {
+            let shell_bin = config
+                .shell_bin
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+            let shell_path = config.shell_path.clone().unwrap_or_else(|| {
+                std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".to_string())
+            });
+            let work_root = config
+                .shell_work_root
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("vakhta-tab-shells"));
+            Arc::new(TabShellManager::new(ShellSandboxConfig {
+                shell_bin,
+                shell_path,
+                work_root,
+                control_plane_url: cp_cfg.server.clone(),
+                tls_ca: cp_cfg.tls_ca.clone(),
+            }))
+        });
         let listener = TcpListener::bind(listen_addr).await?;
         Ok(Self {
             listener,
             config: Arc::new(config),
             upstream,
+            shell_manager,
+            rate_limiter: Arc::new(KnockRateLimiter::new()),
         })
     }
 
@@ -324,11 +396,13 @@ impl RelayServer {
     /// Run the accept loop until the listener fails or the task is aborted.
     pub async fn serve(self) -> Result<(), RelayError> {
         loop {
-            let (stream, _peer) = self.listener.accept().await?;
+            let (stream, peer) = self.listener.accept().await?;
             let cfg = Arc::clone(&self.config);
             let upstream = self.upstream.clone();
+            let shells = self.shell_manager.clone();
+            let limiter = Arc::clone(&self.rate_limiter);
             tokio::spawn(async move {
-                let _ = handle_connection(stream, cfg, upstream).await;
+                let _ = handle_connection(stream, peer, cfg, upstream, shells, limiter).await;
             });
         }
     }
@@ -457,8 +531,11 @@ async fn write_json_error(
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     config: Arc<RelayConfig>,
     upstream: Option<VakhtaClient>,
+    shell_manager: Option<Arc<TabShellManager>>,
+    rate_limiter: Arc<KnockRateLimiter>,
 ) -> Result<(), RelayError> {
     let req = read_http_request(&mut stream).await?;
     let (path, query) = match req.target.split_once('?') {
@@ -477,10 +554,12 @@ async fn handle_connection(
                     .as_ref()
                     .is_some_and(|dir| dir.join("tabnet.wasm").is_file()),
                 "control_plane_bridge": upstream.is_some(),
+                "sandbox_shell": shell_manager.is_some(),
+                "doorbell_required": config.doorbell_code.as_deref().is_some_and(|s| !s.is_empty()),
             }))?;
             write_http_response(&mut stream, 200, "OK", "application/json", &body).await
         }
-        ("GET", "/portal") | ("GET", "/") => {
+        ("GET", "/portal") | ("GET", "/") | ("GET", "/request") => {
             write_http_response(
                 &mut stream,
                 200,
@@ -495,6 +574,48 @@ async fn handle_connection(
         }
         ("POST", "/v1/guest/onboard") => handle_onboard(&mut stream, &req, &config).await,
         ("GET", "/ws/udp") => handle_ws_udp(stream, &req, query, config).await,
+        ("GET", "/ws/tabnet/shell") => {
+            handle_ws_tabnet_shell(stream, &req, query, upstream, shell_manager).await
+        }
+        ("GET", "/v1/tabnet/knock/config") => {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "doorbell_required": config.doorbell_code.as_deref().is_some_and(|s| !s.is_empty()),
+                "shell_enabled": shell_manager.is_some(),
+                "control_plane_bridge": upstream.is_some(),
+            }))?;
+            write_http_response(&mut stream, 200, "OK", "application/json", &body).await
+        }
+        ("POST", "/v1/tabnet/knock") => {
+            handle_tabnet_knock(
+                &mut stream,
+                peer,
+                &req,
+                &config,
+                upstream.as_ref(),
+                &rate_limiter,
+            )
+            .await
+        }
+        ("GET", p) if p.starts_with("/v1/tabnet/knock/") && p.ends_with("/events") => {
+            let id = p
+                .trim_start_matches("/v1/tabnet/knock/")
+                .trim_end_matches("/events");
+            handle_tabnet_knock_events(stream, id, query, &config, upstream.as_ref()).await
+        }
+        ("POST", p) if p.starts_with("/v1/tabnet/knock/") && p.ends_with("/disconnect") => {
+            let id = p
+                .trim_start_matches("/v1/tabnet/knock/")
+                .trim_end_matches("/disconnect");
+            handle_tabnet_knock_disconnect(
+                &mut stream,
+                id,
+                &req,
+                query,
+                upstream.as_ref(),
+                shell_manager.as_deref(),
+            )
+            .await
+        }
         ("GET", p) if p.starts_with("/v1/tabnet/") => {
             handle_tabnet_api_get(stream, &req, p, query, &config, upstream.as_ref()).await
         }
@@ -504,6 +625,537 @@ async fn handle_connection(
         }
         _ => write_json_error(&mut stream, 404, "Not Found", "route not found").await,
     }
+}
+
+fn client_ip_from_request(req: &ParsedHttpRequest, peer: SocketAddr) -> String {
+    if let Some(xff) = req.headers.get("x-forwarded-for") {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    peer.ip().to_string()
+}
+
+async fn handle_tabnet_knock(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    req: &ParsedHttpRequest,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+    rate_limiter: &KnockRateLimiter,
+) -> Result<(), RelayError> {
+    let client_ip = client_ip_from_request(req, peer);
+    if !rate_limiter.allow(&client_ip) {
+        return write_json_error(
+            stream,
+            429,
+            "Too Many Requests",
+            "rate limit exceeded for access requests; wait a minute before retrying",
+        )
+        .await;
+    }
+
+    let Some(client) = upstream else {
+        return write_json_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+
+    let mut payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &format!("invalid knock JSON: {err}"),
+            )
+            .await;
+        }
+    };
+
+    if let Some(expected_code) = config
+        .doorbell_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let provided = payload
+            .get("doorbell_code")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected_code.as_bytes()) {
+            return write_json_error(stream, 401, "Unauthorized", "invalid doorbell code").await;
+        }
+    }
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("doorbell_code");
+        obj.insert("client_ip".to_string(), serde_json::json!(client_ip));
+        if let Some(ua) = req.headers.get("user-agent") {
+            obj.insert("user_agent".to_string(), serde_json::json!(ua));
+        }
+    }
+
+    let resp = match client
+        .http()
+        .post(client.url("/v1/tab-requests"))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to submit knock to control plane: {err}"),
+            )
+            .await;
+        }
+    };
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let bytes = resp.bytes().await.unwrap_or_default();
+    write_http_response(stream, status, reason, "application/json", &bytes).await
+}
+
+fn mint_relay_ticket_for_tab_grant(
+    config: &RelayConfig,
+    req_obj: &serde_json::Value,
+) -> Option<String> {
+    let spiffe_str = req_obj.get("grant_spiffe_id")?.as_str()?;
+    let guest_id = SpiffeIdentity::parse(spiffe_str).ok()?;
+    let issued_at_ms = now_ms();
+    let expires_at_ms = req_obj
+        .get("grant_expires_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| issued_at_ms.saturating_add(config.default_ttl_secs * 1_000));
+    let scoped_session_id = req_obj
+        .get("granted_session_ids")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            if arr.len() == 1 {
+                arr[0].as_str().map(ToString::to_string)
+            } else {
+                None
+            }
+        });
+    let seq = TICKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ticket = RelayTicket {
+        ticket_id: format!("rly-tab-{seq:06}"),
+        guest_spiffe_id: guest_id,
+        issued_at_ms,
+        expires_at_ms,
+        max_bytes: config.default_max_bytes,
+        allowed_peers: config.allowed_peers.clone(),
+        scoped_session_id,
+    };
+    sign_ticket(&ticket, config.signing_secret.as_bytes()).ok()
+}
+
+async fn handle_tabnet_knock_events(
+    mut stream: TcpStream,
+    raw_id: &str,
+    query: Option<&str>,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+) -> Result<(), RelayError> {
+    let id = percent_decode(raw_id);
+    if id.is_empty() || id.contains('/') {
+        return write_json_error(&mut stream, 400, "Bad Request", "invalid request_id").await;
+    }
+    let Some(claim_secret) = query.and_then(|q| extract_query_param(q, "claim_secret")) else {
+        return write_json_error(&mut stream, 401, "Unauthorized", "missing claim_secret").await;
+    };
+    let Some(client) = upstream else {
+        return write_json_error(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+
+    let upstream_path = format!(
+        "/v1/tab-requests/{}/events?claim_secret={}",
+        percent_encode(&id),
+        percent_encode(&claim_secret)
+    );
+    let mut upstream_resp = match client
+        .http()
+        .get(client.url(&upstream_path))
+        .header("accept", "text/event-stream")
+        .header("x-tab-claim-secret", &claim_secret)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to open knock SSE stream: {err}"),
+            )
+            .await;
+        }
+    };
+    if !upstream_resp.status().is_success() {
+        let status = upstream_resp.status().as_u16();
+        let reason = upstream_resp.status().canonical_reason().unwrap_or("Error");
+        let body = upstream_resp.bytes().await.unwrap_or_default();
+        return write_http_response(&mut stream, status, reason, "application/json", &body).await;
+    }
+
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream; charset=utf-8\r\n\
+                Cache-Control: no-cache\r\n\
+                Connection: keep-alive\r\n\
+                Transfer-Encoding: chunked\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut pending = String::new();
+    while let Ok(Some(chunk)) = upstream_resp.chunk().await {
+        if chunk.is_empty() {
+            continue;
+        }
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = pending.find('\n') {
+            let line = pending[..pos].trim_end_matches('\r').to_string();
+            pending.drain(..=pos);
+            let out_line = if let Some(raw_json) = line.strip_prefix("data:") {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw_json.trim()) {
+                    if val["request"]["status"].as_str() == Some("approved")
+                        && !val["grant_token"].is_null()
+                    {
+                        if let Some(relay_ticket) =
+                            mint_relay_ticket_for_tab_grant(config, &val["request"])
+                        {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "relay_ticket".to_string(),
+                                    serde_json::Value::String(relay_ticket),
+                                );
+                            }
+                        }
+                    }
+                    format!(
+                        "data: {}\n",
+                        serde_json::to_string(&val).unwrap_or_default()
+                    )
+                } else {
+                    format!("{line}\n")
+                }
+            } else {
+                format!("{line}\n")
+            };
+            if write_http_chunk(&mut stream, out_line.as_bytes())
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+    Ok(())
+}
+
+async fn handle_tabnet_knock_disconnect(
+    stream: &mut TcpStream,
+    raw_id: &str,
+    req: &ParsedHttpRequest,
+    query: Option<&str>,
+    upstream: Option<&VakhtaClient>,
+    shell_manager: Option<&TabShellManager>,
+) -> Result<(), RelayError> {
+    let id = percent_decode(raw_id);
+    if id.is_empty() || id.contains('/') {
+        return write_json_error(stream, 400, "Bad Request", "invalid request_id").await;
+    }
+
+    let body_json: serde_json::Value =
+        serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+    let secret = req
+        .headers
+        .get("x-tab-claim-secret")
+        .or_else(|| req.headers.get("x-tab-grant-token"))
+        .cloned()
+        .or_else(|| query.and_then(|q| extract_query_param(q, "grant_token")))
+        .or_else(|| query.and_then(|q| extract_query_param(q, "claim_secret")))
+        .or_else(|| {
+            body_json
+                .get("grant_token")
+                .or_else(|| body_json.get("claim_secret"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string)
+        });
+    let Some(secret) = secret.filter(|s| !s.trim().is_empty()) else {
+        return write_json_error(
+            stream,
+            401,
+            "Unauthorized",
+            "missing grant_token or claim_secret",
+        )
+        .await;
+    };
+
+    if let Some(mgr) = shell_manager {
+        mgr.terminate_request(&id);
+    }
+    if let Some(client) = upstream {
+        let resp = client
+            .http()
+            .post(client.url(&format!("/v1/tab-requests/{}/revoke", percent_encode(&id))))
+            .header("x-tab-claim-secret", &secret)
+            .header("x-tab-grant-token", &secret)
+            .json(&serde_json::json!({ "reason": "disconnected by browser tab" }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            let status = r.status().as_u16();
+            let reason = r.status().canonical_reason().unwrap_or("OK");
+            let bytes = r.bytes().await.unwrap_or_default();
+            return write_http_response(stream, status, reason, "application/json", &bytes).await;
+        }
+    }
+
+    let body = serde_json::to_vec(&serde_json::json!({ "disconnected": true, "request_id": id }))?;
+    write_http_response(stream, 200, "OK", "application/json", &body).await
+}
+
+async fn handle_ws_tabnet_shell(
+    mut stream: TcpStream,
+    req: &ParsedHttpRequest,
+    query: Option<&str>,
+    upstream: Option<VakhtaClient>,
+    shell_manager: Option<Arc<TabShellManager>>,
+) -> Result<(), RelayError> {
+    let Some(client) = upstream else {
+        return write_json_error(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+    let Some(mgr) = shell_manager else {
+        return write_json_error(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "in-tab sandbox shell is not enabled on vakhta-relay",
+        )
+        .await;
+    };
+    let Some(request_id) = query.and_then(|q| extract_query_param(q, "request_id")) else {
+        return write_json_error(&mut stream, 400, "Bad Request", "missing request_id").await;
+    };
+    let Some(grant_token) = query.and_then(|q| extract_query_param(q, "grant_token")) else {
+        return write_json_error(&mut stream, 401, "Unauthorized", "missing grant_token").await;
+    };
+    let cols = query
+        .and_then(|q| extract_query_param(q, "cols"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or_else(default_shell_cols);
+    let rows = query
+        .and_then(|q| extract_query_param(q, "rows"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or_else(default_shell_rows);
+
+    // Fetch grant metadata + short-lived OpenBao mTLS cert from vakhtad.
+    let creds_resp = match client
+        .http()
+        .post(client.url(&format!(
+            "/v1/tab-requests/{}/credentials",
+            percent_encode(&request_id)
+        )))
+        .json(&serde_json::json!({ "grant_token": grant_token }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to verify tab shell grant: {err}"),
+            )
+            .await;
+        }
+    };
+    if !creds_resp.status().is_success() {
+        let status = creds_resp.status().as_u16();
+        let reason = creds_resp
+            .status()
+            .canonical_reason()
+            .unwrap_or("Forbidden");
+        let body = creds_resp.bytes().await.unwrap_or_default();
+        return write_http_response(&mut stream, status, reason, "application/json", &body).await;
+    }
+    let creds: ShellGrantCredentials = match creds_resp.json().await {
+        Ok(c) => c,
+        Err(err) => {
+            return write_json_error(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                &format!("invalid credentials response: {err}"),
+            )
+            .await;
+        }
+    };
+
+    let is_ws = req
+        .headers
+        .get("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let Some(ws_key) = req.headers.get("sec-websocket-key") else {
+        return write_json_error(
+            &mut stream,
+            400,
+            "Bad Request",
+            "missing Sec-WebSocket-Key header",
+        )
+        .await;
+    };
+    if !is_ws {
+        return write_json_error(
+            &mut stream,
+            400,
+            "Bad Request",
+            "expected Upgrade: websocket header",
+        )
+        .await;
+    }
+
+    let shell = match mgr.get_or_spawn(&creds, &grant_token, cols, rows, Some(client.clone())) {
+        Ok(s) => s,
+        Err(err) => {
+            return write_json_error(&mut stream, 500, "Internal Server Error", &err).await;
+        }
+    };
+
+    let accept = compute_accept_key(ws_key);
+    let upgrade_resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(upgrade_resp.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut ws = WsStream::from_tcp(
+        stream,
+        WsRole::Server,
+        DEFAULT_MAX_FRAME_SIZE,
+        req.trailing.clone(),
+    );
+
+    let (history, mut rx, conn_gen) = shell.subscribe();
+    if !history.is_empty() {
+        let _ = ws
+            .write_message(&WsMessage::Text(
+                String::from_utf8_lossy(&history).into_owned(),
+            ))
+            .await;
+    }
+
+    let mut explicit_close = false;
+    loop {
+        if shell.is_closed() || shell.current_conn_gen() != conn_gen {
+            break;
+        }
+        tokio::select! {
+            out = rx.recv() => {
+                match out {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if ws.write_message(&WsMessage::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ws_res = ws.read_message() => {
+                match ws_res {
+                    Ok(Some(WsMessage::Text(text))) => {
+                        if let Ok(msg) = serde_json::from_str::<ShellClientMsg>(&text) {
+                            match msg {
+                                ShellClientMsg::Input { data } => {
+                                    let _ = shell.write_input(data.as_bytes());
+                                }
+                                ShellClientMsg::Resize { cols, rows } => {
+                                    shell.resize(cols, rows);
+                                }
+                                ShellClientMsg::Ping => {
+                                    let _ = ws.write_message(&WsMessage::Pong(Vec::new())).await;
+                                }
+                            }
+                        } else {
+                            let _ = shell.write_input(text.as_bytes());
+                        }
+                    }
+                    Ok(Some(WsMessage::Binary(bytes))) => {
+                        let _ = shell.write_input(&bytes);
+                    }
+                    Ok(Some(WsMessage::Ping(p))) => {
+                        let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                    }
+                    Ok(Some(WsMessage::Pong(_))) => {}
+                    Ok(Some(WsMessage::Close(info))) => {
+                        if info.as_ref().is_some_and(|(code, _)| *code == 1000) {
+                            explicit_close = true;
+                        }
+                        let _ = ws.write_message(&WsMessage::Close(info)).await;
+                        break;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // Only tear down if no newer WebSocket connection took over this shell.
+    if shell.current_conn_gen() == conn_gen && !shell.is_closed() {
+        if explicit_close {
+            mgr.terminate_request(&shell.request_id);
+            let _ = client
+                .http()
+                .post(client.url(&format!(
+                    "/v1/tab-requests/{}/revoke",
+                    percent_encode(&shell.request_id)
+                )))
+                .header("x-tab-grant-token", &shell.grant_token)
+                .json(&serde_json::json!({ "reason": "explicit tab close" }))
+                .send()
+                .await;
+        } else {
+            mgr.schedule_grace_teardown(shell, conn_gen, Some(client));
+        }
+    }
+
+    Ok(())
 }
 
 async fn handle_tabnet_asset(

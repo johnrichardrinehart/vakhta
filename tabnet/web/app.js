@@ -15,18 +15,52 @@
     casCache: new Map(),
     ttlTimer: null,
     pollTimer: null,
+    knock: null,
+    knockSse: null,
+    knockTimer: null,
+    shellWs: null,
+    shellReconnectTimer: null,
+    shellExplicitClose: false,
+    ansiState: { bold: false, dim: false, color: "" },
   };
 
   const els = {
     connDot: document.getElementById("connDot"),
+    modeBadge: document.getElementById("modeBadge"),
     wasmBadge: document.getElementById("wasmBadge"),
     hudBar: document.getElementById("hudBar"),
+    viewSwitch: document.getElementById("viewSwitch"),
+    viewShellBtn: document.getElementById("viewShellBtn"),
+    viewSplitBtn: document.getElementById("viewSplitBtn"),
+    viewMonitorBtn: document.getElementById("viewMonitorBtn"),
     hudPrincipal: document.getElementById("hudPrincipal"),
     hudRelay: document.getElementById("hudRelay"),
     hudTtl: document.getElementById("hudTtl"),
     disconnectBtn: document.getElementById("disconnectBtn"),
 
     onboardView: document.getElementById("onboardView"),
+    knockCard: document.getElementById("knockCard"),
+    knockForm: document.getElementById("knockForm"),
+    knockNameInput: document.getElementById("knockNameInput"),
+    knockTtlSelect: document.getElementById("knockTtlSelect"),
+    knockReasonInput: document.getElementById("knockReasonInput"),
+    knockSessionsInput: document.getElementById("knockSessionsInput"),
+    doorbellWrap: document.getElementById("doorbellWrap"),
+    knockDoorbellInput: document.getElementById("knockDoorbellInput"),
+    presetReadOnlyBtn: document.getElementById("presetReadOnlyBtn"),
+    presetControlBtn: document.getElementById("presetControlBtn"),
+    permCheckboxes: document.getElementById("permCheckboxes"),
+    knockSubmitBtn: document.getElementById("knockSubmitBtn"),
+    knockError: document.getElementById("knockError"),
+
+    waitingCard: document.getElementById("waitingCard"),
+    waitingCountdown: document.getElementById("waitingCountdown"),
+    waitingSas: document.getElementById("waitingSas"),
+    waitingReqId: document.getElementById("waitingReqId"),
+    waitingApproveCmd: document.getElementById("waitingApproveCmd"),
+    cancelKnockBtn: document.getElementById("cancelKnockBtn"),
+    partialGrantBanner: document.getElementById("partialGrantBanner"),
+
     onboardWasmStatus: document.getElementById("onboardWasmStatus"),
     onboardForm: document.getElementById("onboardForm"),
     spiffeIdInput: document.getElementById("spiffeIdInput"),
@@ -36,6 +70,13 @@
     onboardError: document.getElementById("onboardError"),
 
     monitorView: document.getElementById("monitorView"),
+    workspacePanes: document.getElementById("workspacePanes"),
+    shellPane: document.getElementById("shellPane"),
+    shellConnBadge: document.getElementById("shellConnBadge"),
+    terminalScreen: document.getElementById("terminalScreen"),
+    terminalInputBar: document.getElementById("terminalInputBar"),
+    terminalCmdInput: document.getElementById("terminalCmdInput"),
+    terminalCtrlCBtn: document.getElementById("terminalCtrlCBtn"),
     refreshBtn: document.getElementById("refreshBtn"),
     sessionFilter: document.getElementById("sessionFilter"),
     sessionList: document.getElementById("sessionList"),
@@ -709,6 +750,265 @@
     }
   }
 
+  function setWorkspaceLayout(mode) {
+    els.workspacePanes.dataset.layout = mode;
+    els.viewShellBtn.classList.toggle("btn-primary", mode === "shell");
+    els.viewSplitBtn.classList.toggle("btn-primary", mode === "split");
+    els.viewMonitorBtn.classList.toggle("btn-primary", mode === "monitor");
+    if (mode !== "monitor") {
+      sendShellResize();
+    }
+  }
+
+  function appendTerminalAnsi(rawText) {
+    // Strip OSC sequences and handle basic clear screen (\x1b[2J) + SGR colors.
+    let cleaned = rawText.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+    if (cleaned.includes("\x1b[2J")) {
+      const idx = cleaned.lastIndexOf("\x1b[2J");
+      els.terminalScreen.innerHTML = "";
+      cleaned = cleaned.slice(idx + 4).replace(/^\x1b\[H/, "");
+    }
+    cleaned = cleaned.replace(/\r\n/g, "\n").replace(/\r/g, "");
+
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+    let lastIndex = 0;
+    let match;
+    const frag = document.createDocumentFragment();
+
+    const pushSegment = (text) => {
+      if (!text) return;
+      const cls = [];
+      if (state.ansiState.bold) cls.push("ansi-bold");
+      if (state.ansiState.dim) cls.push("ansi-dim");
+      if (state.ansiState.color) cls.push(state.ansiState.color);
+      if (cls.length === 0) {
+        frag.appendChild(document.createTextNode(text));
+      } else {
+        const span = document.createElement("span");
+        span.className = cls.join(" ");
+        span.textContent = text;
+        frag.appendChild(span);
+      }
+    };
+
+    while ((match = re.exec(cleaned)) !== null) {
+      pushSegment(cleaned.slice(lastIndex, match.index));
+      const params = match[1];
+      const cmd = match[2];
+      if (cmd === "m") {
+        const codes = (params || "0").split(";").map((s) => Number(s || 0));
+        for (const c of codes) {
+          if (c === 0) {
+            state.ansiState = { bold: false, dim: false, color: "" };
+          } else if (c === 1) {
+            state.ansiState.bold = true;
+          } else if (c === 2) {
+            state.ansiState.dim = true;
+          } else if (c === 22) {
+            state.ansiState.bold = false;
+            state.ansiState.dim = false;
+          } else if (c >= 31 && c <= 37) {
+            state.ansiState.color = `ansi-${c}`;
+          } else if (c >= 91 && c <= 97) {
+            state.ansiState.color = `ansi-${c - 60}`;
+          } else if (c === 39) {
+            state.ansiState.color = "";
+          }
+        }
+      }
+      lastIndex = re.lastIndex;
+    }
+    pushSegment(cleaned.slice(lastIndex));
+    els.terminalScreen.appendChild(frag);
+    els.terminalScreen.scrollTop = els.terminalScreen.scrollHeight;
+  }
+
+  function estimateTerminalDims() {
+    const rect = els.terminalScreen.getBoundingClientRect();
+    const cols = Math.max(
+      40,
+      Math.min(240, Math.floor((rect.width - 24) / 7.6) || 100),
+    );
+    const rows = Math.max(
+      12,
+      Math.min(80, Math.floor((rect.height - 20) / 18) || 30),
+    );
+    return { cols, rows };
+  }
+
+  function sendShellInput(data) {
+    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    state.shellWs.send(JSON.stringify({ type: "input", data }));
+  }
+
+  function sendShellResize() {
+    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    const { cols, rows } = estimateTerminalDims();
+    state.shellWs.send(JSON.stringify({ type: "resize", cols, rows }));
+  }
+
+  function closeShellWs(explicit) {
+    state.shellExplicitClose = Boolean(explicit);
+    if (state.shellReconnectTimer) {
+      clearTimeout(state.shellReconnectTimer);
+      state.shellReconnectTimer = null;
+    }
+    if (state.shellWs) {
+      try {
+        state.shellWs.close(
+          explicit ? 1000 : 1001,
+          explicit ? "user disconnect" : "closing",
+        );
+      } catch (_) {}
+      state.shellWs = null;
+    }
+  }
+
+  function connectTabShell(requestId, grantToken, graceSecs) {
+    if (!requestId || !grantToken) return;
+    closeShellWs(false);
+    state.shellExplicitClose = false;
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const { cols, rows } = estimateTerminalDims();
+    const url =
+      `${proto}//${location.host}/ws/tabnet/shell` +
+      `?request_id=${encodeURIComponent(requestId)}` +
+      `&grant_token=${encodeURIComponent(grantToken)}` +
+      `&cols=${cols}&rows=${rows}`;
+
+    els.shellConnBadge.className = "pill pill-live";
+    els.shellConnBadge.textContent = "connecting…";
+
+    const ws = new WebSocket(url);
+    state.shellWs = ws;
+
+    ws.addEventListener("open", () => {
+      els.shellConnBadge.className = "pill pill-green";
+      els.shellConnBadge.textContent = "shell live";
+      sendShellResize();
+    });
+
+    ws.addEventListener("message", (ev) => {
+      if (typeof ev.data === "string") {
+        appendTerminalAnsi(ev.data);
+      }
+    });
+
+    ws.addEventListener("close", (ev) => {
+      if (state.shellWs !== ws) return;
+      state.shellWs = null;
+      if (state.shellExplicitClose || !state.knock || !state.knock.grantToken) {
+        els.shellConnBadge.className = "pill pill-muted";
+        els.shellConnBadge.textContent = "closed";
+        return;
+      }
+      if (state.knock.expiresAtMs && Date.now() >= state.knock.expiresAtMs) {
+        els.shellConnBadge.className = "pill pill-danger";
+        els.shellConnBadge.textContent = "expired";
+        return;
+      }
+      els.shellConnBadge.className = "pill pill-amber";
+      els.shellConnBadge.textContent = `reconnecting (${graceSecs || 30}s grace)…`;
+      state.shellReconnectTimer = setTimeout(() => {
+        if (
+          state.knock &&
+          state.knock.grantToken &&
+          !state.shellExplicitClose
+        ) {
+          connectTabShell(
+            state.knock.requestId,
+            state.knock.grantToken,
+            graceSecs,
+          );
+        }
+      }, 2000);
+    });
+  }
+
+  function sendKnockDisconnectBeacon() {
+    if (!state.knock || !state.knock.requestId) return;
+    const secret = state.knock.grantToken || state.knock.claimSecret;
+    if (!secret) return;
+    const url = `/v1/tabnet/knock/${encodeURIComponent(state.knock.requestId)}/disconnect?grant_token=${encodeURIComponent(secret)}`;
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(url, JSON.stringify({ grant_token: secret }));
+    } else {
+      fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+    }
+  }
+
+  function closeKnockWaiting() {
+    if (state.knockSse) {
+      state.knockSse.close();
+      state.knockSse = null;
+    }
+    if (state.knockTimer) {
+      clearInterval(state.knockTimer);
+      state.knockTimer = null;
+    }
+  }
+
+  function enterApprovedKnockSession(reqView, grantToken, relayTicket) {
+    closeKnockWaiting();
+    state.knock = {
+      requestId: reqView.request_id,
+      claimSecret: state.knock ? state.knock.claimSecret : null,
+      grantToken,
+      expiresAtMs: reqView.grant_expires_at_ms || 0,
+      graceSecs: reqView.reconnect_grace_secs || 30,
+    };
+
+    const hasControl = (reqView.granted_permissions || []).some((p) =>
+      [
+        "session:steer",
+        "session:attach_pty",
+        "session:create",
+        "session:migrate",
+        "session:terminate",
+      ].includes(p),
+    );
+    els.modeBadge.textContent = hasControl ? "VIEW + CONTROL" : "READ-ONLY";
+    els.modeBadge.className = hasControl ? "pill pill-amber" : "pill";
+
+    if (reqView.partial_grant_warning) {
+      els.partialGrantBanner.hidden = false;
+      els.partialGrantBanner.textContent = `⚠ ${reqView.partial_grant_warning}`;
+    } else {
+      els.partialGrantBanner.hidden = true;
+    }
+
+    els.waitingCard.hidden = true;
+    els.knockCard.hidden = false;
+    els.shellPane.hidden = false;
+    els.viewSwitch.hidden = false;
+    els.terminalScreen.innerHTML = "";
+    state.ansiState = { bold: false, dim: false, color: "" };
+    setWorkspaceLayout(window.innerWidth < 960 ? "shell" : "split");
+
+    const preferredSession =
+      Array.isArray(reqView.granted_session_ids) &&
+      reqView.granted_session_ids.length === 1
+        ? reqView.granted_session_ids[0]
+        : null;
+    if (relayTicket) {
+      enterMonitor(relayTicket, preferredSession);
+    } else {
+      els.onboardView.hidden = true;
+      els.monitorView.hidden = false;
+      els.hudBar.hidden = false;
+      els.hudPrincipal.textContent =
+        reqView.grant_spiffe_id || reqView.request_id;
+    }
+
+    connectTabShell(
+      reqView.request_id,
+      grantToken,
+      reqView.reconnect_grace_secs || 30,
+    );
+    els.terminalScreen.focus();
+  }
+
   function enterMonitor(rawTicket, preferredSessionId) {
     state.ticket = rawTicket;
     state.ticketInfo = parseTicketPayload(rawTicket);
@@ -732,6 +1032,14 @@
     els.hudPrincipal.textContent = formatSpiffe(
       state.ticketInfo.guest_spiffe_id,
     );
+    if (!state.knock) {
+      els.shellPane.hidden = true;
+      els.viewSwitch.hidden = true;
+      els.workspacePanes.dataset.layout = "monitor";
+      els.partialGrantBanner.hidden = true;
+      els.modeBadge.textContent = "READ-ONLY";
+      els.modeBadge.className = "pill";
+    }
 
     if (preferredSessionId) {
       state.activeSessionId = null;
@@ -750,6 +1058,9 @@
   }
 
   function disconnectSession(reasonText) {
+    closeKnockWaiting();
+    closeShellWs(true);
+    sendKnockDisconnectBeacon();
     closeEventSource();
     if (state.relayHandle) {
       try {
@@ -773,21 +1084,35 @@
 
     state.ticket = null;
     state.ticketInfo = null;
+    state.knock = null;
     state.activeSessionId = null;
     state.sessions = [];
     state.casCache.clear();
     state.seenSeqs.clear();
+    state.liveCards.clear();
 
     els.monitorView.hidden = true;
     els.hudBar.hidden = true;
+    els.shellPane.hidden = true;
+    els.viewSwitch.hidden = true;
+    els.partialGrantBanner.hidden = true;
+    els.waitingCard.hidden = true;
+    els.knockCard.hidden = false;
     els.onboardView.hidden = false;
     els.connDot.className = "brand-dot";
-    if (reasonText) showOnboardError(reasonText);
+    els.modeBadge.textContent = "READ-ONLY";
+    els.modeBadge.className = "pill";
+    if (reasonText) showKnockError(reasonText);
   }
 
   function showOnboardError(msg) {
     els.onboardError.hidden = false;
     els.onboardError.textContent = msg;
+  }
+
+  function showKnockError(msg) {
+    els.knockError.hidden = false;
+    els.knockError.textContent = msg;
   }
 
   function escapeHtml(str) {
@@ -797,6 +1122,218 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  function setSelectedPermissions(perms) {
+    const allowed = new Set(perms);
+    for (const cb of els.permCheckboxes.querySelectorAll(
+      'input[type="checkbox"]',
+    )) {
+      cb.checked = allowed.has(cb.value);
+    }
+  }
+
+  els.presetReadOnlyBtn.addEventListener("click", () => {
+    setSelectedPermissions([
+      "session:list",
+      "session:read_metadata",
+      "session:read_transcript",
+      "runner:view",
+      "search:read",
+    ]);
+  });
+
+  els.presetControlBtn.addEventListener("click", () => {
+    setSelectedPermissions([
+      "session:list",
+      "session:read_metadata",
+      "session:read_transcript",
+      "runner:view",
+      "search:read",
+      "session:steer",
+      "session:attach_pty",
+      "session:create",
+      "session:migrate",
+      "session:override",
+    ]);
+  });
+
+  els.knockForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    els.knockError.hidden = true;
+    const requester_name = els.knockNameInput.value.trim();
+    const reason = els.knockReasonInput.value.trim();
+    const requested_ttl_secs = Number(els.knockTtlSelect.value || 900);
+    const rawSessions = els.knockSessionsInput.value.trim();
+    const requested_session_ids = rawSessions
+      ? rawSessions
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+    const requested_permissions = Array.from(
+      els.permCheckboxes.querySelectorAll('input[type="checkbox"]:checked'),
+    ).map((cb) => cb.value);
+    const doorbell_code = els.knockDoorbellInput.value.trim() || undefined;
+
+    els.knockSubmitBtn.disabled = true;
+    try {
+      const resp = await fetch("/v1/tabnet/knock", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          requester_name,
+          reason,
+          requested_ttl_secs,
+          requested_session_ids,
+          requested_permissions,
+          doorbell_code,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showKnockError(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      const reqView = data.request;
+      const claimSecret = data.claim_secret;
+      state.knock = {
+        requestId: reqView.request_id,
+        claimSecret,
+        grantToken: null,
+        expiresAtMs: reqView.expires_at_ms,
+        graceSecs: reqView.reconnect_grace_secs || 30,
+      };
+
+      els.knockCard.hidden = true;
+      els.waitingCard.hidden = false;
+      els.waitingSas.textContent = reqView.sas_code;
+      els.waitingReqId.textContent = reqView.request_id;
+      els.waitingApproveCmd.textContent = `vakhta tab-requests approve ${reqView.request_id}`;
+
+      const updateWaitTimer = () => {
+        const rem = Math.max(
+          0,
+          Math.floor((reqView.expires_at_ms - Date.now()) / 1000),
+        );
+        els.waitingCountdown.textContent =
+          rem > 0
+            ? `Expires in ${Math.floor(rem / 60)}m ${String(rem % 60).padStart(2, "0")}s`
+            : "Expired";
+      };
+      updateWaitTimer();
+      state.knockTimer = setInterval(updateWaitTimer, 1000);
+
+      const sseUrl = `/v1/tabnet/knock/${encodeURIComponent(reqView.request_id)}/events?claim_secret=${encodeURIComponent(claimSecret)}`;
+      const es = new EventSource(sseUrl);
+      state.knockSse = es;
+      es.addEventListener("tab_status", (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          const view = payload.request;
+          if (!view) return;
+          if (view.status === "approved" && payload.grant_token) {
+            enterApprovedKnockSession(
+              view,
+              payload.grant_token,
+              payload.relay_ticket || null,
+            );
+          } else if (
+            view.status === "denied" ||
+            view.status === "expired" ||
+            view.status === "revoked"
+          ) {
+            closeKnockWaiting();
+            state.knock = null;
+            els.waitingCard.hidden = true;
+            els.knockCard.hidden = false;
+            const detail = view.denied_reason ? `: ${view.denied_reason}` : "";
+            showKnockError(
+              `Request ${view.request_id} ${view.status}${detail}.`,
+            );
+          }
+        } catch (_) {}
+      });
+    } catch (err) {
+      showKnockError(`Access request failed: ${err.message}`);
+    } finally {
+      els.knockSubmitBtn.disabled = false;
+    }
+  });
+
+  els.cancelKnockBtn.addEventListener("click", () => {
+    disconnectSession("Cancelled pending access request.");
+  });
+
+  els.viewShellBtn.addEventListener("click", () => setWorkspaceLayout("shell"));
+  els.viewSplitBtn.addEventListener("click", () => setWorkspaceLayout("split"));
+  els.viewMonitorBtn.addEventListener("click", () =>
+    setWorkspaceLayout("monitor"),
+  );
+
+  els.terminalScreen.addEventListener("keydown", (ev) => {
+    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "v") return;
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.key.toLowerCase() === "c" &&
+      window.getSelection().toString()
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    if (ev.ctrlKey && ev.key.length === 1) {
+      const code = ev.key.toUpperCase().charCodeAt(0) - 64;
+      if (code >= 1 && code <= 26) {
+        sendShellInput(String.fromCharCode(code));
+        return;
+      }
+    }
+    const special = {
+      Enter: "\r",
+      Backspace: "\x7f",
+      Tab: "\t",
+      Escape: "\x1b",
+      ArrowUp: "\x1b[A",
+      ArrowDown: "\x1b[B",
+      ArrowRight: "\x1b[C",
+      ArrowLeft: "\x1b[D",
+      Home: "\x1b[H",
+      End: "\x1b[F",
+      Delete: "\x1b[3~",
+    };
+    if (special[ev.key]) {
+      sendShellInput(special[ev.key]);
+    } else if (ev.key.length === 1) {
+      sendShellInput(ev.key);
+    }
+  });
+
+  els.terminalScreen.addEventListener("paste", (ev) => {
+    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    const text = (ev.clipboardData || window.clipboardData).getData("text");
+    if (text) {
+      ev.preventDefault();
+      sendShellInput(text);
+    }
+  });
+
+  els.terminalInputBar.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const cmd = els.terminalCmdInput.value;
+    els.terminalCmdInput.value = "";
+    sendShellInput(`${cmd}\r`);
+  });
+
+  els.terminalCtrlCBtn.addEventListener("click", () => sendShellInput("\x03"));
+
+  for (const btn of document.querySelectorAll("[data-shell-cmd]")) {
+    btn.addEventListener("click", () => {
+      const cmd = btn.getAttribute("data-shell-cmd");
+      if (cmd) sendShellInput(`${cmd}\r`);
+    });
+  }
+
+  window.addEventListener("resize", () => sendShellResize());
 
   els.onboardForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -865,6 +1402,9 @@
 
   // Always disconnect ephemeral peer cleanly when the browser tab closes.
   window.addEventListener("pagehide", () => {
+    closeKnockWaiting();
+    closeShellWs(true);
+    sendKnockDisconnectBeacon();
     closeEventSource();
     if (state.relayHandle) {
       try {
@@ -881,10 +1421,19 @@
   async function boot() {
     await initWasm();
 
+    try {
+      const cfgResp = await fetch("/v1/tabnet/knock/config");
+      if (cfgResp.ok) {
+        const cfg = await cfgResp.json();
+        els.doorbellWrap.hidden = !cfg.doorbell_required;
+      }
+    } catch (_) {}
+
     // Check for one-click ephemeral watch URL fragment: #ticket=<signed>
     const querySession = new URLSearchParams(location.search).get("session");
     if (querySession) {
       els.scopeSessionInput.value = querySession;
+      els.knockSessionsInput.value = querySession;
     }
     const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
     const hashTicket = hashParams.get("ticket");

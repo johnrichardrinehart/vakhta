@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>vakhta tabnet — Ephemeral Session Monitor</title>
+    <title>vakhta tabnet — Ephemeral Session Monitor &amp; Shell</title>
     <link rel="stylesheet" href="/tabnet/styles.css" />
   </head>
   <body>
@@ -15,6 +15,21 @@
         <span class="pill pill-muted" id="wasmBadge">WASM loading…</span>
       </div>
       <div class="hud" id="hudBar" hidden>
+        <div class="view-switch" id="viewSwitch" hidden>
+          <button id="viewShellBtn" class="btn btn-sm" type="button">
+            Shell
+          </button>
+          <button
+            id="viewSplitBtn"
+            class="btn btn-sm btn-primary"
+            type="button"
+          >
+            Split
+          </button>
+          <button id="viewMonitorBtn" class="btn btn-sm" type="button">
+            Monitor
+          </button>
+        </div>
         <span
           class="hud-item"
           id="hudPrincipal"
@@ -28,7 +43,7 @@
         <span
           class="hud-item"
           id="hudTtl"
-          title="Time remaining before ephemeral ticket expires"
+          title="Time remaining before ephemeral grant expires"
         ></span>
         <button id="disconnectBtn" class="btn btn-danger" type="button">
           Disconnect &amp; Wipe
@@ -37,72 +52,220 @@
     </header>
 
     <main id="onboardView" class="onboard-wrap">
-      <section class="card">
-        <h1>Ephemeral Browser Monitor (tabnet)</h1>
+      <section class="card" id="knockCard">
+        <h1>Request Ephemeral Access (tabnet)</h1>
         <p class="muted">
-          Join as a short-lived read-only guest peer inside this browser tab.
-          Closing the tab immediately disconnects the blind WebSocket-to-UDP
-          relay and wipes in-memory credentials.
+          Submit an access request to launch an approval-gated, sandboxed in-tab
+          shell with
+          <code>vakhta</code> on <code>PATH</code> alongside live session
+          streaming. Defaults to read-only on sessions the approver controls; an
+          approver can grant up to what their policy allows.
         </p>
-        <div class="info-grid">
-          <div>
-            <span class="label">WASM Transport</span>
-            <div id="onboardWasmStatus">Initializing Go WebAssembly codec…</div>
-          </div>
-          <div>
-            <span class="label">Access Boundary</span>
-            <div>
-              Read-only sessions, live SSE stream, full CAS turn output; step-up
-              required for mutations.
-            </div>
-          </div>
-        </div>
-        <form id="onboardForm" class="form">
-          <label>
-            Guest SPIFFE ID
-            <input
-              id="spiffeIdInput"
-              value="spiffe://vakhta.internal/guest/browser-1"
-              required
-            />
-          </label>
-          <label>
-            Invite Secret
-            <input
-              id="inviteSecretInput"
-              type="password"
-              placeholder="paste ephemeral invite secret"
-              required
-            />
-          </label>
+
+        <form id="knockForm" class="form">
           <div class="row-2">
             <label>
-              Optional Session Scope
+              Your Name
               <input
-                id="scopeSessionInput"
-                placeholder="leave blank for all sessions"
+                id="knockNameInput"
+                placeholder="e.g. John (phone)"
+                required
+                maxlength="80"
               />
             </label>
             <label>
-              TTL (seconds, max 900)
+              Requested Lifetime
+              <select id="knockTtlSelect">
+                <option value="300">5 minutes</option>
+                <option value="900" selected>15 minutes</option>
+                <option value="1800">30 minutes</option>
+                <option value="3600">60 minutes</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            Reason / Context (shown to approver)
+            <input
+              id="knockReasonInput"
+              placeholder="e.g. Inspect uz801-0 runs from mobile"
+              maxlength="400"
+            />
+          </label>
+
+          <div class="row-2">
+            <label>
+              Session Scope (optional)
               <input
-                id="ttlInput"
-                type="number"
-                min="30"
-                max="900"
-                value="600"
+                id="knockSessionsInput"
+                placeholder="blank = all approver sessions (comma-separated IDs)"
+              />
+            </label>
+            <label id="doorbellWrap" hidden>
+              Doorbell Code
+              <input
+                id="knockDoorbellInput"
+                type="password"
+                placeholder="operator doorbell code"
               />
             </label>
           </div>
+
+          <fieldset class="perm-fieldset">
+            <legend>Requested Privileges</legend>
+            <div class="preset-row">
+              <button type="button" class="btn btn-sm" id="presetReadOnlyBtn">
+                Read-Only (Default)
+              </button>
+              <button type="button" class="btn btn-sm" id="presetControlBtn">
+                View + Control All
+              </button>
+            </div>
+            <div class="perm-grid" id="permCheckboxes">
+              <label class="perm-item"
+                ><input type="checkbox" value="session:list" checked />
+                <code>session:list</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:read_metadata" checked />
+                <code>session:read_metadata</code></label
+              >
+              <label class="perm-item"
+                ><input
+                  type="checkbox"
+                  value="session:read_transcript"
+                  checked
+                />
+                <code>session:read_transcript</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="runner:view" checked />
+                <code>runner:view</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="search:read" checked />
+                <code>search:read</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:steer" />
+                <code>session:steer</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:attach_pty" />
+                <code>session:attach_pty</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:create" />
+                <code>session:create</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:migrate" />
+                <code>session:migrate</code> (pin/unpin)</label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:override" />
+                <code>session:override</code></label
+              >
+              <label class="perm-item"
+                ><input type="checkbox" value="session:terminate" />
+                <code>session:terminate</code> (rm)</label
+              >
+            </div>
+          </fieldset>
+
           <div class="actions">
-            <button id="onboardBtn" class="btn btn-primary" type="submit">
-              Start Ephemeral Monitor
+            <button id="knockSubmitBtn" class="btn btn-primary" type="submit">
+              Request Approval
             </button>
           </div>
-          <div id="onboardError" class="error-banner" hidden></div>
+          <div id="knockError" class="error-banner" hidden></div>
         </form>
+
+        <details class="invite-details">
+          <summary>Or join directly with an invite secret / watch-url</summary>
+          <div class="info-grid">
+            <div>
+              <span class="label">WASM Transport</span>
+              <div id="onboardWasmStatus">
+                Initializing Go WebAssembly codec…
+              </div>
+            </div>
+            <div>
+              <span class="label">Access Boundary</span>
+              <div>
+                Read-only sessions, live SSE stream, full CAS turn output;
+                step-up required for mutations.
+              </div>
+            </div>
+          </div>
+          <form id="onboardForm" class="form">
+            <label>
+              Guest SPIFFE ID
+              <input
+                id="spiffeIdInput"
+                value="spiffe://vakhta.internal/guest/browser-1"
+                required
+              />
+            </label>
+            <label>
+              Invite Secret
+              <input
+                id="inviteSecretInput"
+                type="password"
+                placeholder="paste ephemeral invite secret"
+                required
+              />
+            </label>
+            <div class="row-2">
+              <label>
+                Optional Session Scope
+                <input
+                  id="scopeSessionInput"
+                  placeholder="leave blank for all sessions"
+                />
+              </label>
+              <label>
+                TTL (seconds, max 900)
+                <input
+                  id="ttlInput"
+                  type="number"
+                  min="30"
+                  max="900"
+                  value="600"
+                />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="onboardBtn" class="btn btn-primary" type="submit">
+                Start Ephemeral Monitor
+              </button>
+            </div>
+            <div id="onboardError" class="error-banner" hidden></div>
+          </form>
+        </details>
+      </section>
+
+      <section class="card waiting-card" id="waitingCard" hidden>
+        <div class="waiting-header">
+          <span class="pill pill-amber">AWAITING APPROVAL</span>
+          <span class="muted" id="waitingCountdown">Expires in 5m 00s</span>
+        </div>
+        <h2>Verify SAS Code with Approver</h2>
+        <div class="sas-display" id="waitingSas">---</div>
+        <p class="muted small">
+          Request <code id="waitingReqId">tab-000000</code> has been pushed to
+          approvers. Confirm the SAS code above matches, then authorize with:
+        </p>
+        <pre class="code-box" id="waitingApproveCmd"></pre>
+        <div class="actions">
+          <button id="cancelKnockBtn" class="btn btn-danger" type="button">
+            Cancel Request
+          </button>
+        </div>
       </section>
     </main>
+
+    <div id="partialGrantBanner" class="warning-banner" hidden></div>
 
     <main id="monitorView" class="monitor-grid" hidden>
       <aside class="sidebar">
@@ -126,78 +289,140 @@
         </div>
       </aside>
 
-      <section class="viewer">
-        <div class="viewer-header" id="viewerHeader">
-          <div>
+      <section class="workspace-panes" id="workspacePanes">
+        <section class="shell-pane" id="shellPane" hidden>
+          <div class="shell-header">
             <div class="viewer-title-row">
-              <h2 id="activeSessionId">Select a session</h2>
-              <span id="activeSessionStatus" class="pill" hidden></span>
-              <span id="activeSessionHost" class="pill pill-cyan" hidden></span>
-              <span id="activeSessionPinned" class="pill pill-accent" hidden
-                >pinned</span
+              <h2>Sandbox Shell (<code>vakhta</code> on <code>PATH</code>)</h2>
+              <span class="pill pill-live" id="shellConnBadge"
+                >connecting…</span
               >
-              <span
-                id="activeSessionEpoch"
-                class="pill pill-muted"
-                hidden
-              ></span>
             </div>
-            <div id="activeSessionMeta" class="muted small"></div>
+            <div class="shell-quick-cmds">
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-shell-cmd="vakhta sessions"
+              >
+                sessions
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-shell-cmd="vakhta runners"
+              >
+                runners
+              </button>
+              <button type="button" class="btn btn-sm" data-shell-cmd="clear">
+                clear
+              </button>
+            </div>
           </div>
-          <div class="viewer-controls">
-            <label class="checkbox-label">
-              <input id="autoScrollToggle" type="checkbox" checked />
-              Auto-scroll
-            </label>
-            <button id="stepupToggleBtn" class="btn btn-sm" type="button">
-              Step-Up Auth
-            </button>
-          </div>
-        </div>
-
-        <div id="stepupDrawer" class="drawer" hidden>
-          <div class="drawer-row">
-            <strong>Request Human-Verified Step-Up Token</strong>
-            <span class="muted small"
-              >Read-only guests must obtain approval from an owned device before
-              mutating a session.</span
-            >
-          </div>
-          <div class="drawer-controls">
-            <select id="stepupAction">
-              <option value="steer_session">steer_session</option>
-              <option value="read_deep_archive">read_deep_archive</option>
-              <option value="resolve_approval">resolve_approval</option>
-            </select>
+          <div
+            id="terminalScreen"
+            class="terminal-screen"
+            tabindex="0"
+            aria-label="Interactive vakhta sandbox shell"
+          ></div>
+          <form id="terminalInputBar" class="terminal-input-bar">
+            <input
+              id="terminalCmdInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Type command (or click terminal above for raw keystrokes, Ctrl-C, etc.)…"
+            />
+            <button type="submit" class="btn btn-sm btn-primary">Send</button>
             <button
-              id="requestStepupBtn"
-              class="btn btn-sm btn-primary"
               type="button"
+              id="terminalCtrlCBtn"
+              class="btn btn-sm btn-danger"
+              title="Send Ctrl-C (SIGINT)"
             >
-              Create Challenge
+              ^C
             </button>
-          </div>
-          <pre id="stepupOutput" class="code-box" hidden></pre>
-        </div>
+          </form>
+        </section>
 
-        <div id="streamLog" class="stream-log">
-          <div class="empty-state">
-            Select a session on the left to stream live deltas and full CAS turn
-            output.
+        <section class="viewer" id="viewerPane">
+          <div class="viewer-header" id="viewerHeader">
+            <div>
+              <div class="viewer-title-row">
+                <h2 id="activeSessionId">Select a session</h2>
+                <span id="activeSessionStatus" class="pill" hidden></span>
+                <span
+                  id="activeSessionHost"
+                  class="pill pill-cyan"
+                  hidden
+                ></span>
+                <span id="activeSessionPinned" class="pill pill-accent" hidden
+                  >pinned</span
+                >
+                <span
+                  id="activeSessionEpoch"
+                  class="pill pill-muted"
+                  hidden
+                ></span>
+              </div>
+              <div id="activeSessionMeta" class="muted small"></div>
+            </div>
+            <div class="viewer-controls">
+              <label class="checkbox-label">
+                <input id="autoScrollToggle" type="checkbox" checked />
+                Auto-scroll
+              </label>
+              <button id="stepupToggleBtn" class="btn btn-sm" type="button">
+                Step-Up Auth
+              </button>
+            </div>
           </div>
-        </div>
 
-        <footer class="transport-footer">
-          <span
-            ><strong>Blind WS-to-UDP:</strong>
-            <span id="footerWsState">idle</span></span
-          >
-          <span><strong>Quota:</strong> <span id="footerQuota">0 B</span></span>
-          <span
-            ><strong>Stream:</strong>
-            <span id="footerSseState">disconnected</span></span
-          >
-        </footer>
+          <div id="stepupDrawer" class="drawer" hidden>
+            <div class="drawer-row">
+              <strong>Request Human-Verified Step-Up Token</strong>
+              <span class="muted small"
+                >Read-only guests must obtain approval from an owned device
+                before mutating a session.</span
+              >
+            </div>
+            <div class="drawer-controls">
+              <select id="stepupAction">
+                <option value="steer_session">steer_session</option>
+                <option value="read_deep_archive">read_deep_archive</option>
+                <option value="resolve_approval">resolve_approval</option>
+              </select>
+              <button
+                id="requestStepupBtn"
+                class="btn btn-sm btn-primary"
+                type="button"
+              >
+                Create Challenge
+              </button>
+            </div>
+            <pre id="stepupOutput" class="code-box" hidden></pre>
+          </div>
+
+          <div id="streamLog" class="stream-log">
+            <div class="empty-state">
+              Select a session on the left to stream live deltas and full CAS
+              turn output.
+            </div>
+          </div>
+
+          <footer class="transport-footer">
+            <span
+              ><strong>Blind WS-to-UDP:</strong>
+              <span id="footerWsState">idle</span></span
+            >
+            <span
+              ><strong>Quota:</strong> <span id="footerQuota">0 B</span></span
+            >
+            <span
+              ><strong>Stream:</strong>
+              <span id="footerSseState">disconnected</span></span
+            >
+          </footer>
+        </section>
       </section>
     </main>
 

@@ -3,6 +3,7 @@
   pkgs,
   system,
   vakhtadPkg,
+  vakhtaCliPkg,
   vakhtaRelayPkg,
   vakhtaTabnetPkg,
   vakhtaModule,
@@ -38,6 +39,7 @@ let
             package = vakhtadPkg;
             relayPackage = vakhtaRelayPkg;
             relay.tabnetPackage = vakhtaTabnetPkg;
+            relay.cliPackage = vakhtaCliPkg;
             bindAddress = "0.0.0.0:8443";
             # NixOS qemu-vm.nix mounts host $SHARED_DIR via virtiofs at /tmp/shared.
             clientPkiExportDir = "/tmp/shared";
