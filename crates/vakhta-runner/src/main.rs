@@ -1,6 +1,7 @@
 mod llm_shim;
 mod pty;
 mod stream;
+mod worker;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -28,6 +29,7 @@ use crate::pty::PtyManager;
 use crate::stream::{
     NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,
 };
+use crate::worker::SessionWorkerPool;
 
 const MAX_SUMMARY_CHARS: usize = 240;
 
@@ -116,6 +118,14 @@ struct RunnerCli {
         conflicts_with = "no_llm_proxy"
     )]
     require_llm_proxy: bool,
+
+    /// Idle timeout in seconds before a persistent per-session psi worker is reaped (0 disables eviction).
+    #[arg(long, env = "VAKHTA_WORKER_IDLE_TTL_SECS", default_value_t = 600)]
+    worker_idle_ttl_secs: u64,
+
+    /// Spawn a fresh one-shot psi process per turn instead of keeping a persistent worker per session.
+    #[arg(long, env = "VAKHTA_ONESHOT_PSI")]
+    oneshot_psi: bool,
 }
 
 #[derive(Clone)]
@@ -130,6 +140,8 @@ struct RunnerConfig {
     capabilities: Vec<String>,
     llm_shim: Option<Arc<LlmLoopbackShim>>,
     pty_manager: Arc<PtyManager>,
+    worker_pool: SessionWorkerPool,
+    oneshot_psi: bool,
 }
 
 struct ActiveSessionGuard {
@@ -513,8 +525,13 @@ async fn handle_steer(
     tokio::fs::create_dir_all(&cfg.session_dir).await?;
     let jsonl_path = session_jsonl_path(&cfg.session_dir, &session_id);
 
+    let evicted_stale_epoch = cfg
+        .worker_pool
+        .evict_if_epoch_mismatch(&session_id, epoch)
+        .await;
+
     if let Some(ref digest) = checkpoint_cas_digest {
-        if !jsonl_path.exists() {
+        if !jsonl_path.exists() || evicted_stale_epoch {
             match get_raw_bytes_with_headers(&client, &format!("/v1/cas/{digest}"), &auth_headers)
                 .await
             {
@@ -531,42 +548,6 @@ async fn handle_steer(
     }
 
     let is_psi = is_psi_command(&cfg.agent_cmd);
-    let mut psi_stream_path: Option<PathBuf> = None;
-
-    let mut cmd = if is_psi {
-        let mut c = Command::new(&cfg.agent_cmd);
-        c.args(build_psi_args(&prompt, &jsonl_path, &resolved_model));
-        if let Ok(ext_dir) = ensure_psi_stream_extension(&cfg.session_dir).await {
-            let stream_path = turn_stream_path(&cfg.session_dir, &session_id, &request_id);
-            let _ = tokio::fs::remove_file(&stream_path).await;
-            let ext_env = match std::env::var("PSI_EXTENSIONS_DIR") {
-                Ok(existing) if !existing.trim().is_empty() => {
-                    format!("{}:{existing}", ext_dir.display())
-                }
-                _ => ext_dir.display().to_string(),
-            };
-            c.env("PSI_EXTENSIONS_DIR", ext_env)
-                .env("VAKHTA_STREAM_PATH", &stream_path);
-            psi_stream_path = Some(stream_path);
-        }
-        c
-    } else {
-        let mut c = Command::new("/bin/sh");
-        c.arg("-c")
-            .arg(&cfg.agent_cmd)
-            .env("VAKHTA_PROMPT", &prompt)
-            .env("VAKHTA_SESSION_ID", &session_id)
-            .env("VAKHTA_SESSION_FILE", &jsonl_path);
-        c
-    };
-
-    if let Some(ref shim) = cfg.llm_shim {
-        let _ = shim.refresh_routes().await;
-        shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
-    }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
     let mut publisher = TurnStreamPublisher::new(
         client.clone(),
         auth_headers.clone(),
@@ -579,109 +560,177 @@ async fn handle_steer(
         .emit_turn_start(resolved_model.model, resolved_model.tier)
         .await;
 
-    let (stdout_str, stderr_str, exit_code) = match cmd.spawn() {
-        Ok(mut child) => {
-            let (raw_tx, mut raw_rx) = if psi_stream_path.is_none() {
-                let (tx, rx) = mpsc::unbounded_channel::<String>();
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
+    let mut effective_model_override: Option<String> = None;
+    let mut worker_pid: Option<u32> = None;
 
-            let stdout_handle = child.stdout.take().map(|mut out| {
-                tokio::spawn(async move {
-                    let mut all = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = out.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        all.extend_from_slice(&buf[..n]);
-                        if let Some(ref tx) = raw_tx {
-                            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-                        }
-                    }
-                    all
-                })
-            });
-            let stderr_handle = child.stderr.take().map(|mut err| {
-                tokio::spawn(async move {
-                    let mut all = Vec::new();
-                    let _ = err.read_to_end(&mut all).await;
-                    all
-                })
-            });
-
-            let mut tailer = psi_stream_path.clone().map(NdjsonTailer::new);
-            let mut ticker = tokio::time::interval(Duration::from_millis(25));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            let wait_fut = child.wait();
-            tokio::pin!(wait_fut);
-
-            let exit_code = loop {
-                tokio::select! {
-                    status = &mut wait_fut => {
-                        break status.ok().and_then(|s| s.code()).unwrap_or(-1);
-                    }
-                    _ = ticker.tick() => {
-                        if let Some(ref mut t) = tailer {
-                            for ev in t.read_new_events().await {
-                                publisher.emit_psi_event(ev).await;
-                            }
-                        }
-                        if let Some(ref mut rx) = raw_rx {
-                            while let Ok(chunk) = rx.try_recv() {
-                                publisher
-                                    .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
-                                    .await;
-                            }
-                        }
-                        publisher.flush_if_due().await;
-                    }
-                }
-            };
-
-            let stdout_bytes = match stdout_handle {
-                Some(h) => h.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let stderr_bytes = match stderr_handle {
-                Some(h) => h.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-
-            if let Some(ref mut t) = tailer {
-                for ev in t.drain_final().await {
-                    publisher.emit_psi_event(ev).await;
-                }
-            }
-            if let Some(ref mut rx) = raw_rx {
-                while let Ok(chunk) = rx.try_recv() {
-                    publisher
-                        .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
-                        .await;
-                }
-            }
-            if let Some(ref path) = psi_stream_path {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-
-            (
-                String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                exit_code,
+    let (stdout_str, stderr_str, exit_code) = if is_psi && !cfg.oneshot_psi {
+        match cfg
+            .worker_pool
+            .execute_turn(
+                &cfg.agent_cmd,
+                &cfg.session_dir,
+                &session_id,
+                epoch,
+                &jsonl_path,
+                resolved_model.model,
+                resolved_model.thinking,
+                resolved_model.max_tokens,
+                cfg.llm_shim.as_deref(),
+                recommended_model.as_ref(),
+                &request_id,
+                &prompt,
+                &mut publisher,
             )
+            .await
+        {
+            Ok(outcome) => {
+                effective_model_override = outcome.effective_model;
+                worker_pid = outcome.worker_pid;
+                (outcome.stdout, outcome.stderr, outcome.exit_code)
+            }
+            Err(err) => (String::new(), err, -1),
         }
-        Err(err) => {
-            if let Some(ref path) = psi_stream_path {
-                let _ = tokio::fs::remove_file(path).await;
+    } else {
+        let mut psi_stream_path: Option<PathBuf> = None;
+
+        let mut cmd = if is_psi {
+            let mut c = Command::new(&cfg.agent_cmd);
+            c.args(build_psi_args(&prompt, &jsonl_path, &resolved_model));
+            if let Ok(ext_dir) = ensure_psi_stream_extension(&cfg.session_dir).await {
+                let stream_path = turn_stream_path(&cfg.session_dir, &session_id, &request_id);
+                let _ = tokio::fs::remove_file(&stream_path).await;
+                let ext_env = match std::env::var("PSI_EXTENSIONS_DIR") {
+                    Ok(existing) if !existing.trim().is_empty() => {
+                        format!("{}:{existing}", ext_dir.display())
+                    }
+                    _ => ext_dir.display().to_string(),
+                };
+                c.env("PSI_EXTENSIONS_DIR", ext_env)
+                    .env("VAKHTA_STREAM_PATH", &stream_path);
+                psi_stream_path = Some(stream_path);
             }
-            (
-                String::new(),
-                format!("failed to spawn agent command '{}': {err}", cfg.agent_cmd),
-                -1,
-            )
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c")
+                .arg(&cfg.agent_cmd)
+                .env("VAKHTA_PROMPT", &prompt)
+                .env("VAKHTA_SESSION_ID", &session_id)
+                .env("VAKHTA_SESSION_FILE", &jsonl_path);
+            c
+        };
+
+        if let Some(ref shim) = cfg.llm_shim {
+            let _ = shim.refresh_routes().await;
+            shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
+        }
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let (raw_tx, mut raw_rx) = if psi_stream_path.is_none() {
+                    let (tx, rx) = mpsc::unbounded_channel::<String>();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+
+                let stdout_handle = child.stdout.take().map(|mut out| {
+                    tokio::spawn(async move {
+                        let mut all = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = out.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            all.extend_from_slice(&buf[..n]);
+                            if let Some(ref tx) = raw_tx {
+                                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                            }
+                        }
+                        all
+                    })
+                });
+                let stderr_handle = child.stderr.take().map(|mut err| {
+                    tokio::spawn(async move {
+                        let mut all = Vec::new();
+                        let _ = err.read_to_end(&mut all).await;
+                        all
+                    })
+                });
+
+                let mut tailer = psi_stream_path.clone().map(NdjsonTailer::new);
+                let mut ticker = tokio::time::interval(Duration::from_millis(25));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                let wait_fut = child.wait();
+                tokio::pin!(wait_fut);
+
+                let exit_code = loop {
+                    tokio::select! {
+                        status = &mut wait_fut => {
+                            break status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                        }
+                        _ = ticker.tick() => {
+                            if let Some(ref mut t) = tailer {
+                                for ev in t.read_new_events().await {
+                                    publisher.emit_psi_event(ev).await;
+                                }
+                            }
+                            if let Some(ref mut rx) = raw_rx {
+                                while let Ok(chunk) = rx.try_recv() {
+                                    publisher
+                                        .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
+                                        .await;
+                                }
+                            }
+                            publisher.flush_if_due().await;
+                        }
+                    }
+                };
+
+                let stdout_bytes = match stdout_handle {
+                    Some(h) => h.await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let stderr_bytes = match stderr_handle {
+                    Some(h) => h.await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+
+                if let Some(ref mut t) = tailer {
+                    for ev in t.drain_final().await {
+                        publisher.emit_psi_event(ev).await;
+                    }
+                }
+                if let Some(ref mut rx) = raw_rx {
+                    while let Ok(chunk) = rx.try_recv() {
+                        publisher
+                            .push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &chunk)
+                            .await;
+                    }
+                }
+                if let Some(ref path) = psi_stream_path {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+
+                (
+                    String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                    String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                    exit_code,
+                )
+            }
+            Err(err) => {
+                if let Some(ref path) = psi_stream_path {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                (
+                    String::new(),
+                    format!("failed to spawn agent command '{}': {err}", cfg.agent_cmd),
+                    -1,
+                )
+            }
         }
     };
 
@@ -710,6 +759,13 @@ async fn handle_steer(
     );
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("streamed".to_string(), json!(publisher.streamed_any));
+        if let Some(ref model_name) = effective_model_override {
+            obj.insert("model".to_string(), json!(model_name));
+        }
+        if let Some(pid) = worker_pid {
+            obj.insert("worker_pid".to_string(), json!(pid));
+            obj.insert("persistent_worker".to_string(), json!(true));
+        }
         if publisher.emitted_tool_deltas > 0 {
             obj.insert(
                 "tool_deltas".to_string(),
@@ -766,6 +822,7 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     .await?;
 
     let pty_manager = Arc::new(PtyManager::new());
+    let worker_pool = SessionWorkerPool::new(Duration::from_secs(args.worker_idle_ttl_secs));
 
     let cfg = RunnerConfig {
         host_id,
@@ -778,13 +835,29 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
         capabilities,
         llm_shim,
         pty_manager: Arc::clone(&pty_manager),
+        worker_pool: worker_pool.clone(),
+        oneshot_psi: args.oneshot_psi,
     };
 
     register_runner(&client, &cfg, &auth_headers).await?;
     eprintln!(
-        "vakhta-runner: registered host_id={} capabilities={:?} max_concurrency={}",
-        cfg.host_id, cfg.capabilities, cfg.max_concurrency
+        "vakhta-runner: registered host_id={} capabilities={:?} max_concurrency={} persistent_psi={} idle_ttl_secs={}",
+        cfg.host_id,
+        cfg.capabilities,
+        cfg.max_concurrency,
+        !cfg.oneshot_psi,
+        args.worker_idle_ttl_secs
     );
+
+    let reaper_pool = worker_pool.clone();
+    let reaper_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let _ = reaper_pool.reap_idle().await;
+        }
+    });
 
     let active_sessions: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let heartbeat_interval = Duration::from_secs((lease_ttl_secs / 3).max(1));
@@ -794,6 +867,7 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     let hb_headers = auth_headers.clone();
     let hb_active = Arc::clone(&active_sessions);
     let hb_pty = Arc::clone(&pty_manager);
+    let hb_workers = worker_pool.clone();
     let heartbeat_task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(heartbeat_interval).await;
@@ -802,6 +876,9 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
                 .map(|guard| guard.clone())
                 .unwrap_or_default();
             for sid in hb_pty.active_session_ids() {
+                merged.insert(sid);
+            }
+            for sid in hb_workers.active_session_ids().await {
                 merged.insert(sid);
             }
             let sessions: Vec<String> = merged.into_iter().collect();
@@ -937,6 +1014,8 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     };
 
     heartbeat_task.abort();
+    reaper_task.abort();
+    worker_pool.shutdown_all().await;
     loop_result
 }
 
@@ -967,11 +1046,16 @@ mod tests {
             "uz801-0",
             "--max-concurrency",
             "2",
+            "--worker-idle-ttl-secs",
+            "120",
+            "--oneshot-psi",
             "--once",
         ]);
         assert_eq!(cli.server, "https://10.77.0.2:8443");
         assert_eq!(cli.host_id.as_deref(), Some("uz801-0"));
         assert_eq!(cli.max_concurrency, 2);
+        assert_eq!(cli.worker_idle_ttl_secs, 120);
+        assert!(cli.oneshot_psi);
         assert!(cli.once);
     }
 
