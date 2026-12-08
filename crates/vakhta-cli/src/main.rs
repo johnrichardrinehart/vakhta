@@ -450,6 +450,9 @@ enum DriverCommands {
         /// Optional updated tool execution locality.
         #[arg(long, value_enum)]
         tools: Option<CliToolLocality>,
+        /// Output compact JSON response (always JSON).
+        #[arg(long)]
+        json: bool,
     },
     /// Sync a session JSONL checkpoint and optional turn summary while holding the driver lease.
     Checkpoint {
@@ -470,6 +473,9 @@ enum DriverCommands {
         /// Optional active model identifier recorded on the session.
         #[arg(long)]
         model: Option<String>,
+        /// Output compact JSON response (always JSON).
+        #[arg(long)]
+        json: bool,
     },
     /// Release an active driver lease and return control to the assigned runner.
     Release {
@@ -487,6 +493,9 @@ enum DriverCommands {
         /// Optional release summary.
         #[arg(long)]
         summary: Option<String>,
+        /// Output compact JSON response (always JSON).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -505,7 +514,7 @@ enum CasCommands {
         /// 64-hex SHA-256 digest or `blob:sha256:<hex>` reference.
         digest: String,
         /// Optional destination file path (writes to stdout if omitted).
-        #[arg(long)]
+        #[arg(short = 'o', long = "out", alias = "output")]
         out: Option<PathBuf>,
     },
 }
@@ -3334,6 +3343,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 epoch,
                 ttl_secs,
                 tools,
+                json: _,
             } => {
                 let resp = send_json_request_with_headers(
                     &client,
@@ -3357,6 +3367,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 checkpoint_file,
                 summary,
                 model,
+                json: _,
             } => {
                 let checkpoint_text = match checkpoint_file {
                     Some(path) => Some(fs::read_to_string(&path).map_err(|e| {
@@ -3386,6 +3397,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 epoch,
                 checkpoint_file,
                 summary,
+                json: _,
             } => {
                 let checkpoint_text = match checkpoint_file {
                     Some(path) => Some(fs::read_to_string(&path).map_err(|e| {

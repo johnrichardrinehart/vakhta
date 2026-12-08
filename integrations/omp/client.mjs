@@ -313,7 +313,6 @@ export async function driverHeartbeat(sessionId, params = {}, options = {}) {
     params.driverId,
     "--epoch",
     String(params.epoch),
-    "--json",
   ];
   if (params.ttlSecs !== undefined)
     args.push("--ttl-secs", String(params.ttlSecs));
@@ -332,7 +331,6 @@ export async function driverCheckpoint(sessionId, params = {}, options = {}) {
     String(params.epoch),
     "--checkpoint-file",
     params.checkpointFile,
-    "--json",
   ];
   if (params.summary) args.push("--summary", params.summary);
   if (params.model) args.push("--model", params.model);
@@ -348,7 +346,6 @@ export async function driverRelease(sessionId, params = {}, options = {}) {
     params.driverId,
     "--epoch",
     String(params.epoch),
-    "--json",
   ];
   return runVakhtaJson(args, options);
 }
@@ -358,7 +355,10 @@ export async function casPutFile(filePath, options = {}) {
 }
 
 export async function casGetToFile(digest, outPath, options = {}) {
-  const result = await runVakhta(["cas", "get", digest, "-o", outPath], options);
+  const result = await runVakhta(
+    ["cas", "get", digest, "--out", outPath],
+    options,
+  );
   if (result.code !== 0) {
     const detail =
       (result.stderr || result.stdout || "").trim() ||

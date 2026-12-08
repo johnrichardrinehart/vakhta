@@ -140,7 +140,7 @@ if (cmd === "cas") {
   }
   if (sub === "get") {
     const digest = args[2];
-    const outIdx = args.indexOf("-o");
+    const outIdx = args.indexOf("--out") !== -1 ? args.indexOf("--out") : args.indexOf("-o");
     const src = join(casDir, digest);
     const bytes = existsSync(src) ? readFileSync(src) : Buffer.from("mock-png-bytes");
     if (outIdx !== -1 && args[outIdx + 1]) {
