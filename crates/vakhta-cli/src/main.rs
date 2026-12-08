@@ -332,9 +332,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Bridge stdio MCP JSON-RPC 2.0 messages to a session's remote host over mTLS.
+    Mcp {
+        /// Session identifier whose remote runner serves MCP tools.
+        id: String,
+    },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliToolLocality {
     Remote,
     Local,
@@ -347,6 +353,60 @@ impl CliToolLocality {
             Self::Local => "local",
         }
     }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "remote" => Some(Self::Remote),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+}
+
+fn parse_attach_default_tools_toml(contents: &str) -> Option<CliToolLocality> {
+    let mut in_attach_section = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_attach_section = section == "attach";
+            continue;
+        }
+        if !in_attach_section {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "default_tools" {
+                let unquoted = val.trim().trim_matches('"').trim_matches('\'');
+                return CliToolLocality::parse(unquoted);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_default_tool_locality() -> CliToolLocality {
+    if let Ok(env_val) = std::env::var("VAKHTA_ATTACH_TOOLS") {
+        if let Some(parsed) = CliToolLocality::parse(&env_val) {
+            return parsed;
+        }
+    }
+    let config_path = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|dir| dir.join("vakhta").join("config.toml"));
+    if let Some(path) = config_path {
+        if let Ok(contents) = fs::read_to_string(path) {
+            if let Some(parsed) = parse_attach_default_tools_toml(&contents) {
+                return parsed;
+            }
+        }
+    }
+    CliToolLocality::Remote
 }
 
 #[derive(Debug, Subcommand)]
@@ -358,9 +418,9 @@ enum DriverCommands {
         /// Unique driver identifier (defaults to `cli-<hostname>-<pid>`).
         #[arg(long)]
         driver_id: Option<String>,
-        /// Tool execution locality (`remote` or `local`).
-        #[arg(long, value_enum, default_value_t = CliToolLocality::Remote)]
-        tools: CliToolLocality,
+        /// Tool execution locality (`remote` or `local`). Defaults to `VAKHTA_ATTACH_TOOLS`, `~/.config/vakhta/config.toml` (`attach.default_tools`), or `remote`.
+        #[arg(long, value_enum)]
+        tools: Option<CliToolLocality>,
         /// Driver lease TTL in seconds.
         #[arg(long, default_value_t = 30)]
         ttl_secs: u64,
@@ -3247,13 +3307,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 json: as_json,
             } => {
                 let drv_id = driver_id.unwrap_or_else(|| format!("cli-{}", std::process::id()));
+                let effective_tools = tools.unwrap_or_else(resolve_default_tool_locality);
                 let resp = send_json_request_with_headers(
                     &client,
                     Method::POST,
                     &format!("/v1/sessions/{id}/driver/acquire"),
                     Some(json!({
                         "driver_id": drv_id,
-                        "tool_locality": tools.as_str(),
+                        "tool_locality": effective_tools.as_str(),
                         "lease_ttl_ms": ttl_secs.saturating_mul(1_000),
                         "drain_timeout_ms": drain_timeout_secs.saturating_mul(1_000),
                         "force": force,
@@ -3465,6 +3526,69 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             Ok(_) => {}
                         }
                     }
+                }
+            }
+        }
+        Commands::Mcp { id } => {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let mut reader = BufReader::new(tokio::io::stdin());
+            let mut stdout = tokio::io::stdout();
+            let mut line = String::new();
+            let path = format!("/v1/sessions/{id}/mcp");
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let req: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let out = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32700,
+                                "message": format!("parse error: {err}")
+                            }
+                        }))?;
+                        stdout.write_all(out.as_bytes()).await?;
+                        stdout.write_all(b"\n").await?;
+                        stdout.flush().await?;
+                        continue;
+                    }
+                };
+                let has_id = req.get("id").is_some();
+                let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+                let reply = match send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &path,
+                    Some(req),
+                    &auth_headers,
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": format!("vakhta mcp bridge error: {err}")
+                        }
+                    }),
+                };
+                if has_id {
+                    let out = serde_json::to_string(&reply)?;
+                    stdout.write_all(out.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
                 }
             }
         }
@@ -4354,5 +4478,32 @@ mod tests {
         assert_eq!(delta_val["event"], "delta");
         assert_eq!(delta_val["delta"]["seq"], 5);
         assert_eq!(delta_val["cas_output"], "full output");
+    }
+
+    #[test]
+    fn mcp_command_and_attach_config_parsing() {
+        let cli = Cli::try_parse_from(["vakhta", "mcp", "sess-42"]).expect("mcp cmd");
+        assert!(matches!(cli.command, Commands::Mcp { ref id } if id == "sess-42"));
+
+        let toml = r#"
+[other]
+default_tools = "local"
+
+[attach]
+# preferred tool execution locality
+default_tools = "local"
+"#;
+        assert_eq!(
+            parse_attach_default_tools_toml(toml),
+            Some(CliToolLocality::Local)
+        );
+        assert_eq!(
+            parse_attach_default_tools_toml("[attach]\ndefault_tools = 'remote'\n"),
+            Some(CliToolLocality::Remote)
+        );
+        assert_eq!(
+            parse_attach_default_tools_toml("[other]\ndefault_tools = \"local\"\n"),
+            None
+        );
     }
 }

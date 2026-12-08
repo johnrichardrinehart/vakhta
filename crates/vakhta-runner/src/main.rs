@@ -1,3 +1,4 @@
+mod mcp;
 mod pty;
 mod stream;
 mod worker;
@@ -24,6 +25,7 @@ use vakhta_client::{
 };
 use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
+use crate::mcp::{ExternalMcpServerSpec, HostMcpRouter};
 use crate::pty::PtyManager;
 use crate::stream::{
     NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,
@@ -125,6 +127,10 @@ struct RunnerCli {
     /// Spawn a fresh one-shot psi process per turn instead of keeping a persistent worker per session.
     #[arg(long, env = "VAKHTA_ONESHOT_PSI")]
     oneshot_psi: bool,
+
+    /// Optional external stdio MCP server to aggregate on this runner (`NAME=COMMAND`).
+    #[arg(long = "mcp-server", value_name = "NAME=COMMAND")]
+    mcp_servers: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -139,6 +145,7 @@ struct RunnerConfig {
     capabilities: Vec<String>,
     llm_shim: Option<Arc<LlmLoopbackShim>>,
     pty_manager: Arc<PtyManager>,
+    mcp_router: HostMcpRouter,
     worker_pool: SessionWorkerPool,
     oneshot_psi: bool,
 }
@@ -207,8 +214,8 @@ fn command_is_available(cmd: &str) -> bool {
 }
 
 fn detect_capabilities(agent_cmd: &str) -> Vec<String> {
-    // Built-in Rust multi-session PTY manager is always available.
-    let mut caps = vec!["pty".to_string()];
+    // Built-in Rust multi-session PTY manager and host MCP router are always available.
+    let mut caps = vec!["pty".to_string(), "mcp".to_string()];
     if !is_psi_command(agent_cmd) || command_is_available(agent_cmd) {
         caps.push("steer".to_string());
     }
@@ -324,26 +331,37 @@ async fn handle_pty_op(
     let session_id = work["session_id"].as_str().unwrap_or("default").to_string();
     let request = work["request"].clone();
 
-    let (env_removals, extra_envs) = if request["op"].as_str() == Some("pty_open") {
-        if let Some(ref shim) = cfg.llm_shim {
-            let _ = shim.refresh_routes().await;
-            (
-                shim.env_removals(),
-                shim.local_env_for_session(&session_id, None),
-            )
+    let reply = if request["op"].as_str() == Some("mcp") {
+        let rpc = request.get("rpc").cloned().unwrap_or(Value::Null);
+        let response = cfg
+            .mcp_router
+            .handle_jsonrpc(&rpc, Some((&client, auth_headers.as_slice())))
+            .await;
+        json!({ "ok": true, "rpc": response })
+    } else {
+        let (env_removals, extra_envs) = if request["op"].as_str() == Some("pty_open") {
+            if let Some(ref shim) = cfg.llm_shim {
+                let _ = shim.refresh_routes().await;
+                (
+                    shim.env_removals(),
+                    shim.local_env_for_session(&session_id, None),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
         } else {
             (Vec::new(), Vec::new())
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+        };
 
-    let pty_mgr = Arc::clone(&cfg.pty_manager);
-    let reply = tokio::task::spawn_blocking(move || {
-        pty_mgr.handle_op(&session_id, &request, &env_removals, &extra_envs)
-    })
-    .await
-    .unwrap_or_else(|err| json!({ "ok": false, "error": format!("pty worker panicked: {err}") }));
+        let pty_mgr = Arc::clone(&cfg.pty_manager);
+        tokio::task::spawn_blocking(move || {
+            pty_mgr.handle_op(&session_id, &request, &env_removals, &extra_envs)
+        })
+        .await
+        .unwrap_or_else(
+            |err| json!({ "ok": false, "error": format!("pty worker panicked: {err}") }),
+        )
+    };
 
     let _ = send_json_request_with_headers(
         &client,
@@ -1057,7 +1075,14 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     )
     .await?;
 
+    let mut external_mcp_specs = Vec::with_capacity(args.mcp_servers.len());
+    for raw in &args.mcp_servers {
+        let spec = ExternalMcpServerSpec::parse(raw).map_err(CliError::InvalidArg)?;
+        external_mcp_specs.push(spec);
+    }
+
     let pty_manager = Arc::new(PtyManager::new());
+    let mcp_router = HostMcpRouter::new(host_id.clone(), external_mcp_specs);
     let worker_pool = SessionWorkerPool::new(Duration::from_secs(args.worker_idle_ttl_secs));
 
     let cfg = RunnerConfig {
@@ -1071,6 +1096,7 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
         capabilities,
         llm_shim,
         pty_manager: Arc::clone(&pty_manager),
+        mcp_router,
         worker_pool: worker_pool.clone(),
         oneshot_psi: args.oneshot_psi,
     };

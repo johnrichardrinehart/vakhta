@@ -863,6 +863,7 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}/pty/write", post(pty_write))
         .route("/v1/sessions/{id}/pty/resize", post(pty_resize))
         .route("/v1/sessions/{id}/pty/close", post(pty_close))
+        .route("/v1/sessions/{id}/mcp", post(session_mcp))
         .route("/v1/sessions/{id}/driver/acquire", post(driver_acquire))
         .route("/v1/sessions/{id}/driver/heartbeat", post(driver_heartbeat))
         .route(
@@ -5253,6 +5254,15 @@ async fn execute_pty_op(
     session_id: &SessionId,
     request: Value,
 ) -> Result<Value, ApiError> {
+    execute_pty_op_with_timeout(cp, session_id, request, REMOTE_PTY_OP_TIMEOUT).await
+}
+
+async fn execute_pty_op_with_timeout(
+    cp: &ControlPlane,
+    session_id: &SessionId,
+    request: Value,
+    op_timeout: Duration,
+) -> Result<Value, ApiError> {
     let now = now_ms();
     let _ = cp.reap_expired_runners(now).await?;
 
@@ -5277,7 +5287,7 @@ async fn execute_pty_op(
                 session_id.clone(),
                 request,
                 REMOTE_PTY_CLAIM_TIMEOUT,
-                REMOTE_PTY_OP_TIMEOUT,
+                op_timeout,
             )
             .await
             .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err));
@@ -5291,7 +5301,7 @@ async fn execute_pty_op(
                 session_id.clone(),
                 epoch.value(),
                 request,
-                REMOTE_PTY_OP_TIMEOUT,
+                op_timeout,
             )
             .await
             .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err));
@@ -5504,6 +5514,229 @@ async fn pty_close(
     }
 
     Ok(Json(resp))
+}
+
+const REMOTE_MCP_OP_TIMEOUT: Duration = Duration::from_secs(315);
+
+fn is_readonly_mcp_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "host_fs_read" | "host_fs_list" | "host_fs_search"
+    )
+}
+
+async fn session_mcp(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let rpc_id = req.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = req
+        .get("method")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return Ok(Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {
+                "code": -32600,
+                "message": "invalid JSON-RPC request: missing method"
+            }
+        })));
+    };
+
+    let sid = SessionId::new(id.clone());
+    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+
+    if method.starts_with("notifications/") && req.get("id").is_none() {
+        return Ok(Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": {}
+        })));
+    }
+
+    let mut audited_tool_name: Option<String> = None;
+    if method == "tools/call" {
+        enforce_guest_stepup(
+            &cp,
+            peer.as_deref(),
+            &headers,
+            StepUpAction::SteerSession,
+            &id,
+        )?;
+        let Some(tool_name) = req
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Ok(Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {
+                    "code": -32602,
+                    "message": "tools/call missing params.name"
+                }
+            })));
+        };
+
+        let readonly = is_readonly_mcp_tool(&tool_name);
+        let now = now_ms();
+        let (gated_resp, pending_approval) = {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            let host_id = guard
+                .sessions
+                .get(&sid)
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+                })?
+                .host_id
+                .clone();
+            let effective_mode = guard.broker.trust_policy.effective_mode(&host_id, &sid);
+            let cap_req = CapabilityRequest {
+                request_id: format!("mcp-{now}"),
+                deployment: default_deployment(),
+                host_id,
+                session_id: sid.clone(),
+                capability: Capability::McpToolCall,
+                resource: format!("mcp:{tool_name}"),
+                justification: format!("mcp tools/call {tool_name} on session {sid}"),
+                estimated_cost_units: 0,
+                timestamp_ms: now,
+            };
+
+            if !readonly && effective_mode == TrustMode::Untrusted {
+                let decision = guard.broker.evaluate(cap_req);
+                match decision {
+                    BrokerDecision::RequireApproval(approval) => {
+                        cp.restate.register(
+                            approval.awakeable_id.clone(),
+                            approval.request.session_id.to_string(),
+                            approval.created_at_ms,
+                        );
+                        let approval_id = approval.approval_id.clone();
+                        let pending = approval.as_ref().clone();
+                        cp.persist_locked(&mut guard)?;
+                        (
+                            Some(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": format!("MCP tool '{tool_name}' requires approval in untrusted trust mode"),
+                                    "data": {
+                                        "tool": tool_name,
+                                        "trust_mode": "untrusted",
+                                        "approval_id": approval_id,
+                                    }
+                                }
+                            })),
+                            Some(pending),
+                        )
+                    }
+                    BrokerDecision::Deny { reason } => {
+                        cp.persist_locked(&mut guard)?;
+                        (
+                            Some(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": format!("MCP tool '{tool_name}' denied by policy: {reason}"),
+                                    "data": {
+                                        "tool": tool_name,
+                                        "reason": reason,
+                                    }
+                                }
+                            })),
+                            None,
+                        )
+                    }
+                    BrokerDecision::Allow { .. } => {
+                        cp.persist_locked(&mut guard)?;
+                        (None, None)
+                    }
+                }
+            } else {
+                guard.broker.record_audit(
+                    &cap_req,
+                    effective_mode,
+                    format!("allow: mcp:{tool_name}"),
+                    now,
+                );
+                cp.persist_locked(&mut guard)?;
+                (None, None)
+            }
+        };
+
+        if let Some(approval) = pending_approval {
+            cp.start_approval_escalation(&approval).await?;
+        }
+        if let Some(resp) = gated_resp {
+            return Ok(Json(resp));
+        }
+        audited_tool_name = Some(tool_name);
+    }
+
+    let runner_resp = execute_pty_op_with_timeout(
+        &cp,
+        &sid,
+        serde_json::json!({
+            "op": "mcp",
+            "rpc": req,
+        }),
+        REMOTE_MCP_OP_TIMEOUT,
+    )
+    .await?;
+
+    let rpc_resp = if let Some(rpc) = runner_resp.get("rpc") {
+        rpc.clone()
+    } else {
+        let msg = runner_resp["error"]
+            .as_str()
+            .unwrap_or("runner MCP execution failed");
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {
+                "code": -32000,
+                "message": msg
+            }
+        })
+    };
+
+    if let Some(tool_name) = audited_tool_name {
+        let is_error = rpc_resp.get("error").is_some()
+            || rpc_resp
+                .pointer("/result/isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let args_keys: Vec<String> = req
+            .pointer("/params/arguments")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let status_label = if is_error { "error" } else { "ok" };
+        let _ = record_pty_audit_delta(
+            &cp,
+            &sid,
+            DeltaKind::ToolCall,
+            format!("mcp:{tool_name} ({status_label})"),
+            serde_json::json!({
+                "op": "mcp",
+                "tool": tool_name,
+                "args_keys": args_keys,
+                "is_error": is_error,
+            }),
+        )
+        .await;
+    }
+
+    Ok(Json(rpc_resp))
 }
 
 const MAX_LLM_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;

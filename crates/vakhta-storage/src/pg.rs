@@ -579,6 +579,7 @@ fn capability_str(cap: Capability) -> &'static str {
         Capability::DbQuery => "db_query",
         Capability::CertSign => "cert_sign",
         Capability::EphemeralLeaseFallback => "ephemeral_lease_fallback",
+        Capability::McpToolCall => "mcp_tool_call",
     }
 }
 
@@ -592,6 +593,7 @@ fn parse_capability(raw: &str) -> Result<Capability, StorageError> {
         "db_query" => Ok(Capability::DbQuery),
         "cert_sign" => Ok(Capability::CertSign),
         "ephemeral_lease_fallback" => Ok(Capability::EphemeralLeaseFallback),
+        "mcp_tool_call" => Ok(Capability::McpToolCall),
         other => Err(StorageError::Database(format!(
             "unknown capability: {other}"
         ))),

@@ -1128,3 +1128,185 @@ async fn driver_lease_handoff_blocks_runner_steer_and_cas_put_roundtrips_blobs()
         ckpt_body["checkpoint_cas_digest"]
     );
 }
+
+#[tokio::test]
+async fn session_mcp_dispatches_to_runner_and_enforces_trust_policy_and_audit() {
+    let (_tmp, _cp, router) = build_test_router();
+
+    // Register a runner with mcp capability and create a session on it.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "uz801-mcp",
+            "capabilities": ["pty", "mcp", "steer"],
+            "lease_ttl_ms": 30_000,
+            "max_concurrency": 4
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "session_id": "sess-mcp-1",
+            "host_id": "uz801-mcp"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Spawn a simulated runner responder for 3 MCP requests: tools/list, host_exec (trusted), host_fs_read (untrusted).
+    let runner_router = router.clone();
+    let runner_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (pst, poll) = send_json(
+                &runner_router,
+                Method::POST,
+                "/v1/runners/poll",
+                Some(json!({ "host_id": "uz801-mcp", "timeout_ms": 2_000 })),
+            )
+            .await;
+            assert_eq!(pst, StatusCode::OK);
+            let work = &poll["work"];
+            assert_eq!(work["kind"], "pty_op");
+            assert_eq!(work["request"]["op"], "mcp");
+            let op_id = work["op_id"].as_str().expect("op_id");
+            let rpc = &work["request"]["rpc"];
+            let rpc_id = rpc["id"].clone();
+            let method = rpc["method"].as_str().unwrap_or("");
+            let rpc_reply = match method {
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "tools": [
+                            { "name": "host_exec", "description": "run command" },
+                            { "name": "host_fs_read", "description": "read file" }
+                        ]
+                    }
+                }),
+                "tools/call" => {
+                    let tool = rpc["params"]["name"].as_str().unwrap_or("");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("ran {tool} on uz801-mcp") }]
+                        }
+                    })
+                }
+                _ => json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
+            };
+            let (rst, _) = send_json(
+                &runner_router,
+                Method::POST,
+                &format!("/v1/runners/pty-result/{op_id}"),
+                Some(json!({ "ok": true, "rpc": rpc_reply })),
+            )
+            .await;
+            assert_eq!(rst, StatusCode::OK);
+        }
+    });
+
+    // 1. tools/list succeeds over mTLS control plane.
+    let (st, list_resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-1/mcp",
+        Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "tools/list failed: {list_resp}");
+    assert_eq!(list_resp["result"]["tools"][0]["name"], "host_exec");
+
+    // 2. tools/call host_exec succeeds in default Trusted mode and records audit + delta.
+    let (st, exec_resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-1/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "host_exec", "arguments": { "command": "uname -m" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "host_exec failed: {exec_resp}");
+    assert_eq!(
+        exec_resp["result"]["content"][0]["text"],
+        "ran host_exec on uz801-mcp"
+    );
+
+    // 3. Switch session trust mode to Untrusted.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/trust-mode",
+        Some(json!({
+            "scope": { "scope": "session", "target": "sess-mcp-1" },
+            "mode": "untrusted"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Read-only host_fs_read is still allowed in Untrusted mode.
+    let (st, read_resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-1/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "host_fs_read", "arguments": { "path": "/etc/hostname" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "host_fs_read failed: {read_resp}");
+    assert_eq!(
+        read_resp["result"]["content"][0]["text"],
+        "ran host_fs_read on uz801-mcp"
+    );
+
+    // 5. Mutating host_exec is gated in Untrusted mode and creates a pending approval!
+    let (st, gated_resp) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-1/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "host_exec", "arguments": { "command": "rm -rf /tmp/x" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gated_resp["error"]["code"], -32001);
+    assert!(
+        gated_resp["error"]["data"]["approval_id"]
+            .as_str()
+            .is_some(),
+        "expected approval_id in error data: {gated_resp}"
+    );
+
+    runner_task.await.expect("runner task");
+
+    // Verify audit log captured mcp_tool_call entries.
+    let (st, audit) = send_json(&router, Method::GET, "/v1/audit", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit.as_array().expect("audit array");
+    assert!(
+        entries
+            .iter()
+            .any(|e| { e["capability"] == "mcp_tool_call" && e["resource"] == "mcp:host_exec" }),
+        "expected mcp:host_exec audit entry: {audit}"
+    );
+}
