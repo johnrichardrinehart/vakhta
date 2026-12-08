@@ -9,6 +9,10 @@
 - `crates/vakhta-control`: HTTP/JSON and Server-Sent Events (SSE) control-plane server (`vakhtad`) with Restate HTTP ingress awakeable callbacks, OpenBao PKI/SSH CA short-lived certificate minting, SPIFFE identity enforcement, and `ntfy` approval alerts.
 - `crates/vakhta-cli`: Operator CLI (`vakhta`) for sessions, live attachment, steering, overrides, trust modes, approvals, shared memory, full-text digest search, and short-lived certificate requests.
 
+## Architecture decisions
+
+- [ADR 0001: Exclusive Driver Takeover and Native MCP-over-mTLS](docs/adr/0001-driver-takeover-and-mcp-over-mtls.md): Session driver handoff, session-bound LLM gateway, canonical CAS blobs, and why `vakhta` selects dynamic MCP `tools/list` over opaque mTLS stream/exec.
+
 ## Build and verify
 
 Enter the development shell (includes PostgreSQL 19 with `pgvector` and OpenBao) or run Nix checks directly:
