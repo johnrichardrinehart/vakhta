@@ -3923,6 +3923,8 @@ fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
         origin_owner_spiffe_id: row.get(11),
         halted_by_revocation: row.get(12),
         halted_reason: row.get(13),
+        preferred_model: None,
+        driver_lease: None,
         applied_steering_ids: BTreeSet::new(),
         deltas: Vec::new(),
     })

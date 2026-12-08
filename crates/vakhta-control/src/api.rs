@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -14,6 +15,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
+use base64::Engine as _;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,8 +39,9 @@ use vakhta_core::memory::{
 use vakhta_core::now_ms;
 use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
 use vakhta_core::session::{
-    DeltaKind, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState, SessionStatus,
-    SessionStreamChunk, SteeringIntent, SteeringReceipt, StreamChunkKind,
+    DeltaKind, DriverLease, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState,
+    SessionStatus, SessionStreamChunk, SteeringIntent, SteeringReceipt, StreamChunkKind,
+    ToolLocality, extract_blob_sha256_digests,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
@@ -860,6 +863,13 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}/pty/write", post(pty_write))
         .route("/v1/sessions/{id}/pty/resize", post(pty_resize))
         .route("/v1/sessions/{id}/pty/close", post(pty_close))
+        .route("/v1/sessions/{id}/driver/acquire", post(driver_acquire))
+        .route("/v1/sessions/{id}/driver/heartbeat", post(driver_heartbeat))
+        .route(
+            "/v1/sessions/{id}/driver/checkpoint",
+            post(driver_checkpoint),
+        )
+        .route("/v1/sessions/{id}/driver/release", post(driver_release))
         .route("/v1/runners", get(list_runners))
         .route("/v1/runners/register", post(register_runner))
         .route("/v1/runners/heartbeat", post(runner_heartbeat))
@@ -869,6 +879,7 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
             post(complete_runner_pty_op),
         )
         .route("/v1/classifier/rules", get(list_classifier_rules))
+        .route("/v1/cas", post(put_cas_object))
         .route("/v1/cas/{digest}", get(get_cas_object))
         .route("/v1/capabilities/request", post(request_capability))
         .route("/v1/providers/nixbuild/submit", post(submit_nixbuild))
@@ -1014,7 +1025,9 @@ impl From<SessionError> for ApiError {
         let status = match err {
             SessionError::StaleEpoch { .. }
             | SessionError::PinnedToHost { .. }
-            | SessionError::ActiveOnDifferentHost { .. } => StatusCode::CONFLICT,
+            | SessionError::ActiveOnDifferentHost { .. }
+            | SessionError::DriverLeaseConflict { .. }
+            | SessionError::DriverLeaseNotFound { .. } => StatusCode::CONFLICT,
             SessionError::Terminated(_) => StatusCode::GONE,
             _ => StatusCode::BAD_REQUEST,
         };
@@ -1707,6 +1720,13 @@ async fn append_delta(
             let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
             })?;
+            let model_from_payload = req
+                .payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let delta = session.append_delta(
                 Epoch(req.epoch),
                 req.kind,
@@ -1715,6 +1735,9 @@ async fn append_delta(
                 req.payload,
                 now_ms(),
             )?;
+            if let Some(model_name) = model_from_payload {
+                session.preferred_model = Some(model_name);
+            }
             let updated_session = if let Some(digest) = checkpoint_digest {
                 session.checkpoint_cas_digest = Some(digest);
                 Some(session.clone())
@@ -1766,6 +1789,10 @@ async fn append_delta(
             let _ = guard.classifier.apply_automated(sid.clone(), llm_cls);
             cp.persist_locked(&mut guard)?;
         }
+    }
+
+    if req.kind == DeltaKind::TurnDigest {
+        cp.runner_pool.mark_steer_finished(&sid);
     }
 
     cp.publish_delta(&delta);
@@ -1951,6 +1978,7 @@ async fn migrate_session(
     } else {
         cp.runner_pool.notify();
     }
+
     cp.publish_delta(&delta);
     if let Some(ref pg) = cp.pg {
         pg.upsert_session(&resp.session, &[]).await?;
@@ -2409,12 +2437,397 @@ async fn submit_nixbuild(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct CasPutJsonReq {
+    base64: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+}
+
+async fn put_cas_object(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let _principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+
+    let (raw_bytes, mime_type) = if is_json {
+        let req: CasPutJsonReq = serde_json::from_slice(&body).map_err(|e| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid CAS JSON: {e}"))
+        })?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(req.base64.trim())
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid base64 payload: {e}"),
+                )
+            })?;
+        (decoded, req.mime_type)
+    } else {
+        (body.to_vec(), None)
+    };
+
+    let size = raw_bytes.len();
+    let report = cp.cas.put(&raw_bytes)?;
+    let blob_ref = format!("blob:sha256:{}", report.digest);
+    Ok(Json(serde_json::json!({
+        "digest": report.digest,
+        "blob_ref": blob_ref,
+        "bytes": size,
+        "mime_type": mime_type,
+        "written_backends": report.written_backends,
+    })))
+}
+
 async fn get_cas_object(
     State(cp): State<Arc<ControlPlane>>,
     Path(digest): Path<String>,
 ) -> Result<Vec<u8>, ApiError> {
     let bytes = cp.cas.get(&digest)?;
     Ok(bytes)
+}
+
+#[derive(Debug, Deserialize)]
+struct DriverAcquireReq {
+    driver_id: String,
+    #[serde(default = "default_driver_lease_ttl_ms")]
+    lease_ttl_ms: u64,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    tool_locality: ToolLocality,
+    #[serde(default = "default_driver_drain_timeout_ms")]
+    drain_timeout_ms: u64,
+}
+
+fn default_driver_lease_ttl_ms() -> u64 {
+    30_000
+}
+
+fn default_driver_drain_timeout_ms() -> u64 {
+    15_000
+}
+
+#[derive(Debug, Deserialize)]
+struct DriverHeartbeatReq {
+    driver_id: String,
+    epoch: u64,
+    #[serde(default)]
+    lease_ttl_ms: Option<u64>,
+    #[serde(default)]
+    tool_locality: Option<ToolLocality>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriverCheckpointDeltaReq {
+    kind: DeltaKind,
+    summary: String,
+    #[serde(default)]
+    artifact_text: Option<String>,
+    #[serde(default)]
+    payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriverCheckpointReq {
+    driver_id: String,
+    epoch: u64,
+    #[serde(default)]
+    checkpoint_text: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    deltas: Vec<DriverCheckpointDeltaReq>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriverReleaseReq {
+    driver_id: String,
+    epoch: u64,
+    #[serde(default)]
+    checkpoint_text: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn authorize_session_driver(
+    cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
+    headers: &HeaderMap,
+    sid: &SessionId,
+) -> Result<AuthzPrincipal, ApiError> {
+    let principal = cp.caller_principal(peer, headers)?;
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let res = cp.session_authz_resource(&session);
+    cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
+    Ok(principal)
+}
+
+async fn driver_acquire(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DriverAcquireReq>,
+) -> Result<Json<Value>, ApiError> {
+    let driver_id = req.driver_id.trim().to_string();
+    if driver_id.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "driver_id is required",
+        ));
+    }
+    let sid = SessionId::new(id);
+    let principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+
+    if !req.force && cp.runner_pool.is_steer_in_flight(&sid) {
+        let timeout = Duration::from_millis(req.drain_timeout_ms.min(60_000));
+        let drained = cp.runner_pool.wait_for_steer_drain(&sid, timeout).await;
+        if !drained {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "remote turn still in flight for session {sid} after {}ms drain timeout (pass force=true to interrupt)",
+                    timeout.as_millis()
+                ),
+            ));
+        }
+    }
+
+    let (lease, delta, session_snapshot): (DriverLease, SemanticDelta, SessionState) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let (lease, delta) = session.acquire_driver_lease(
+            driver_id,
+            principal.spiffe_id.clone(),
+            req.tool_locality,
+            req.lease_ttl_ms,
+            req.force,
+            now_ms(),
+        )?;
+        let snapshot = session.clone();
+        cp.persist_locked(&mut guard)?;
+        (lease, delta, snapshot)
+    };
+
+    if req.force {
+        cp.runner_pool.mark_steer_finished(&sid);
+    }
+    cp.publish_delta(&delta);
+
+    let checkpoint_text = if let Some(ref digest) = session_snapshot.checkpoint_cas_digest {
+        cp.cas
+            .get(digest)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    } else {
+        None
+    };
+    let blob_digests = checkpoint_text
+        .as_deref()
+        .map(extract_blob_sha256_digests)
+        .unwrap_or_default();
+
+    Ok(Json(serde_json::json!({
+        "lease": lease,
+        "session": session_snapshot,
+        "checkpoint_cas_digest": session_snapshot.checkpoint_cas_digest,
+        "checkpoint_text": checkpoint_text,
+        "blob_digests": blob_digests,
+    })))
+}
+
+async fn driver_heartbeat(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DriverHeartbeatReq>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+    let lease = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let lease = session.heartbeat_driver_lease(
+            req.driver_id.trim(),
+            req.epoch,
+            req.lease_ttl_ms,
+            req.tool_locality,
+            now_ms(),
+        )?;
+        cp.persist_locked(&mut guard)?;
+        lease
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "lease": lease })))
+}
+
+async fn driver_checkpoint(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DriverCheckpointReq>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+
+    let checkpoint_digest = if let Some(text) = req
+        .checkpoint_text
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let report = cp.cas.put(text.as_bytes())?;
+        Some(report.digest)
+    } else {
+        None
+    };
+
+    let mut prepared_deltas: Vec<(DeltaKind, String, Option<String>, Value)> = Vec::new();
+    for item in req.deltas {
+        let art_digest = if let Some(art) = item.artifact_text.as_deref().filter(|s| !s.is_empty())
+        {
+            let report = cp.cas.put(art.as_bytes())?;
+            Some(report.digest)
+        } else {
+            None
+        };
+        prepared_deltas.push((item.kind, item.summary, art_digest, item.payload));
+    }
+
+    let (emitted, lease, session_snapshot) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let lease = session.heartbeat_driver_lease(
+            req.driver_id.trim(),
+            req.epoch,
+            None,
+            None,
+            now_ms(),
+        )?;
+        if let Some(ref digest) = checkpoint_digest {
+            session.checkpoint_cas_digest = Some(digest.clone());
+        }
+        if let Some(ref model_name) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            session.preferred_model = Some((*model_name).to_string());
+        }
+        let mut emitted = Vec::new();
+        for (kind, summary, art_digest, payload) in prepared_deltas {
+            let delta = session.append_delta(
+                Epoch(req.epoch),
+                kind,
+                summary,
+                art_digest,
+                payload,
+                now_ms(),
+            )?;
+            emitted.push(delta);
+        }
+        if emitted.is_empty() {
+            if let Some(summary) = req
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let delta = session.append_delta(
+                    Epoch(req.epoch),
+                    DeltaKind::TurnDigest,
+                    summary.to_string(),
+                    checkpoint_digest.clone(),
+                    serde_json::json!({
+                        "driver_id": req.driver_id,
+                        "model": session.preferred_model,
+                    }),
+                    now_ms(),
+                )?;
+                emitted.push(delta);
+            }
+        }
+        let snapshot = session.clone();
+        cp.persist_locked(&mut guard)?;
+        (emitted, lease, snapshot)
+    };
+
+    for delta in &emitted {
+        cp.publish_delta(delta);
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "lease": lease,
+        "checkpoint_cas_digest": session_snapshot.checkpoint_cas_digest,
+        "emitted_deltas": emitted.len(),
+    })))
+}
+
+async fn driver_release(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DriverReleaseReq>,
+) -> Result<Json<Value>, ApiError> {
+    let sid = SessionId::new(id);
+    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+
+    let checkpoint_digest = if let Some(text) = req
+        .checkpoint_text
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let report = cp.cas.put(text.as_bytes())?;
+        Some(report.digest)
+    } else {
+        None
+    };
+
+    let delta = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        let delta = session.release_driver_lease(
+            req.driver_id.trim(),
+            req.epoch,
+            checkpoint_digest.clone(),
+            req.summary,
+            now_ms(),
+        )?;
+        cp.persist_locked(&mut guard)?;
+        delta
+    };
+
+    cp.publish_delta(&delta);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "checkpoint_cas_digest": checkpoint_digest,
+        "delta": delta,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

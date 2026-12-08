@@ -172,6 +172,74 @@ pub struct SteeringReceipt {
     pub delta: Option<SemanticDelta>,
 }
 
+/// Tool execution locality chosen by an attached external session driver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLocality {
+    #[default]
+    Remote,
+    Local,
+}
+
+impl ToolLocality {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Exclusive driver takeover lease held by an external attached harness (e.g. omp, pi, claude-code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverLease {
+    pub driver_id: String,
+    pub driver_spiffe_id: String,
+    pub epoch: Epoch,
+    #[serde(default)]
+    pub tool_locality: ToolLocality,
+    pub lease_ttl_ms: u64,
+    pub acquired_at_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl DriverLease {
+    #[must_use]
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+}
+
+/// Extract unique 64-hex SHA-256 digests referenced via canonical `blob:sha256:<64-hex>` tokens.
+#[must_use]
+pub fn extract_blob_sha256_digests(text: &str) -> Vec<String> {
+    const PREFIX: &str = "blob:sha256:";
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after = &rest[idx + PREFIX.len()..];
+        if after.len() >= 64 {
+            let candidate = &after[..64];
+            let valid_hex = candidate.bytes().all(|b| b.is_ascii_hexdigit());
+            let boundary_ok = after
+                .as_bytes()
+                .get(64)
+                .is_none_or(|b| !b.is_ascii_hexdigit());
+            if valid_hex && boundary_ok {
+                let lower = candidate.to_ascii_lowercase();
+                if seen.insert(lower.clone()) {
+                    out.push(lower);
+                }
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
 /// Errors produced by session state transitions.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SessionError {
@@ -203,6 +271,16 @@ pub enum SessionError {
         current_host: HostId,
         target_host: HostId,
     },
+    #[error("session {session_id} is already driven by {current_driver} (pass force to take over)")]
+    DriverLeaseConflict {
+        session_id: SessionId,
+        current_driver: String,
+    },
+    #[error("session {session_id} does not have an active matching driver lease for {driver_id}")]
+    DriverLeaseNotFound {
+        session_id: SessionId,
+        driver_id: String,
+    },
 }
 
 /// Authoritative control-plane state for a single session.
@@ -231,6 +309,10 @@ pub struct SessionState {
     pub halted_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_cas_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_lease: Option<DriverLease>,
     #[serde(default)]
     pub applied_steering_ids: BTreeSet<String>,
     #[serde(default)]
@@ -261,6 +343,8 @@ impl SessionState {
             halted_by_revocation: false,
             halted_reason: None,
             checkpoint_cas_digest: None,
+            preferred_model: None,
+            driver_lease: None,
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }
@@ -285,9 +369,217 @@ impl SessionState {
             halted_by_revocation: false,
             halted_reason: None,
             checkpoint_cas_digest: None,
+            preferred_model: None,
+            driver_lease: None,
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }
+    }
+
+    /// Return true when an external driver currently holds an unexpired lease on this session.
+    #[must_use]
+    pub fn has_active_driver_lease(&self, now_ms: u64) -> bool {
+        self.driver_lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_expired(now_ms))
+    }
+
+    /// Clear an expired driver lease and emit a `status_changed` delta when one is reaped.
+    pub fn reap_expired_driver_lease(&mut self, now_ms: u64) -> Option<SemanticDelta> {
+        let expired = self
+            .driver_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_expired(now_ms));
+        if !expired {
+            return None;
+        }
+        let prev = self.driver_lease.take()?;
+        let delta = SemanticDelta {
+            session_id: self.session_id.clone(),
+            epoch: self.epoch,
+            seq: self.next_seq,
+            timestamp_ms: now_ms,
+            kind: DeltaKind::StatusChanged,
+            summary: format!(
+                "driver lease expired for {} (returned to runner)",
+                prev.driver_id
+            ),
+            cas_digest: self.checkpoint_cas_digest.clone(),
+            payload: serde_json::json!({
+                "event": "driver_lease_expired",
+                "driver_id": prev.driver_id,
+                "driver_spiffe_id": prev.driver_spiffe_id,
+                "epoch": prev.epoch.value(),
+            }),
+        };
+        self.next_seq += 1;
+        self.updated_at_ms = now_ms;
+        self.deltas.push(delta.clone());
+        Some(delta)
+    }
+
+    /// Acquire or take over the exclusive external driver lease, advancing the fencing epoch.
+    pub fn acquire_driver_lease(
+        &mut self,
+        driver_id: String,
+        driver_spiffe_id: String,
+        tool_locality: ToolLocality,
+        lease_ttl_ms: u64,
+        force: bool,
+        now_ms: u64,
+    ) -> Result<(DriverLease, SemanticDelta), SessionError> {
+        if self.status == SessionStatus::Terminated {
+            return Err(SessionError::Terminated(self.session_id.clone()));
+        }
+        let _ = self.reap_expired_driver_lease(now_ms);
+        if let Some(ref existing) = self.driver_lease {
+            if existing.driver_id != driver_id && !force {
+                return Err(SessionError::DriverLeaseConflict {
+                    session_id: self.session_id.clone(),
+                    current_driver: existing.driver_id.clone(),
+                });
+            }
+        }
+
+        let ttl = lease_ttl_ms.clamp(5_000, 300_000);
+        self.epoch = self.epoch.next();
+        let lease = DriverLease {
+            driver_id: driver_id.clone(),
+            driver_spiffe_id: driver_spiffe_id.clone(),
+            epoch: self.epoch,
+            tool_locality,
+            lease_ttl_ms: ttl,
+            acquired_at_ms: now_ms,
+            last_heartbeat_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl),
+        };
+        self.driver_lease = Some(lease.clone());
+        let delta = SemanticDelta {
+            session_id: self.session_id.clone(),
+            epoch: self.epoch,
+            seq: self.next_seq,
+            timestamp_ms: now_ms,
+            kind: DeltaKind::StatusChanged,
+            summary: format!(
+                "driver lease acquired by {driver_id} (tools={})",
+                tool_locality.as_str()
+            ),
+            cas_digest: self.checkpoint_cas_digest.clone(),
+            payload: serde_json::json!({
+                "event": "driver_lease_acquired",
+                "driver_id": driver_id,
+                "driver_spiffe_id": driver_spiffe_id,
+                "tool_locality": tool_locality,
+                "epoch": self.epoch.value(),
+                "lease_ttl_ms": ttl,
+                "force": force,
+            }),
+        };
+        self.next_seq += 1;
+        self.updated_at_ms = now_ms;
+        self.deltas.push(delta.clone());
+        Ok((lease, delta))
+    }
+
+    /// Extend an active driver lease owned by `(driver_id, epoch)`.
+    pub fn heartbeat_driver_lease(
+        &mut self,
+        driver_id: &str,
+        epoch: u64,
+        lease_ttl_ms: Option<u64>,
+        tool_locality: Option<ToolLocality>,
+        now_ms: u64,
+    ) -> Result<DriverLease, SessionError> {
+        let _ = self.reap_expired_driver_lease(now_ms);
+        let Some(ref mut lease) = self.driver_lease else {
+            return Err(SessionError::DriverLeaseNotFound {
+                session_id: self.session_id.clone(),
+                driver_id: driver_id.to_string(),
+            });
+        };
+        if lease.driver_id != driver_id {
+            return Err(SessionError::DriverLeaseNotFound {
+                session_id: self.session_id.clone(),
+                driver_id: driver_id.to_string(),
+            });
+        }
+        if lease.epoch.value() != epoch {
+            return Err(SessionError::StaleEpoch {
+                session_id: self.session_id.clone(),
+                provided: epoch,
+                current: lease.epoch.value(),
+            });
+        }
+        let ttl = lease_ttl_ms
+            .unwrap_or(lease.lease_ttl_ms)
+            .clamp(5_000, 300_000);
+        lease.lease_ttl_ms = ttl;
+        if let Some(loc) = tool_locality {
+            lease.tool_locality = loc;
+        }
+        lease.last_heartbeat_ms = now_ms;
+        lease.expires_at_ms = now_ms.saturating_add(ttl);
+        self.updated_at_ms = now_ms;
+        Ok(lease.clone())
+    }
+
+    /// Release an active driver lease and return autonomous control to the assigned runner.
+    pub fn release_driver_lease(
+        &mut self,
+        driver_id: &str,
+        epoch: u64,
+        checkpoint_cas_digest: Option<String>,
+        summary: Option<String>,
+        now_ms: u64,
+    ) -> Result<SemanticDelta, SessionError> {
+        let _ = self.reap_expired_driver_lease(now_ms);
+        let Some(ref existing) = self.driver_lease else {
+            return Err(SessionError::DriverLeaseNotFound {
+                session_id: self.session_id.clone(),
+                driver_id: driver_id.to_string(),
+            });
+        };
+        if existing.driver_id != driver_id {
+            return Err(SessionError::DriverLeaseNotFound {
+                session_id: self.session_id.clone(),
+                driver_id: driver_id.to_string(),
+            });
+        }
+        if existing.epoch.value() != epoch {
+            return Err(SessionError::StaleEpoch {
+                session_id: self.session_id.clone(),
+                provided: epoch,
+                current: existing.epoch.value(),
+            });
+        }
+        if let Some(digest) = checkpoint_cas_digest {
+            self.checkpoint_cas_digest = Some(digest);
+        }
+        let released = self.driver_lease.take().expect("checked above");
+        let delta = SemanticDelta {
+            session_id: self.session_id.clone(),
+            epoch: self.epoch,
+            seq: self.next_seq,
+            timestamp_ms: now_ms,
+            kind: DeltaKind::StatusChanged,
+            summary: summary.unwrap_or_else(|| {
+                format!(
+                    "driver lease released by {} (returned to runner)",
+                    released.driver_id
+                )
+            }),
+            cas_digest: self.checkpoint_cas_digest.clone(),
+            payload: serde_json::json!({
+                "event": "driver_lease_released",
+                "driver_id": released.driver_id,
+                "driver_spiffe_id": released.driver_spiffe_id,
+                "epoch": released.epoch.value(),
+            }),
+        };
+        self.next_seq += 1;
+        self.updated_at_ms = now_ms;
+        self.deltas.push(delta.clone());
+        Ok(delta)
     }
 
     /// Return the originating owner SPIFFE ID for fork lineage governance.
@@ -918,5 +1210,69 @@ mod tests {
             .migrate(HostId::new("host-c"), None, "floating", 170)
             .expect("migrate after unpin");
         assert_eq!(pending.host_id, HostId::new("host-c"));
+    }
+
+    #[test]
+    fn driver_lease_acquire_heartbeat_conflict_force_expiry_and_blob_extraction() {
+        let mut sess = SessionState::new(SessionId::new("sess-drv"), HostId::new("uz801-0"), 1_000);
+        let (lease, acq_delta) = sess
+            .acquire_driver_lease(
+                "omp-framie".to_string(),
+                "spiffe://vakhta.internal/human/john".to_string(),
+                ToolLocality::Remote,
+                30_000,
+                false,
+                2_000,
+            )
+            .expect("acquire");
+        assert_eq!(lease.epoch, Epoch(2));
+        assert_eq!(acq_delta.kind, DeltaKind::StatusChanged);
+        assert!(sess.has_active_driver_lease(10_000));
+
+        // Second driver without force conflicts.
+        assert_eq!(
+            sess.acquire_driver_lease(
+                "pi-other".to_string(),
+                "spiffe://vakhta.internal/human/john".to_string(),
+                ToolLocality::Local,
+                30_000,
+                false,
+                10_000,
+            ),
+            Err(SessionError::DriverLeaseConflict {
+                session_id: SessionId::new("sess-drv"),
+                current_driver: "omp-framie".to_string(),
+            })
+        );
+
+        // Heartbeat extends TTL and updates locality.
+        let hb = sess
+            .heartbeat_driver_lease(
+                "omp-framie",
+                lease.epoch.value(),
+                Some(20_000),
+                Some(ToolLocality::Local),
+                15_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(hb.tool_locality, ToolLocality::Local);
+        assert_eq!(hb.expires_at_ms, 35_000);
+
+        // Expiry reaps cleanly after expires_at_ms.
+        assert!(!sess.has_active_driver_lease(35_000));
+        let reaped = sess.reap_expired_driver_lease(35_000);
+        assert!(reaped.is_some());
+        assert!(sess.driver_lease.is_none());
+
+        // Blob extraction finds unique 64-hex SHA-256 refs only.
+        let h1 = "057c77ba3fe0dfac3b27c73d89bf616da7136154cf150e78c12963ac3a577db1";
+        let h2 = "a611eb78a34b541f81156ad43bfcc86d08f3f6df5c4a3ec41b86ad8327ba9071";
+        let sample = format!(
+            "{{\"data\":\"blob:sha256:{h1}\"}}\n{{\"data\":\"blob:sha256:{h1}\"}}\n{{\"data\":\"blob:sha256:{h2}\"}}\nblob:sha256:short"
+        );
+        assert_eq!(
+            extract_blob_sha256_digests(&sample),
+            vec![h1.to_string(), h2.to_string()]
+        );
     }
 }

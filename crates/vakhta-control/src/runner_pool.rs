@@ -122,6 +122,7 @@ struct PtyWaiter {
 struct RunnerPoolState {
     runners: BTreeMap<HostId, RunnerInfo>,
     pending_steers: VecDeque<PendingSteer>,
+    in_flight_steers: BTreeMap<SessionId, usize>,
     pending_pty_ops: BTreeMap<HostId, VecDeque<PendingPtyOp>>,
     unassigned_pty_ops: VecDeque<UnassignedPtyOp>,
     pty_waiters: BTreeMap<String, PtyWaiter>,
@@ -144,12 +145,53 @@ impl RunnerPoolState {
 pub struct RunnerPool {
     state: Mutex<RunnerPoolState>,
     notify: Notify,
+    drain_notify: Notify,
 }
 
 impl RunnerPool {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return whether a remote runner steering turn is currently in flight for `session_id`.
+    #[must_use]
+    pub fn is_steer_in_flight(&self, session_id: &SessionId) -> bool {
+        let guard = self.state.lock().expect("runner pool lock poisoned");
+        guard.in_flight_steers.get(session_id).copied().unwrap_or(0) > 0
+    }
+
+    /// Record completion of an in-flight steering turn and wake any driver-takeover drain waiters.
+    pub fn mark_steer_finished(&self, session_id: &SessionId) {
+        let mut guard = self.state.lock().expect("runner pool lock poisoned");
+        if let Some(count) = guard.in_flight_steers.get_mut(session_id) {
+            if *count <= 1 {
+                guard.in_flight_steers.remove(session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+        drop(guard);
+        self.drain_notify.notify_waiters();
+    }
+
+    /// Wait up to `timeout` for any in-flight remote steering turn on `session_id` to finish.
+    /// Returns `true` when drained cleanly, or `false` if the timeout elapsed.
+    pub async fn wait_for_steer_drain(&self, session_id: &SessionId, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !self.is_steer_in_flight(session_id) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let notified = self.drain_notify.notified();
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return !self.is_steer_in_flight(session_id);
+            }
+        }
     }
 
     /// Register or re-register a fleet runner host with default tenancy/isolation metadata.
@@ -514,11 +556,17 @@ impl RunnerPool {
             });
         }
 
-        // 3. Pending steer for a session already owned by this runner host.
+        // Reap any expired external driver leases so sessions return to autonomous runner dispatch.
+        for session in sessions.values_mut() {
+            let _ = session.reap_expired_driver_lease(now_ms);
+        }
+
+        // 3. Pending steer for a session already owned by this runner host (not under external driver lease).
         if let Some(idx) = guard.pending_steers.iter().position(|steer| {
             sessions.get(&steer.session_id).is_some_and(|session| {
                 session.status != SessionStatus::Pending
                     && session.status != SessionStatus::Terminated
+                    && !session.has_active_driver_lease(now_ms)
                     && session.host_id == *host_id
             })
         }) {
@@ -527,6 +575,10 @@ impl RunnerPool {
                 .remove(idx)
                 .expect("index checked above");
             let session = sessions.get(&steer.session_id).expect("checked above");
+            *guard
+                .in_flight_steers
+                .entry(steer.session_id.clone())
+                .or_insert(0) += 1;
             return Some(ClaimedWork {
                 work: RunnerWorkItem::Steer {
                     session_id: steer.session_id,
@@ -583,11 +635,12 @@ impl RunnerPool {
             }
         }
 
-        // 5. Claim a Pending session that has a waiting steering prompt.
+        // 5. Claim a Pending session that has a waiting steering prompt (not under external driver lease).
         if let Some(idx) = guard.pending_steers.iter().position(|steer| {
             sessions.get(&steer.session_id).is_some_and(|session| {
                 session.status == SessionStatus::Pending
                     && !session.halted_by_revocation
+                    && !session.has_active_driver_lease(now_ms)
                     && runner_allows_session_claim(&runner, session, sessions)
             })
         }) {
@@ -603,6 +656,10 @@ impl RunnerPool {
                 if let Some(runner) = guard.runners.get_mut(host_id) {
                     runner.active_sessions.insert(steer.session_id.clone());
                 }
+                *guard
+                    .in_flight_steers
+                    .entry(steer.session_id.clone())
+                    .or_insert(0) += 1;
                 return Some(ClaimedWork {
                     work: RunnerWorkItem::Steer {
                         session_id: steer.session_id,

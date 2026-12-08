@@ -11,6 +11,7 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use clap::Parser;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use vakhta_client::{
     CliError, ClientConnectionConfig, ModelRecommendation, VakhtaClient, build_auth_headers,
     fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
-    send_json_request_with_headers,
+    post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
@@ -530,13 +531,244 @@ async fn handle_steer(
         .evict_if_epoch_mismatch(&session_id, epoch)
         .await;
 
+    const MAX_HYDRATED_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+    /// Hydrate canonical `blob:sha256:<64-hex>` image blocks in a JSONL checkpoint into inline base64
+    /// so `psi` can read multimodal images pasted from `omp` or other CAS-backed harnesses.
+    async fn hydrate_checkpoint_blobs(
+        client: &VakhtaClient,
+        auth_headers: &[(&str, String)],
+        raw_jsonl: &str,
+    ) -> String {
+        if !raw_jsonl.contains("blob:sha256:") {
+            return raw_jsonl.to_string();
+        }
+        let mut cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut out_lines = Vec::new();
+        for line in raw_jsonl.lines() {
+            if !line.contains("blob:sha256:") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            let Ok(mut val) = serde_json::from_str::<Value>(line) else {
+                out_lines.push(line.to_string());
+                continue;
+            };
+            let mut digests = Vec::new();
+            collect_blob_refs(&val, &mut digests);
+            for d in digests {
+                if !cache.contains_key(&d) {
+                    let fetched =
+                        get_raw_bytes_with_headers(client, &format!("/v1/cas/{d}"), auth_headers)
+                            .await
+                            .ok()
+                            .filter(|bytes| bytes.len() <= MAX_HYDRATED_BLOB_BYTES)
+                            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+                    cache.insert(d, fetched);
+                }
+            }
+            if replace_blob_refs_with_base64(&mut val, &cache) {
+                out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        let mut joined = out_lines.join("\n");
+        if raw_jsonl.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined
+    }
+
+    /// Externalize inline base64 image blocks in a JSONL checkpoint into `/v1/cas` and replace them
+    /// with canonical `blob:sha256:<64-hex>` references before uploading to `vakhtad`.
+    async fn externalize_checkpoint_blobs(
+        client: &VakhtaClient,
+        auth_headers: &[(&str, String)],
+        raw_jsonl: &str,
+    ) -> String {
+        if !raw_jsonl.contains("\"image\"") {
+            return raw_jsonl.to_string();
+        }
+        let mut out_lines = Vec::new();
+        for line in raw_jsonl.lines() {
+            if !line.contains("\"image\"") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            let Ok(mut val) = serde_json::from_str::<Value>(line) else {
+                out_lines.push(line.to_string());
+                continue;
+            };
+            let mut inline_blobs: Vec<String> = Vec::new();
+            collect_inline_image_base64(&val, &mut inline_blobs);
+            if inline_blobs.is_empty() {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            let mut uploaded: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for b64 in inline_blobs {
+                if uploaded.contains_key(&b64) {
+                    continue;
+                }
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Ok(resp) = post_raw_bytes_with_headers(
+                        client,
+                        "/v1/cas",
+                        "application/octet-stream",
+                        raw,
+                        auth_headers,
+                    )
+                    .await
+                    {
+                        if let Some(blob_ref) = resp.get("blob_ref").and_then(Value::as_str) {
+                            uploaded.insert(b64, blob_ref.to_string());
+                        }
+                    }
+                }
+            }
+            if replace_inline_base64_with_blob_refs(&mut val, &uploaded) {
+                out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        let mut joined = out_lines.join("\n");
+        if raw_jsonl.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined
+    }
+
+    fn collect_blob_refs(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_blob_refs(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(data) = map.get("data").and_then(Value::as_str) {
+                        if let Some(hex) = data.strip_prefix("blob:sha256:") {
+                            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                out.push(hex.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                for child in map.values() {
+                    collect_blob_refs(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replace_blob_refs_with_base64(
+        val: &mut Value,
+        cache: &std::collections::HashMap<String, Option<String>>,
+    ) -> bool {
+        let mut changed = false;
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    changed |= replace_blob_refs_with_base64(item, cache);
+                }
+            }
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("image") {
+                    let maybe_hex = map
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix("blob:sha256:"))
+                        .map(str::to_ascii_lowercase);
+                    if let Some(hex) = maybe_hex {
+                        if let Some(Some(b64)) = cache.get(&hex) {
+                            map.insert("data".to_string(), Value::String(b64.clone()));
+                            changed = true;
+                        }
+                    }
+                }
+                for child in map.values_mut() {
+                    changed |= replace_blob_refs_with_base64(child, cache);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn collect_inline_image_base64(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_inline_image_base64(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(data) = map.get("data").and_then(Value::as_str) {
+                        if !data.starts_with("blob:sha256:") && data.len() >= 64 {
+                            out.push(data.to_string());
+                        }
+                    }
+                }
+                for child in map.values() {
+                    collect_inline_image_base64(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replace_inline_base64_with_blob_refs(
+        val: &mut Value,
+        uploaded: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        let mut changed = false;
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    changed |= replace_inline_base64_with_blob_refs(item, uploaded);
+                }
+            }
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("image") {
+                    let maybe_ref = map
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .and_then(|s| uploaded.get(s))
+                        .cloned();
+                    if let Some(blob_ref) = maybe_ref {
+                        map.insert("data".to_string(), Value::String(blob_ref));
+                        changed = true;
+                    }
+                }
+                for child in map.values_mut() {
+                    changed |= replace_inline_base64_with_blob_refs(child, uploaded);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
     if let Some(ref digest) = checkpoint_cas_digest {
         if !jsonl_path.exists() || evicted_stale_epoch {
             match get_raw_bytes_with_headers(&client, &format!("/v1/cas/{digest}"), &auth_headers)
                 .await
             {
                 Ok(bytes) => {
-                    tokio::fs::write(&jsonl_path, &bytes).await?;
+                    let hydrated = match String::from_utf8(bytes) {
+                        Ok(text) => hydrate_checkpoint_blobs(&client, &auth_headers, &text)
+                            .await
+                            .into_bytes(),
+                        Err(err) => err.into_bytes(),
+                    };
+                    tokio::fs::write(&jsonl_path, &hydrated).await?;
                 }
                 Err(err) => {
                     eprintln!(
@@ -746,7 +978,9 @@ async fn handle_steer(
     let summary = summarize_output(effective_stdout, &stderr_str, exit_code);
     let artifact_text = combine_artifact_text(effective_stdout, &stderr_str);
     let checkpoint_text = match tokio::fs::read_to_string(&jsonl_path).await {
-        Ok(text) if !text.is_empty() => Some(text),
+        Ok(text) if !text.is_empty() => {
+            Some(externalize_checkpoint_blobs(&client, &auth_headers, &text).await)
+        }
         _ => None,
     };
 

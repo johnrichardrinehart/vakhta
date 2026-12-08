@@ -343,6 +343,43 @@ pub async fn get_raw_bytes_with_headers(
     Ok(bytes.to_vec())
 }
 
+/// Upload raw binary bytes to `path` (for example `/v1/cas`) and parse the JSON response.
+pub async fn post_raw_bytes_with_headers(
+    client: &VakhtaClient,
+    path: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    extra_headers: &[(&str, String)],
+) -> Result<Value, CliError> {
+    let mut builder = client
+        .http
+        .post(client.url(path))
+        .header("content-type", content_type)
+        .body(body);
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value.as_str());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CliError::Http(e.to_string()))?;
+
+    if !status.is_success() {
+        return Err(CliError::Server {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+
+    serde_json::from_str(&text).map_err(CliError::from)
+}
+
 // ---- Shared Public LLM Gateway DTOs & Formatting ----
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

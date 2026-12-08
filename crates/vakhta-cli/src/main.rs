@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
     CliError, ClientConnectionConfig, VakhtaClient, build_auth_headers, format_llm_budgets_styled,
-    format_llm_routes_styled, parse_budget_report_value, parse_public_routes_value,
-    send_json_request_with_headers,
+    format_llm_routes_styled, get_raw_bytes_with_headers, parse_budget_report_value,
+    parse_public_routes_value, post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -306,6 +306,134 @@ enum Commands {
         /// Target escalation stage (`tier2`, `tier3`, or `timeout`).
         #[arg(long, value_enum)]
         tier: CliEscalationTier,
+    },
+
+    /// Acquire, heartbeat, checkpoint, or release an exclusive external session driver lease.
+    Driver {
+        #[command(subcommand)]
+        action: DriverCommands,
+    },
+
+    /// Upload or download raw content-addressed blobs (`/v1/cas`).
+    Cas {
+        #[command(subcommand)]
+        action: CasCommands,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliToolLocality {
+    Remote,
+    Local,
+}
+
+impl CliToolLocality {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DriverCommands {
+    /// Acquire the exclusive driver lease for a session (drains in-flight remote turn unless --force).
+    Acquire {
+        /// Session identifier.
+        id: String,
+        /// Unique driver identifier (defaults to `cli-<hostname>-<pid>`).
+        #[arg(long)]
+        driver_id: Option<String>,
+        /// Tool execution locality (`remote` or `local`).
+        #[arg(long, value_enum, default_value_t = CliToolLocality::Remote)]
+        tools: CliToolLocality,
+        /// Driver lease TTL in seconds.
+        #[arg(long, default_value_t = 30)]
+        ttl_secs: u64,
+        /// Maximum seconds to wait for an in-flight remote turn to drain.
+        #[arg(long, default_value_t = 15)]
+        drain_timeout_secs: u64,
+        /// Immediately interrupt an in-flight remote turn or steal an existing lease.
+        #[arg(long)]
+        force: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extend an active driver lease.
+    Heartbeat {
+        /// Session identifier.
+        id: String,
+        /// Active driver identifier.
+        #[arg(long)]
+        driver_id: String,
+        /// Active lease fencing epoch.
+        #[arg(long)]
+        epoch: u64,
+        /// Optional updated lease TTL in seconds.
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Optional updated tool execution locality.
+        #[arg(long, value_enum)]
+        tools: Option<CliToolLocality>,
+    },
+    /// Sync a session JSONL checkpoint and optional turn summary while holding the driver lease.
+    Checkpoint {
+        /// Session identifier.
+        id: String,
+        /// Active driver identifier.
+        #[arg(long)]
+        driver_id: String,
+        /// Active lease fencing epoch.
+        #[arg(long)]
+        epoch: u64,
+        /// Path to the JSONL session file to upload into CAS.
+        #[arg(long)]
+        checkpoint_file: Option<PathBuf>,
+        /// Optional turn summary emitted as a `turn_digest` delta.
+        #[arg(long)]
+        summary: Option<String>,
+        /// Optional active model identifier recorded on the session.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Release an active driver lease and return control to the assigned runner.
+    Release {
+        /// Session identifier.
+        id: String,
+        /// Active driver identifier.
+        #[arg(long)]
+        driver_id: String,
+        /// Active lease fencing epoch.
+        #[arg(long)]
+        epoch: u64,
+        /// Optional final JSONL checkpoint file to upload before releasing.
+        #[arg(long)]
+        checkpoint_file: Option<PathBuf>,
+        /// Optional release summary.
+        #[arg(long)]
+        summary: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CasCommands {
+    /// Upload a file into vakhta CAS and print its SHA-256 digest and `blob:sha256:` ref.
+    Put {
+        /// Local file path to upload.
+        file: PathBuf,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a CAS blob by 64-hex digest (or `blob:sha256:<hex>`) to stdout or `--out <file>`.
+    Get {
+        /// 64-hex SHA-256 digest or `blob:sha256:<hex>` reference.
+        digest: String,
+        /// Optional destination file path (writes to stdout if omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -3095,6 +3223,169 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
+        Commands::Driver { action } => match action {
+            DriverCommands::Acquire {
+                id,
+                driver_id,
+                tools,
+                ttl_secs,
+                drain_timeout_secs,
+                force,
+                json: as_json,
+            } => {
+                let drv_id = driver_id.unwrap_or_else(|| format!("cli-{}", std::process::id()));
+                let resp = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{id}/driver/acquire"),
+                    Some(json!({
+                        "driver_id": drv_id,
+                        "tool_locality": tools.as_str(),
+                        "lease_ttl_ms": ttl_secs.saturating_mul(1_000),
+                        "drain_timeout_ms": drain_timeout_secs.saturating_mul(1_000),
+                        "force": force,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&resp)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+            DriverCommands::Heartbeat {
+                id,
+                driver_id,
+                epoch,
+                ttl_secs,
+                tools,
+            } => {
+                let resp = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{id}/driver/heartbeat"),
+                    Some(json!({
+                        "driver_id": driver_id,
+                        "epoch": epoch,
+                        "lease_ttl_ms": ttl_secs.map(|s| s.saturating_mul(1_000)),
+                        "tool_locality": tools.map(CliToolLocality::as_str),
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string(&resp)?);
+            }
+            DriverCommands::Checkpoint {
+                id,
+                driver_id,
+                epoch,
+                checkpoint_file,
+                summary,
+                model,
+            } => {
+                let checkpoint_text = match checkpoint_file {
+                    Some(path) => Some(fs::read_to_string(&path).map_err(|e| {
+                        CliError::InvalidArg(format!("read checkpoint {}: {e}", path.display()))
+                    })?),
+                    None => None,
+                };
+                let resp = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{id}/driver/checkpoint"),
+                    Some(json!({
+                        "driver_id": driver_id,
+                        "epoch": epoch,
+                        "checkpoint_text": checkpoint_text,
+                        "summary": summary,
+                        "model": model,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string(&resp)?);
+            }
+            DriverCommands::Release {
+                id,
+                driver_id,
+                epoch,
+                checkpoint_file,
+                summary,
+            } => {
+                let checkpoint_text = match checkpoint_file {
+                    Some(path) => Some(fs::read_to_string(&path).map_err(|e| {
+                        CliError::InvalidArg(format!("read checkpoint {}: {e}", path.display()))
+                    })?),
+                    None => None,
+                };
+                let resp = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{id}/driver/release"),
+                    Some(json!({
+                        "driver_id": driver_id,
+                        "epoch": epoch,
+                        "checkpoint_text": checkpoint_text,
+                        "summary": summary,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string(&resp)?);
+            }
+        },
+        Commands::Cas { action } => match action {
+            CasCommands::Put {
+                file,
+                json: as_json,
+            } => {
+                let raw = fs::read(&file).map_err(|e| {
+                    CliError::InvalidArg(format!("read file {}: {e}", file.display()))
+                })?;
+                let resp = post_raw_bytes_with_headers(
+                    &client,
+                    "/v1/cas",
+                    "application/octet-stream",
+                    raw,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&resp)?);
+                } else {
+                    println!(
+                        "{} ({} bytes)",
+                        resp["blob_ref"].as_str().unwrap_or(""),
+                        resp["bytes"].as_u64().unwrap_or(0)
+                    );
+                }
+            }
+            CasCommands::Get { digest, out } => {
+                let hex = digest.strip_prefix("blob:sha256:").unwrap_or(&digest);
+                let bytes =
+                    get_raw_bytes_with_headers(&client, &format!("/v1/cas/{hex}"), &auth_headers)
+                        .await?;
+                if let Some(out_path) = out {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                CliError::InvalidArg(format!(
+                                    "create parent dir {}: {e}",
+                                    parent.display()
+                                ))
+                            })?;
+                        }
+                    }
+                    fs::write(&out_path, &bytes).map_err(|e| {
+                        CliError::InvalidArg(format!("write {}: {e}", out_path.display()))
+                    })?;
+                } else {
+                    let mut stdout = std::io::stdout();
+                    stdout.write_all(&bytes)?;
+                }
+            }
+        },
     }
     Ok(())
 }

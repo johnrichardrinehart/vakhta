@@ -980,3 +980,151 @@ async fn live_stream_chunks_and_tool_deltas_deliver_over_sse_with_epoch_fencing(
         "expected live tool_call and tool_result deltas in SSE: {collected}"
     );
 }
+
+#[tokio::test]
+async fn driver_lease_handoff_blocks_runner_steer_and_cas_put_roundtrips_blobs() {
+    let (_tmp, _cp, router) = build_test_router();
+
+    // 1. Upload binary blob via POST /v1/cas (base64 JSON) and verify GET /v1/cas/{digest}.
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-payload-for-phase1";
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes);
+    let (put_st, put_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/cas",
+        Some(json!({ "base64": b64, "mime_type": "image/png" })),
+    )
+    .await;
+    assert_eq!(put_st, StatusCode::OK, "cas put failed: {put_body}");
+    let digest = put_body["digest"].as_str().expect("digest");
+    let blob_ref = put_body["blob_ref"].as_str().expect("blob_ref");
+    assert_eq!(blob_ref, format!("blob:sha256:{digest}"));
+    assert_eq!(put_body["bytes"], png_bytes.len());
+
+    let get_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/cas/{digest}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let got_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&got_bytes[..], png_bytes);
+
+    // 2. Create session, register runner, acquire external driver lease.
+    let (st, created) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({ "session_id": "sess-driver-1", "host_id": "uz801-0" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create failed: {created}");
+
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "uz801-0",
+            "capabilities": ["pty", "steer"],
+            "lease_ttl_ms": 15_000,
+            "max_concurrency": 4
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (acq_st, acq) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-driver-1/driver/acquire",
+        Some(json!({
+            "driver_id": "omp-framie-1",
+            "tool_locality": "remote",
+            "lease_ttl_ms": 30_000,
+            "force": false
+        })),
+    )
+    .await;
+    assert_eq!(acq_st, StatusCode::OK, "acquire failed: {acq}");
+    let lease_epoch = acq["lease"]["epoch"].as_u64().expect("epoch");
+    assert_eq!(lease_epoch, 2);
+
+    // 3. While external driver holds lease, runner poll must NOT steal queued steers.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-driver-1/steer",
+        Some(json!({ "request_id": "s-while-leased", "prompt": "queued prompt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (poll_st, poll_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "uz801-0", "timeout_ms": 30 })),
+    )
+    .await;
+    assert_eq!(poll_st, StatusCode::OK);
+    assert!(
+        poll_body["work"].is_null(),
+        "runner must not dequeue steer while external driver holds lease: {poll_body}"
+    );
+
+    // 4. Checkpoint with canonical blob:sha256: reference + model update.
+    let ckpt_line = format!(
+        "{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"data\":\"{blob_ref}\",\"mimeType\":\"image/png\"}}]}}}}\n"
+    );
+    let (ckpt_st, ckpt_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-driver-1/driver/checkpoint",
+        Some(json!({
+            "driver_id": "omp-framie-1",
+            "epoch": lease_epoch,
+            "checkpoint_text": ckpt_line,
+            "summary": "Analyzed pasted screenshot",
+            "model": "claude-opus-5-5"
+        })),
+    )
+    .await;
+    assert_eq!(ckpt_st, StatusCode::OK, "checkpoint failed: {ckpt_body}");
+    assert!(ckpt_body["checkpoint_cas_digest"].as_str().is_some());
+
+    // 5. Release lease; runner poll immediately receives the queued steer with updated checkpoint.
+    let (rel_st, rel_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-driver-1/driver/release",
+        Some(json!({
+            "driver_id": "omp-framie-1",
+            "epoch": lease_epoch
+        })),
+    )
+    .await;
+    assert_eq!(rel_st, StatusCode::OK, "release failed: {rel_body}");
+
+    let (poll2_st, poll2_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/poll",
+        Some(json!({ "host_id": "uz801-0", "timeout_ms": 50 })),
+    )
+    .await;
+    assert_eq!(poll2_st, StatusCode::OK);
+    assert_eq!(poll2_body["work"]["kind"], "steer");
+    assert_eq!(
+        poll2_body["work"]["checkpoint_cas_digest"],
+        ckpt_body["checkpoint_cas_digest"]
+    );
+}
