@@ -268,7 +268,15 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       nativeMode: nativeMirrorActive,
       spinnerFrame,
     };
-    ctx.ui.setStatus(STATUS_KEY, renderStatusText(attachedState, renderOpts));
+    // In native mode, render the footer status inside the belowEditor widget
+    // with a leading spacer row so there is breathing room below the input box
+    // (omp's setStatus panel renders flush against the cursor line).
+    ctx.ui.setStatus(
+      STATUS_KEY,
+      nativeMirrorActive
+        ? undefined
+        : renderStatusText(attachedState, renderOpts),
+    );
     const lines = attachedState
       ? renderWidgetLines(attachedState, renderOpts)
       : undefined;

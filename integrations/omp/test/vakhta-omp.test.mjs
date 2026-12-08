@@ -735,7 +735,7 @@ describe("vakhta omp extension lifecycle", () => {
       );
       assert.deepEqual(
         renderBelowEditorLines(idleNativeState, { nativeMode: true }),
-        [WIDGET_SPACER_LINE],
+        [WIDGET_SPACER_LINE, "vakhta ● sess-live (uz801-0)"],
       );
 
       // Active native state shows compact animated spinner + active tool name + spacer, never raw JSON args.

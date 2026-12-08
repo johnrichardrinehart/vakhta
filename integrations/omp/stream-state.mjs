@@ -482,7 +482,9 @@ export function renderWidgetLines(state, options = {}) {
 
 export function renderBelowEditorLines(state, options = {}) {
   if (!state || !options.nativeMode) return undefined;
-  return [WIDGET_SPACER_LINE];
+  const statusLine = renderStatusText(state, options);
+  if (!statusLine) return undefined;
+  return [WIDGET_SPACER_LINE, statusLine];
 }
 
 export function formatSessionRow(entry, attachedId = null) {
