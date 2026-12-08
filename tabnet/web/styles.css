@@ -18,6 +18,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -139,6 +143,8 @@ body {
 
 .onboard-wrap {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -188,6 +194,7 @@ body {
 
 .form label {
   display: block;
+  min-width: 0;
   margin-top: 0.75rem;
   color: var(--muted);
   font-size: 12px;
@@ -269,6 +276,7 @@ select {
 }
 
 .group-title {
+  flex-shrink: 0;
   font-size: 11px;
   color: var(--cyan);
   margin-top: 0.4rem;
@@ -277,6 +285,7 @@ select {
 }
 
 .session-item {
+  flex-shrink: 0;
   width: 100%;
   text-align: left;
   padding: 0.55rem 0.65rem;
@@ -429,6 +438,7 @@ select {
 }
 
 .delta-card {
+  flex: 0 0 auto;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel);
@@ -529,7 +539,7 @@ select {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.75rem;
-  margin: 0;
+  margin: 0.9rem 0 0 0;
 }
 
 .perm-fieldset legend {
