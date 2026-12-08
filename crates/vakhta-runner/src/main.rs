@@ -780,7 +780,7 @@ async fn handle_steer(
         }
     }
 
-    let _ = send_json_request_with_headers(
+    let post_res = send_json_request_with_headers(
         &client,
         Method::POST,
         &format!("/v1/sessions/{session_id}/deltas"),
@@ -794,7 +794,11 @@ async fn handle_steer(
         })),
         &auth_headers,
     )
-    .await?;
+    .await;
+    if let Err(CliError::Server { status: 404, .. }) = &post_res {
+        cfg.worker_pool.evict_session(&session_id).await;
+    }
+    post_res?;
 
     Ok(())
 }

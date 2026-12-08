@@ -67,6 +67,8 @@ local function saved_model_from_jsonl(path)
 end
 
 local session_file = os.getenv("VAKHTA_SESSION_FILE") or ""
+-- Ensure session.save() writes the JSONL checkpoint to session_file after every turn.
+psi.no_session = false
 local env_model = os.getenv("VAKHTA_INITIAL_MODEL")
 if env_model == "" then env_model = nil end
 local env_thinking = os.getenv("VAKHTA_INITIAL_THINKING")
@@ -339,8 +341,7 @@ impl PersistentPsiWorker {
             .map_err(|e| format!("write persistent psi harness script: {e}"))?;
 
         let mut cmd = Command::new(agent_cmd);
-        cmd.arg("--no-session")
-            .arg("--eval=dofile(os.getenv('VAKHTA_HARNESS_SCRIPT'))")
+        cmd.arg("--eval=dofile(os.getenv('VAKHTA_HARNESS_SCRIPT'))")
             .env("VAKHTA_HARNESS_SCRIPT", &harness_path)
             .env("VAKHTA_SESSION_FILE", jsonl_path)
             .env("PSI_MARKDOWN", "0")
@@ -673,6 +674,22 @@ impl SessionWorkerPool {
             }
         }
         live
+    }
+
+    /// Shut down and remove the cached worker for `session_id` (e.g. when deleted).
+    pub async fn evict_session(&self, session_id: &str) {
+        let existing = {
+            let mut map = self.workers.lock().await;
+            map.remove(session_id)
+        };
+        if let Some(worker_arc) = existing {
+            let mut worker = worker_arc.lock().await;
+            eprintln!(
+                "vakhta-runner: evicting persistent psi worker for deleted session={} pid={:?}",
+                session_id, worker.pid
+            );
+            worker.shutdown().await;
+        }
     }
 
     /// Gracefully shut down every cached persistent worker (called on runner exit).
