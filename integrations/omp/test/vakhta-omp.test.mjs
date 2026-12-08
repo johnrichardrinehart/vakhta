@@ -15,7 +15,10 @@ import {
   resolveDefaultToolsLocality,
   resolveVakhtaEnv,
 } from "../env.mjs";
-import { extractBlobSha256Digests } from "../driver.mjs";
+import {
+  extractBlobSha256Digests,
+  writeDriverCheckpointFile,
+} from "../driver.mjs";
 import vakhtaExtension, {
   BELOW_WIDGET_KEY,
   CUSTOM_MESSAGE_TYPE,
@@ -1045,9 +1048,9 @@ describe("vakhta omp extension lifecycle", () => {
         [seedBlob],
       );
 
-      // 2. LLM shim provider registered and preferred model selected
-      assert.ok(registeredProviders.has("vakhta-claude-pro-max"));
-      assert.equal(currentModel.provider, "vakhta-claude-pro-max");
+      // 2. LLM shim provider registered under unified "vakhta" provider and preferred model selected
+      assert.ok(registeredProviders.has("vakhta"));
+      assert.equal(currentModel.provider, "vakhta");
       assert.equal(currentModel.id, "claude-opus-5-5");
 
       // 3. Remote MCP tools discovered, registered, and swapped into activeTools
@@ -1113,7 +1116,7 @@ describe("vakhta omp extension lifecycle", () => {
       // 8. Detach releases lease, restores local tools, unregisters provider, restores model & local session
       await vakhtaCmd.handler("detach", harness.ctx);
       assert.deepEqual(activeTools, ["bash", "read", "write", "vakhta"]);
-      assert.deepEqual(unregisteredProviders, ["vakhta-claude-pro-max"]);
+      assert.deepEqual(unregisteredProviders, ["vakhta"]);
       assert.equal(currentModel.id, "gemini-4-carbon");
       assert.equal(
         switchedPaths[switchedPaths.length - 1],
@@ -1132,6 +1135,159 @@ describe("vakhta omp extension lifecycle", () => {
       assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "release"));
       assert.ok(invocations.some((a) => a[0] === "llm-shim" && a[1] === "sess-alpha"));
       assert.ok(invocations.some((a) => a[0] === "mcp" && a[1] === "sess-alpha"));
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rewrites remote header.cwd and model_change, prompts on 409 conflict to kick or view RO, and falls back to RO on 403", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-conflict-"));
+    const logPath = join(dir, "invocations.jsonl");
+
+    // 1. writeDriverCheckpointFile handles leading title entry, always aligns cwd, and rewrites model_change.
+    const ckptWithTitle = [
+      JSON.stringify({ type: "title", v: 1, title: "remote title" }),
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "remote-1",
+        cwd: "/root",
+      }),
+      JSON.stringify({
+        type: "model_change",
+        id: "mc1",
+        model: "anthropic/claude-opus-5-5",
+      }),
+      "",
+    ].join("\n");
+    const written = writeDriverCheckpointFile(
+      "sess-cwd",
+      { session: { session_id: "sess-cwd", host_id: "uz801-0" } },
+      ckptWithTitle,
+      [],
+      {
+        mirrorDir: join(dir, "mirrors"),
+        cwd: "/tmp/local-tab-home",
+        provider: "vakhta",
+        model: "claude-opus-5-5",
+      },
+    );
+    assert.equal(written.fromCheckpoint, true);
+    const parsedLines = readFileSync(written.filePath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(parsedLines[1].cwd, "/tmp/local-tab-home");
+    assert.equal(parsedLines[1].remoteCwd, "/root");
+    assert.equal(parsedLines[2].model, "vakhta/claude-opus-5-5");
+
+    // 2. Mock vakhta returning 409 unless --force is passed (for sess-alpha) and 403 for sess-beta.
+    const mockBin = join(dir, "mock-conflict-vakhta");
+    writeFileSync(
+      mockBin,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+const cmd = args[0];
+if (cmd === "sessions") {
+  console.log(JSON.stringify([
+    { classification: { group: "ops", facet: "a" }, session: { session_id: "sess-alpha", host_id: "uz801-0", epoch: 2, status: "active", deltas: [] } },
+    { classification: { group: "ops", facet: "b" }, session: { session_id: "sess-beta", host_id: "uz801-1", epoch: 1, status: "active", deltas: [] } }
+  ]));
+  process.exit(0);
+}
+if (cmd === "driver" && args[1] === "acquire") {
+  const sid = args[2];
+  if (sid === "sess-beta") {
+    console.error('error: server returned HTTP 403: {"error":"ephemeral tab grant does not include privilege session:steer"}');
+    process.exit(1);
+  }
+  if (!args.includes("--force")) {
+    console.error('error: server returned HTTP 409: {"error":"session sess-alpha is already driven by omp-other-99 (pass force to take over)"}');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    session: { session_id: sid, host_id: "uz801-0", epoch: 3, status: "active" },
+    lease: { driver_id: "omp-test", epoch: 3, tool_locality: "remote" },
+    checkpoint_text: JSON.stringify({ type: "session", version: 3, id: "vakhta-" + sid, cwd: "/root" }) + "\\n"
+  }));
+  process.exit(0);
+}
+if (cmd === "driver") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (cmd === "llm-shim") {
+  console.log(JSON.stringify({ bind_addr: "127.0.0.1:41235", port: 41235, local_token: "tok", session_id: args[1], routes: [] }));
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
+}
+if (cmd === "mcp") {
+  process.exit(1);
+}
+if (cmd === "attach") {
+  console.log(JSON.stringify({ event: "connected", session_id: args[args.length - 1], read_only: true, since_seq: 0 }));
+  console.log(JSON.stringify({
+    event: "delta",
+    delta: { session_id: args[args.length - 1], epoch: 1, seq: 1, kind: "turn_digest", summary: "Replayed history", payload: { exit_code: 0 }, timestamp_ms: 1700000000000 },
+    cas_output: "Full replayed history output"
+  }));
+  const keepAlive = setInterval(() => {}, 1000);
+  process.on("SIGTERM", () => { clearInterval(keepAlive); process.exit(0); });
+}
+`,
+      "utf8",
+    );
+    chmodSync(mockBin, 0o755);
+
+    const harness = createHarness();
+    const switchedPaths = [];
+    let currentSessionFile = join(dir, "local.jsonl");
+    writeFileSync(currentSessionFile, '{"type":"session","version":3,"id":"local"}\n');
+    harness.ctx.cwd = dir;
+    harness.ctx.sessionManager = { getSessionFile: () => currentSessionFile };
+    harness.ctx.switchSession = async (path) => {
+      switchedPaths.push(path);
+      currentSessionFile = path;
+      await harness.emit("session_switch", { type: "session_switch" });
+      return { cancelled: false };
+    };
+
+    const selectCalls = [];
+    harness.ctx.ui.select = async (title, items) => {
+      selectCalls.push({ title, items });
+      return items[0]; // choose "Take over driver lease (kick omp-other-99)"
+    };
+
+    try {
+      vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        env: { PATH: process.env.PATH, VAKHTA_SERVER_URL: "https://mock.local:8443" },
+        homeDir: dir,
+        mirrorDir: join(dir, "mirrors"),
+        driverHeartbeatIntervalMs: 60_000,
+      });
+
+      const vakhtaCmd = harness.commands.get("vakhta");
+
+      // 409 triggers interactive takeover prompt -> user picks kick -> retries with --force!
+      await vakhtaCmd.handler("attach sess-alpha", harness.ctx);
+      assert.equal(selectCalls.length, 1);
+      assert.ok(selectCalls[0].title.includes("omp-other-99"));
+      assert.ok(selectCalls[0].items[0].includes("kick omp-other-99"));
+      assert.ok(switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"));
+
+      // 403 automatically falls back to --ro native mirror so history still replays!
+      await vakhtaCmd.handler("attach sess-beta", harness.ctx);
+      await waitFor(() => {
+        const latest = switchedPaths[switchedPaths.length - 1];
+        return latest && readFileSync(latest, "utf8").includes("Full replayed history output");
+      });
+
+      await vakhtaCmd.handler("detach", harness.ctx);
     } finally {
       await harness.emit("session_shutdown", {});
       rmSync(dir, { recursive: true, force: true });

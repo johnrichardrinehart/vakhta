@@ -115,13 +115,25 @@ impl PtyProcess {
         }
         if self.child_pid > 0 {
             unsafe {
-                // Kill entire session process group created by setsid().
+                // Gracefully signal the session process group so interactive drivers (e.g. omp)
+                // can flush checkpoints and release driver leases before SIGKILL.
                 let _ = libc::kill(-self.child_pid, libc::SIGHUP);
                 let _ = libc::kill(-self.child_pid, libc::SIGTERM);
-                let _ = libc::kill(self.child_pid, libc::SIGKILL);
-                let _ = libc::kill(-self.child_pid, libc::SIGKILL);
                 let mut status: libc::c_int = 0;
-                let _ = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+                let mut exited = false;
+                for _ in 0..20 {
+                    let res = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+                    if res != 0 {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !exited {
+                    let _ = libc::kill(-self.child_pid, libc::SIGKILL);
+                    let _ = libc::kill(self.child_pid, libc::SIGKILL);
+                    let _ = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+                }
             }
             self.child_pid = -1;
         }
@@ -291,6 +303,25 @@ impl TabShellManager {
             .shell_path
             .split(':')
             .any(|dir| !dir.is_empty() && Path::new(dir).join("omp").is_file());
+
+        if has_omp {
+            let omp_agent_dir = home_dir.join(".omp").join("agent");
+            if fs::create_dir_all(&omp_agent_dir).is_ok() {
+                let config_path = omp_agent_dir.join("config.yml");
+                if !config_path.exists() {
+                    let config_body = concat!(
+                        "setupVersion: 99\n",
+                        "startup:\n",
+                        "  setupWizard: false\n",
+                        "  checkUpdate: false\n",
+                        "  changelogMode: never\n",
+                        "enabledModels:\n",
+                        "  - \"vakhta/*\"\n",
+                    );
+                    let _ = fs::write(&config_path, config_body);
+                }
+            }
+        }
 
         let (master_fd, child_pid) = spawn_sandbox_pty(
             &self.config.shell_bin,

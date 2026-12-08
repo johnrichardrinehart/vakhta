@@ -2644,12 +2644,24 @@ async fn driver_acquire(
         .map(extract_blob_sha256_digests)
         .unwrap_or_default();
 
+    let preferred_model = session_snapshot.preferred_model.clone().or_else(|| {
+        session_snapshot.deltas.iter().rev().find_map(|d| {
+            d.payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+    });
+
     Ok(Json(serde_json::json!({
         "lease": lease,
         "session": session_snapshot,
         "checkpoint_cas_digest": session_snapshot.checkpoint_cas_digest,
         "checkpoint_text": checkpoint_text,
         "blob_digests": blob_digests,
+        "preferred_model": preferred_model,
     })))
 }
 
@@ -4316,10 +4328,48 @@ async fn revoke_tab_request(
         }
     }
 
+    let now = now_ms();
     let revoked = cp
         .tab_access
-        .revoke_request(&id, req.reason, now_ms())
+        .revoke_request(&id, req.reason, now)
         .map_err(|msg| ApiError::new(StatusCode::NOT_FOUND, msg))?;
+
+    // Immediately release any driver leases held by this revoked tab's SPIFFE identity
+    // so another driver can attach without waiting for lease TTL expiration.
+    if let Some(ref spiffe_id) = revoked.grant_spiffe_id {
+        let released_deltas = {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            let mut deltas = Vec::new();
+            for session in guard.sessions.values_mut() {
+                if let Some(ref lease) = session.driver_lease {
+                    if lease.driver_spiffe_id == *spiffe_id {
+                        let driver_id = lease.driver_id.clone();
+                        let epoch = lease.epoch.value();
+                        if let Ok(delta) = session.release_driver_lease(
+                            &driver_id,
+                            epoch,
+                            None,
+                            Some("tab grant revoked".to_string()),
+                            now,
+                        ) {
+                            deltas.push(delta);
+                        }
+                    }
+                }
+            }
+            if !deltas.is_empty() {
+                let _ = cp.persist_locked(&mut guard);
+            }
+            deltas
+        };
+        if !released_deltas.is_empty() {
+            for delta in &released_deltas {
+                cp.publish_delta(delta);
+            }
+            cp.runner_pool.notify();
+        }
+    }
+
     Ok(Json(revoked))
 }
 
@@ -5525,6 +5575,30 @@ fn is_readonly_mcp_tool(tool_name: &str) -> bool {
     )
 }
 
+fn authorize_session_mcp(
+    cp: &ControlPlane,
+    peer: Option<&MtlsPeerIdentity>,
+    headers: &HeaderMap,
+    sid: &SessionId,
+) -> Result<(), ApiError> {
+    let principal = cp.caller_principal(peer, headers)?;
+    let session = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let res = cp.session_authz_resource(&session);
+    if cp
+        .authorize(&principal, VakhtaAction::SessionAttachPty, res.clone())
+        .is_ok()
+    {
+        return Ok(());
+    }
+    cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
+    Ok(())
+}
+
 async fn session_mcp(
     State(cp): State<Arc<ControlPlane>>,
     peer: Option<Extension<MtlsPeerIdentity>>,
@@ -5549,7 +5623,7 @@ async fn session_mcp(
     };
 
     let sid = SessionId::new(id.clone());
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    authorize_session_mcp(&cp, peer.as_deref(), &headers, &sid)?;
 
     if method.starts_with("notifications/") && req.get("id").is_none() {
         return Ok(Json(serde_json::json!({

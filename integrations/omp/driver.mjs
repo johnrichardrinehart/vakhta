@@ -102,16 +102,28 @@ function sanitizeSessionFileName(sessionId) {
   return String(sessionId || "session").replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
+function findSessionHeaderIndex(lines) {
+  const limit = Math.min(lines.length, 5);
+  for (let i = 0; i < limit; i += 1) {
+    const trimmed = lines[i]?.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && parsed.type === "session") {
+        return i;
+      }
+    } catch {
+      return -1;
+    }
+  }
+  return -1;
+}
+
 function isValidOmpSessionJsonl(text) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return false;
-  const firstLine = trimmed.split(/\r?\n/, 1)[0];
-  try {
-    const parsed = JSON.parse(firstLine);
-    return parsed && typeof parsed === "object" && parsed.type === "session";
-  } catch {
-    return false;
-  }
+  const lines = trimmed.split(/\r?\n/, 6);
+  return findSessionHeaderIndex(lines) !== -1;
 }
 
 /**
@@ -141,30 +153,59 @@ export function writeDriverCheckpointFile(
       `${sanitizeSessionFileName(sessionId)}.jsonl`,
     );
 
-    // Ensure the session header carries a clear vakhta title so omp's header
-    // displays the attached session ID and host cleanly.
-    const lines = String(checkpointText).replace(/\r\n/g, "\n").split("\n");
-    try {
-      const header = JSON.parse(lines[0]);
-      const session = sessionMeta?.session ?? sessionMeta ?? {};
-      const host =
-        session.host_id && session.host_id !== "unassigned"
-          ? session.host_id
-          : "pool";
-      const pin = session.pinned_host_id ? " pinned" : "";
-      if (!header.title) {
-        header.title = `vakhta: ${sessionId} (${host}${pin})`;
-        header.titleSource = "user";
+    // Normalize the session header so omp accepts the cross-host/cross-tab file:
+    // omp rejects switchSession with SESSION_CWD_CHANGE_REJECTED if header.cwd
+    // differs from the active local cwd, so always align header.cwd to local cwd.
+    const lines = String(checkpointText)
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .filter((l) => l.trim().length > 0);
+    const headerIdx = findSessionHeaderIndex(lines);
+    if (headerIdx !== -1) {
+      try {
+        const header = JSON.parse(lines[headerIdx]);
+        const session = sessionMeta?.session ?? sessionMeta ?? {};
+        const host =
+          session.host_id && session.host_id !== "unassigned"
+            ? session.host_id
+            : "pool";
+        const pin = session.pinned_host_id ? " pinned" : "";
+        if (!header.title) {
+          header.title = `vakhta: ${sessionId} (${host}${pin})`;
+          header.titleSource = "user";
+        }
+        const targetCwd = options.cwd || process.cwd();
+        if (header.cwd && header.cwd !== targetCwd && !header.remoteCwd) {
+          header.remoteCwd = header.cwd;
+        }
+        header.cwd = targetCwd;
+        lines[headerIdx] = JSON.stringify(header);
+      } catch {
+        // Leave header unmodified if parsing unexpectedly fails.
       }
-      if (!header.cwd && options.cwd) {
-        header.cwd = options.cwd;
-      }
-      lines[0] = JSON.stringify(header);
-    } catch {
-      // Leave header unmodified if parsing unexpectedly fails.
     }
 
-    const content = `${lines.filter((l) => l.length > 0).join("\n")}\n`;
+    // Rewrite recorded model_change entries to the active session-bound provider/model
+    // when provided so omp's switchSession does not fail restoring an unconfigured provider.
+    if (options.provider && options.model) {
+      const boundModel = `${options.provider}/${options.model}`;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (i === headerIdx) continue;
+        try {
+          const entry = JSON.parse(lines[i]);
+          if (entry && entry.type === "model_change") {
+            entry.model = boundModel;
+            if ("provider" in entry) entry.provider = options.provider;
+            if ("modelId" in entry) entry.modelId = options.model;
+            lines[i] = JSON.stringify(entry);
+          }
+        } catch {
+          // Leave malformed line untouched.
+        }
+      }
+    }
+
+    const content = `${lines.join("\n")}\n`;
     const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
@@ -253,6 +294,7 @@ export function buildProviderConfig(route, localToken) {
       id,
       name,
       api,
+      baseUrl: route.base_url,
       reasoning: true,
       input: ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -271,6 +313,35 @@ export function buildProviderConfig(route, localToken) {
     baseUrl: route.base_url,
     apiKey: localToken,
     api,
+    models,
+  };
+}
+
+/**
+ * Merge all `vakhta llm-shim --json` routes into a single unified `"vakhta"`
+ * provider configuration so every brokered model appears as `vakhta/<model>`.
+ */
+export function buildUnifiedVakhtaProviderConfig(routes, localToken) {
+  const validRoutes = Array.isArray(routes)
+    ? routes.filter((r) => r?.name && r?.base_url)
+    : [];
+  if (validRoutes.length === 0) return null;
+
+  const seenIds = new Set();
+  const models = [];
+  for (const route of validRoutes) {
+    const cfg = buildProviderConfig(route, localToken);
+    for (const m of cfg.models) {
+      if (!m.id || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      models.push(m);
+    }
+  }
+  const first = validRoutes[0];
+  return {
+    baseUrl: first.base_url,
+    apiKey: localToken,
+    api: protocolToOmpApi(first.protocol),
     models,
   };
 }
@@ -304,7 +375,10 @@ export function selectPreferredOmpModel(
     );
     if (partial) return partial;
   }
-  return candidates[0];
+  const preferredDefault =
+    candidates.find((m) => /opus/i.test(m.id)) ||
+    candidates.find((m) => /sonnet/i.test(m.id));
+  return preferredDefault || candidates[0];
 }
 
 /**
