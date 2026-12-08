@@ -10,9 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::llm_shim::LlmLoopbackShim;
 use crate::stream::{ParsedPsiEvent, TurnStreamPublisher};
-use vakhta_client::ModelRecommendation;
+use vakhta_client::{LlmLoopbackShim, ModelRecommendation};
 
 /// Sentinel prefix separating structured harness events from arbitrary stdout prints.
 pub const HARNESS_EVENT_PREFIX: &str = "\x1eVAKHTA:";

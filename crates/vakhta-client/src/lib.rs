@@ -1,3 +1,6 @@
+pub mod llm_shim;
+pub use llm_shim::LlmLoopbackShim;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

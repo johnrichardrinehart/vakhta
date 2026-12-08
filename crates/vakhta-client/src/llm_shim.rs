@@ -16,7 +16,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
-use vakhta_client::{
+
+use crate::{
     CliError, ModelRecommendation, PublicLlmRoute, VakhtaClient, fetch_public_routes,
     send_json_request_with_headers,
 };
@@ -33,7 +34,7 @@ struct ShimState {
     local_token: String,
 }
 
-pub(crate) struct LlmLoopbackShim {
+pub struct LlmLoopbackShim {
     port: u16,
     local_token: String,
     client: VakhtaClient,
@@ -142,13 +143,22 @@ fn should_strip_response_header(name: &str) -> bool {
 }
 
 impl LlmLoopbackShim {
-    pub(crate) async fn start(
+    pub async fn start(
+        client: VakhtaClient,
+        auth_headers: Vec<(&'static str, String)>,
+        routes: Vec<PublicLlmRoute>,
+    ) -> Result<Self, CliError> {
+        Self::start_on("127.0.0.1:0", client, auth_headers, routes).await
+    }
+
+    pub async fn start_on(
+        bind_addr: &str,
         client: VakhtaClient,
         auth_headers: Vec<(&'static str, String)>,
         routes: Vec<PublicLlmRoute>,
     ) -> Result<Self, CliError> {
         let local_token = generate_local_token()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind(bind_addr).await?;
         let port = listener.local_addr()?.port();
         let shared_routes = Arc::new(RwLock::new(routes));
 
@@ -182,15 +192,17 @@ impl LlmLoopbackShim {
         })
     }
 
-    pub(crate) fn port(&self) -> u16 {
+    #[must_use]
+    pub fn port(&self) -> u16 {
         self.port
     }
 
-    pub(crate) fn routes(&self) -> Vec<PublicLlmRoute> {
+    #[must_use]
+    pub fn routes(&self) -> Vec<PublicLlmRoute> {
         self.routes.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub(crate) async fn refresh_routes(&self) -> Vec<PublicLlmRoute> {
+    pub async fn refresh_routes(&self) -> Vec<PublicLlmRoute> {
         if let Ok(Some(live)) = fetch_public_routes(&self.client, &self.auth_headers).await {
             if let Ok(mut guard) = self.routes.write() {
                 *guard = live.clone();
@@ -200,12 +212,21 @@ impl LlmLoopbackShim {
         self.routes()
     }
 
-    #[cfg(test)]
-    pub(crate) fn local_token(&self) -> &str {
+    #[must_use]
+    pub fn local_token(&self) -> &str {
         &self.local_token
     }
 
-    pub(crate) fn env_removals(&self) -> Vec<&'static str> {
+    #[must_use]
+    pub fn route_base_url(&self, session_id: &str, route_name: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/s/{session_id}/r/{route_name}",
+            self.port
+        )
+    }
+
+    #[must_use]
+    pub fn env_removals(&self) -> Vec<&'static str> {
         let mut removals = Vec::new();
         let routes = self.routes();
         let has_anthropic = routes.iter().any(|route| {
@@ -218,7 +239,7 @@ impl LlmLoopbackShim {
         removals
     }
 
-    pub(crate) fn local_env_for_session(
+    pub fn local_env_for_session(
         &self,
         session_id: &str,
         rec: Option<&ModelRecommendation>,
@@ -277,7 +298,7 @@ impl LlmLoopbackShim {
         envs
     }
 
-    pub(crate) fn apply_to_command(
+    pub fn apply_to_command(
         &self,
         cmd: &mut Command,
         session_id: &str,
@@ -533,9 +554,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::Value;
-    use vakhta_client::LlmModelSpec;
 
     use super::*;
+    use crate::LlmModelSpec;
 
     fn sample_routes() -> Vec<PublicLlmRoute> {
         vec![

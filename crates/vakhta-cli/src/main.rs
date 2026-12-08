@@ -13,9 +13,10 @@ use rustls::crypto::aws_lc_rs;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
-    CliError, ClientConnectionConfig, VakhtaClient, build_auth_headers, format_llm_budgets_styled,
-    format_llm_routes_styled, get_raw_bytes_with_headers, parse_budget_report_value,
-    parse_public_routes_value, post_raw_bytes_with_headers, send_json_request_with_headers,
+    CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient, build_auth_headers,
+    fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
+    get_raw_bytes_with_headers, parse_budget_report_value, parse_public_routes_value,
+    post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -318,6 +319,18 @@ enum Commands {
     Cas {
         #[command(subcommand)]
         action: CasCommands,
+    },
+
+    /// Start a local session-bound LLM loopback proxy forwarding to vakhtad's LLM gateway.
+    LlmShim {
+        /// Session identifier bound to this loopback shim.
+        id: String,
+        /// Local bind address (defaults to ephemeral `127.0.0.1:0`).
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: String,
+        /// Output readiness info as a single JSON line on stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -3386,6 +3399,75 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             }
         },
+        Commands::LlmShim {
+            id,
+            bind,
+            json: as_json,
+        } => {
+            let routes = fetch_public_routes(&client, &auth_headers)
+                .await?
+                .unwrap_or_default();
+            let shim =
+                LlmLoopbackShim::start_on(&bind, client.clone(), auth_headers.clone(), routes)
+                    .await?;
+            let route_views: Vec<Value> = shim
+                .routes()
+                .into_iter()
+                .map(|r| {
+                    let base_url = shim.route_base_url(&id, &r.name);
+                    json!({
+                        "name": r.name,
+                        "protocol": r.protocol,
+                        "base_url": base_url,
+                        "base_url_env": r.base_url_env,
+                        "api_key_env": r.api_key_env,
+                        "model_env": r.model_env,
+                        "models": r.models,
+                    })
+                })
+                .collect();
+            let ready = json!({
+                "bind_addr": format!("127.0.0.1:{}", shim.port()),
+                "port": shim.port(),
+                "local_token": shim.local_token(),
+                "session_id": id,
+                "routes": route_views,
+            });
+            if as_json {
+                println!("{}", serde_json::to_string(&ready)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&ready)?);
+            }
+            let _ = std::io::stdout().flush();
+
+            // Periodically refresh routes and exit cleanly on SIGINT/SIGTERM or stdin EOF.
+            let mut refresh_tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let mut stdin = tokio::io::stdin();
+            let mut stdin_buf = [0u8; 64];
+            loop {
+                tokio::select! {
+                    _ = refresh_tick.tick() => {
+                        let _ = shim.refresh_routes().await;
+                    }
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = async {
+                        if let Some(ref mut sig) = sigterm {
+                            sig.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => break,
+                    res = tokio::io::AsyncReadExt::read(&mut stdin, &mut stdin_buf) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

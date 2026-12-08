@@ -1,4 +1,3 @@
-mod llm_shim;
 mod pty;
 mod stream;
 mod worker;
@@ -19,13 +18,12 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
 use vakhta_client::{
-    CliError, ClientConnectionConfig, ModelRecommendation, VakhtaClient, build_auth_headers,
-    fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
+    CliError, ClientConnectionConfig, LlmLoopbackShim, ModelRecommendation, VakhtaClient,
+    build_auth_headers, fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
     post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
-use crate::llm_shim::LlmLoopbackShim;
 use crate::pty::PtyManager;
 use crate::stream::{
     NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,

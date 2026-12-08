@@ -2818,12 +2818,15 @@ dependencies = [
 name = "vakhta-client"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
