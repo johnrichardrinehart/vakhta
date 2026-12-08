@@ -12,6 +12,7 @@
 ## Architecture decisions
 
 - [ADR 0001: Exclusive Driver Takeover and Native MCP-over-mTLS](docs/adr/0001-driver-takeover-and-mcp-over-mtls.md): Session driver handoff, session-bound LLM gateway, canonical CAS blobs, and why `vakhta` selects dynamic MCP `tools/list` over opaque mTLS stream/exec.
+- [Specification: Driver Takeover, Session-Bound LLM Shim, and Native MCP-over-mTLS](docs/specs/driver-takeover-and-mcp-over-mtls.md): Wire contracts, control-plane state, runner MCP server, CAS blob syncing, and harness integration phases.
 
 ## Build and verify
 
