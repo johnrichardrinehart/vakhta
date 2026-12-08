@@ -4684,7 +4684,7 @@ async fn list_runners(
     headers: HeaderMap,
 ) -> Result<Json<Vec<RunnerView>>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let visible: Vec<RunnerView> = cp
+    let mut visible: Vec<RunnerView> = cp
         .runner_pool
         .list(now_ms())
         .into_iter()
@@ -4702,6 +4702,19 @@ async fn list_runners(
             )
         })
         .collect();
+    if !visible.is_empty() {
+        let guard = cp.inner.read().expect("control plane lock poisoned");
+        for runner in &mut visible {
+            for session in guard.sessions.values() {
+                if session.status == SessionStatus::Active
+                    && !session.halted_by_revocation
+                    && session.host_id == runner.host_id
+                {
+                    runner.active_sessions.insert(session.session_id.clone());
+                }
+            }
+        }
+    }
     Ok(Json(visible))
 }
 
