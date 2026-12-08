@@ -16,6 +16,7 @@ import vakhtaExtension, {
   WIDGET_KEY,
   tokenizeArgs,
 } from "../index.mjs";
+import { buildNativeOmpSessionLines } from "../session-mirror.mjs";
 import {
   applyStreamEvent,
   createAttachedState,
@@ -534,6 +535,157 @@ describe("vakhta omp extension lifecycle", () => {
             c.args.includes("sess-beta"),
         ),
       );
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("mirrors full history into native omp v3 session JSONL via switchSession and restores local session on detach", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-native-"));
+    const logPath = join(dir, "invocations.jsonl");
+    const mockBin = createMockVakhtaBin(dir, logPath);
+    const harness = createHarness();
+    const switchedPaths = [];
+    let editorDraft = "draft in progress";
+    let currentSessionFile = join(dir, "local-session.jsonl");
+    writeFileSync(
+      currentSessionFile,
+      '{"type":"session","version":3,"id":"local"}\n',
+      "utf8",
+    );
+
+    harness.ctx.cwd = dir;
+    harness.ctx.sessionManager = {
+      getSessionFile: () => currentSessionFile,
+    };
+    harness.ctx.ui.getEditorText = () => editorDraft;
+    harness.ctx.ui.setEditorText = (t) => {
+      editorDraft = t;
+    };
+    harness.ctx.switchSession = async (path) => {
+      switchedPaths.push(path);
+      currentSessionFile = path;
+      await harness.emit("session_switch", { type: "session_switch" });
+      return { cancelled: false };
+    };
+
+    try {
+      const built = buildNativeOmpSessionLines(
+        "sess-unit",
+        {
+          session: {
+            session_id: "sess-unit",
+            host_id: "uz801-0",
+            pinned_host_id: "uz801-0",
+          },
+        },
+        [
+          {
+            delta: {
+              seq: 1,
+              kind: "steering_applied",
+              payload: { prompt: "Check uptime" },
+              timestamp_ms: 1700000000000,
+            },
+            casOutput: null,
+          },
+          {
+            delta: {
+              seq: 2,
+              kind: "tool_call",
+              payload: {
+                tool_name: "bash",
+                tool_call_id: "tc-1",
+                arguments: { command: "uptime" },
+              },
+              timestamp_ms: 1700000000100,
+            },
+            casOutput: null,
+          },
+          {
+            delta: {
+              seq: 3,
+              kind: "tool_result",
+              payload: {
+                tool_name: "bash",
+                tool_call_id: "tc-1",
+                is_error: false,
+              },
+              timestamp_ms: 1700000000200,
+            },
+            casOutput: "up 2 days",
+          },
+          {
+            delta: {
+              seq: 4,
+              kind: "turn_digest",
+              summary: "Short",
+              payload: { model: "claude-sonnet-5-5", exit_code: 0 },
+              timestamp_ms: 1700000000300,
+            },
+            casOutput: "System has been up 2 days.",
+          },
+        ],
+      );
+      assert.equal(built.messageCount, 4);
+      const parsedEntries = built.lines.map((l) => JSON.parse(l));
+      assert.equal(parsedEntries[0].type, "session");
+      assert.equal(parsedEntries[0].version, 3);
+      assert.equal(parsedEntries[1].message.role, "user");
+      assert.equal(parsedEntries[2].message.role, "assistant");
+      assert.equal(parsedEntries[2].message.content[0].type, "toolCall");
+      assert.equal(parsedEntries[3].message.role, "toolResult");
+      assert.equal(parsedEntries[4].message.role, "assistant");
+      assert.equal(
+        parsedEntries[4].message.content[0].text,
+        "System has been up 2 days.",
+      );
+
+      vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+        },
+        homeDir: dir,
+        mirrorDir: join(dir, "mirrors"),
+        hydrationDebounceMs: 25,
+      });
+
+      await harness.emit("session_start", {});
+      const vakhtaCmd = harness.commands.get("vakhta");
+      await vakhtaCmd.handler("attach sess-alpha", harness.ctx);
+
+      await waitFor(() => {
+        const latest = switchedPaths[switchedPaths.length - 1];
+        return (
+          latest &&
+          readFileSync(latest, "utf8").includes(
+            "Full CAS response for sess-alpha",
+          )
+        );
+      });
+      assert.equal(harness.messages.length, 0);
+      assert.equal(editorDraft, "draft in progress");
+
+      await vakhtaCmd.handler("switch sess-beta", harness.ctx);
+      await waitFor(() => {
+        const latest = switchedPaths[switchedPaths.length - 1];
+        return (
+          latest &&
+          readFileSync(latest, "utf8").includes(
+            "Full CAS response for sess-beta",
+          )
+        );
+      });
+
+      await vakhtaCmd.handler("detach", harness.ctx);
+      assert.equal(
+        switchedPaths[switchedPaths.length - 1],
+        join(dir, "local-session.jsonl"),
+      );
+      assert.equal(harness.statuses.has(STATUS_KEY), false);
     } finally {
       await harness.emit("session_shutdown", {});
       rmSync(dir, { recursive: true, force: true });

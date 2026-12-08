@@ -12,6 +12,7 @@ import {
   unpinSession,
 } from "./client.mjs";
 import { resolveVakhtaEnv } from "./env.mjs";
+import { writeNativeSessionMirror } from "./session-mirror.mjs";
 import {
   applyStreamEvent,
   createAttachedState,
@@ -44,17 +45,16 @@ const SUBCOMMANDS = [
   "help",
 ];
 
-const DEFAULT_CATCHUP_DELTAS = 8;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
 const HELP_TEXT = [
   "vakhta omp plugin commands:",
   "  /vakhta                       Pick or list vakhta sessions",
   "  /vakhta sessions              List all vakhta sessions",
-  "  /vakhta attach [id] [--ro] [--all] [--since <seq>]",
-  "                                Attach omp to a session (or open picker if id omitted)",
-  "  /vakhta switch [id] [--ro]    Detach current session and attach another",
-  "  /vakhta detach                Detach and return omp prompt to local agent",
+  "  /vakhta attach [id] [--ro] [--since <seq>]",
+  "                                Attach omp natively to a session (or open picker)",
+  "  /vakhta switch [id] [--ro]    Switch native view to another vakhta session",
+  "  /vakhta detach                Detach and restore your previous local omp session",
   "  /vakhta new [--host <h>] [--pin] [--group <g>] [--facet <f>] [--no-attach] [prompt...]",
   "                                Create a new vakhta session and attach immediately",
   "  /vakhta steer [id] <prompt>   Send a one-shot steering prompt",
@@ -198,6 +198,17 @@ function defaultOperatorName() {
   }
 }
 
+function isConversationalDelta(delta) {
+  if (!delta) return false;
+  if (delta.kind === "steering_applied" || delta.kind === "turn_digest")
+    return true;
+  if (delta.kind === "tool_call" && delta.payload?.op !== "pty_open")
+    return true;
+  if (delta.kind === "tool_result" && delta.payload?.op !== "pty_close")
+    return true;
+  return false;
+}
+
 export default function vakhtaExtension(pi, testOptions = {}) {
   const cliOptions = {
     bin: testOptions.bin,
@@ -206,25 +217,47 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     homeDir: testOptions.homeDir,
     timeoutMs: testOptions.timeoutMs,
   };
+  const mirrorOptions = {
+    homeDir: testOptions.homeDir,
+    mirrorDir: testOptions.mirrorDir,
+  };
   const reconnectBaseDelayMs = testOptions.reconnectBaseDelayMs ?? 1500;
+  const hydrationDebounceMs = testOptions.hydrationDebounceMs ?? 120;
 
   let currentCtx = null;
+  let commandCtx = null;
   let attachedState = null;
+  let attachedMeta = null;
   let attachHandle = null;
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   let cachedSessions = [];
 
+  // Native session mirror state
+  let nativeMirrorActive = false;
+  let previousLocalSessionFile = null;
+  let hasSavedPreviousSession = false;
+  let mirrorRecords = new Map();
+  let initialHistoryMaxSeq = 0;
+  let internalSwitchDepth = 0;
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let refreshQueued = false;
+
+  const canUseNativeMirror = (ctx) =>
+    Boolean(ctx && typeof ctx.switchSession === "function");
+
   const syncUI = (ctx = currentCtx) => {
     if (!ctx?.hasUI) return;
     ctx.ui.setStatus(STATUS_KEY, renderStatusText(attachedState));
-    if (attachedState) {
-      ctx.ui.setWidget(WIDGET_KEY, renderWidgetLines(attachedState), {
-        placement: "aboveEditor",
-      });
-    } else {
-      ctx.ui.setWidget(WIDGET_KEY, undefined);
-    }
+    const lines = attachedState
+      ? renderWidgetLines(attachedState, { nativeMode: nativeMirrorActive })
+      : undefined;
+    ctx.ui.setWidget(
+      WIDGET_KEY,
+      lines,
+      lines ? { placement: "aboveEditor" } : undefined,
+    );
   };
 
   const postTranscript = (content, details = {}) => {
@@ -246,15 +279,19 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     }
   };
 
-  const clearReconnectTimer = () => {
+  const clearTimers = () => {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
   };
 
   const stopStream = () => {
-    clearReconnectTimer();
+    clearTimers();
     if (attachHandle) {
       const handle = attachHandle;
       attachHandle = null;
@@ -262,20 +299,130 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     }
   };
 
-  const detach = (ctx = currentCtx, options = {}) => {
-    const previousId = attachedState?.sessionId ?? null;
-    stopStream();
-    attachedState = null;
-    reconnectAttempts = 0;
-    syncUI(ctx);
-    if (previousId && !options.silent) {
-      postTranscript(
-        `[vakhta] detached from ${previousId}. Prompt restored to local omp agent.`,
+  const runInternalSwitch = async (fn) => {
+    internalSwitchDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      internalSwitchDepth -= 1;
+    }
+  };
+
+  const flushNativeMirror = async (ctx = commandCtx ?? currentCtx) => {
+    if (!nativeMirrorActive || !attachedState || !canUseNativeMirror(ctx))
+      return;
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      const targetSessionId = attachedState.sessionId;
+      const mirror = writeNativeSessionMirror(
+        targetSessionId,
+        attachedMeta,
+        Array.from(mirrorRecords.values()),
         {
-          event: "detached",
-          sessionId: previousId,
+          ...mirrorOptions,
+          cwd: ctx.cwd || process.cwd(),
+          provider: ctx.model?.provider,
+          model: ctx.model?.id,
+          api: ctx.model?.api,
         },
       );
+      const draft =
+        ctx.hasUI && typeof ctx.ui?.getEditorText === "function"
+          ? ctx.ui.getEditorText()
+          : "";
+      await runInternalSwitch(() => ctx.switchSession(mirror.filePath));
+      if (!attachedState || attachedState.sessionId !== targetSessionId) return;
+      if (draft && ctx.hasUI && typeof ctx.ui?.setEditorText === "function") {
+        ctx.ui.setEditorText(draft);
+      }
+      syncUI(ctx);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      notify(ctx, `vakhta native view refresh failed: ${msg}`, "warning");
+    } finally {
+      refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void flushNativeMirror(ctx);
+      }
+    }
+  };
+
+  const scheduleNativeRefresh = (immediate = false) => {
+    if (!nativeMirrorActive) return;
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (immediate) {
+      void flushNativeMirror();
+      return;
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      void flushNativeMirror();
+    }, hydrationDebounceMs);
+    refreshTimer.unref();
+  };
+
+  const detach = async (ctx = currentCtx, options = {}) => {
+    const previousId = attachedState?.sessionId ?? null;
+    const wasNative = nativeMirrorActive;
+    const restoreSessionFile = previousLocalSessionFile;
+    const shouldRestoreSession = Boolean(
+      wasNative && !options.skipSessionRestore && hasSavedPreviousSession,
+    );
+
+    stopStream();
+    attachedState = null;
+    attachedMeta = null;
+    nativeMirrorActive = false;
+    mirrorRecords = new Map();
+    initialHistoryMaxSeq = 0;
+    reconnectAttempts = 0;
+
+    if (!options.keepPreviousLocalSession) {
+      previousLocalSessionFile = null;
+      hasSavedPreviousSession = false;
+    }
+
+    syncUI(ctx);
+
+    if (shouldRestoreSession) {
+      const switchCtx = canUseNativeMirror(ctx) ? ctx : commandCtx;
+      if (
+        restoreSessionFile &&
+        switchCtx &&
+        typeof switchCtx.switchSession === "function"
+      ) {
+        try {
+          await runInternalSwitch(() =>
+            switchCtx.switchSession(restoreSessionFile),
+          );
+        } catch {
+          // Local session file may no longer exist; leave current view intact.
+        }
+      } else if (switchCtx && typeof switchCtx.newSession === "function") {
+        try {
+          await runInternalSwitch(() => switchCtx.newSession());
+        } catch {
+          // Best-effort clean local session restore.
+        }
+      }
+      syncUI(ctx);
+    }
+
+    if (previousId && !options.silent) {
+      if (!wasNative) {
+        postTranscript(
+          `[vakhta] detached from ${previousId}. Prompt restored to local omp agent.`,
+          { event: "detached", sessionId: previousId },
+        );
+      }
       notify(ctx, `Detached from vakhta session ${previousId}`, "info");
     }
     return previousId;
@@ -289,11 +436,50 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       onEvent: (evt) => {
         if (!attachedState || attachedState.sessionId !== sessionId) return;
         reconnectAttempts = 0;
+
+        if (evt.event === "delta" && evt.delta && nativeMirrorActive) {
+          const seq = evt.delta.seq ?? 0;
+          const prev = mirrorRecords.get(seq);
+          const casOutput =
+            typeof evt.cas_output === "string"
+              ? evt.cas_output
+              : (prev?.casOutput ?? null);
+          const changedContent =
+            !prev ||
+            (casOutput !== null && casOutput !== prev.casOutput) ||
+            evt.delta.summary !== prev.delta?.summary;
+          mirrorRecords.set(seq, { delta: evt.delta, casOutput });
+
+          const { widgetChanged, statusChanged } = applyStreamEvent(
+            attachedState,
+            evt,
+          );
+          if (widgetChanged || statusChanged) {
+            syncUI(ctx);
+          }
+
+          if (isConversationalDelta(evt.delta) && changedContent) {
+            const isLiveDelta = seq > initialHistoryMaxSeq;
+            const immediate =
+              isLiveDelta &&
+              (evt.delta.kind === "steering_applied" ||
+                evt.delta.kind === "turn_digest");
+            scheduleNativeRefresh(immediate);
+          } else if (
+            seq > initialHistoryMaxSeq &&
+            (evt.delta.kind === "migrated" ||
+              evt.delta.kind === "status_changed")
+          ) {
+            notify(ctx, `vakhta ${sessionId}: ${evt.delta.summary}`, "info");
+          }
+          return;
+        }
+
         const { widgetChanged, statusChanged, card } = applyStreamEvent(
           attachedState,
           evt,
         );
-        if (card) {
+        if (card && !nativeMirrorActive) {
           postTranscript(card.content, {
             event: "delta",
             sessionId,
@@ -348,6 +534,10 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   };
 
   const attachToSession = async (sessionId, options = {}, ctx = currentCtx) => {
+    if (canUseNativeMirror(ctx)) {
+      commandCtx = ctx;
+    }
+
     let entries = [];
     try {
       entries = await refreshSessionsCache();
@@ -356,38 +546,72 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     }
 
     const match = entries.find((e) => e?.session?.session_id === sessionId);
-    const nextSeq = match?.session?.next_seq ?? 1;
-    let sinceSeq = options.sinceSeq;
-    if (sinceSeq === undefined) {
-      sinceSeq = options.all
-        ? 0
-        : Math.max(0, nextSeq - 1 - DEFAULT_CATCHUP_DELTAS);
+    const historyDeltas = Array.isArray(match?.session?.deltas)
+      ? match.session.deltas
+      : [];
+    const historyMaxSeq = historyDeltas.reduce(
+      (max, d) => Math.max(max, Number(d?.seq ?? 0)),
+      0,
+    );
+
+    const useNative = canUseNativeMirror(ctx);
+
+    // Save the user's original local omp session file only on detached -> attached transition,
+    // so `/vakhta switch` across multiple remote sessions still detaches back to local omp.
+    if (useNative && !hasSavedPreviousSession) {
+      previousLocalSessionFile = ctx.sessionManager?.getSessionFile?.() ?? null;
+      hasSavedPreviousSession = true;
     }
 
     if (attachedState) {
-      detach(ctx, { silent: true });
+      await detach(ctx, {
+        silent: true,
+        skipSessionRestore: true,
+        keepPreviousLocalSession: true,
+      });
     }
 
-    attachedState = createAttachedState(
-      match ?? { session: { session_id: sessionId } },
-      {
-        sessionId,
-        readOnly: Boolean(options.readOnly),
-        sinceSeq,
-      },
-    );
-    reconnectAttempts = 0;
-    syncUI(ctx);
+    const sinceSeq = options.sinceSeq !== undefined ? options.sinceSeq : 0;
 
-    postTranscript(
-      `[vakhta] attached to ${sessionId} (${attachedState.hostId === "unassigned" ? "pool" : attachedState.hostId}${attachedState.pinnedHostId ? " pinned" : ""}, ${attachedState.readOnly ? "read-only" : "steer mode"}). Use /vakhta detach to return to local omp.`,
-      { event: "attached", sessionId, readOnly: attachedState.readOnly },
-    );
-    notify(
-      ctx,
-      `Attached to ${sessionId}${attachedState.readOnly ? " (read-only)" : ""}`,
-      "info",
-    );
+    attachedMeta = match ?? { session: { session_id: sessionId } };
+    attachedState = createAttachedState(attachedMeta, {
+      sessionId,
+      readOnly: Boolean(options.readOnly),
+      sinceSeq,
+    });
+    attachedState.lastSeq = Math.max(sinceSeq, historyMaxSeq);
+    nativeMirrorActive = useNative;
+    initialHistoryMaxSeq = historyMaxSeq;
+    mirrorRecords = new Map();
+    for (const d of historyDeltas) {
+      if (d && typeof d.seq === "number" && d.seq > sinceSeq) {
+        mirrorRecords.set(d.seq, { delta: d, casOutput: null });
+      }
+    }
+    reconnectAttempts = 0;
+
+    if (useNative) {
+      await flushNativeMirror(ctx);
+      notify(
+        ctx,
+        `Attached natively to ${sessionId} (${attachedState.hostId === "unassigned" ? "pool" : attachedState.hostId}${attachedState.readOnly ? ", read-only" : ""}) — /vakhta detach to return`,
+        "info",
+      );
+    } else {
+      syncUI(ctx);
+      postTranscript(
+        `[vakhta] attached to ${sessionId} (${attachedState.hostId === "unassigned" ? "pool" : attachedState.hostId}${attachedState.pinnedHostId ? " pinned" : ""}, ${attachedState.readOnly ? "read-only" : "steer mode"}). Use /vakhta detach to return to local omp.`,
+        { event: "attached", sessionId, readOnly: attachedState.readOnly },
+      );
+      notify(
+        ctx,
+        `Attached to ${sessionId}${attachedState.readOnly ? " (read-only)" : ""}`,
+        "info",
+      );
+    }
+
+    // Stream from `sinceSeq` (default 0) so all historical CAS artifacts hydrate into
+    // the native session mirror and live events continue seamlessly afterward.
     startStream(sessionId, sinceSeq, ctx);
   };
 
@@ -418,7 +642,6 @@ export default function vakhtaExtension(pi, testOptions = {}) {
 
   const handleAttachArgs = async (tokens, ctx) => {
     let readOnly = false;
-    let all = false;
     let sinceSeq;
     let sessionId = null;
 
@@ -427,7 +650,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       if (tok === "--ro" || tok === "--read-only") {
         readOnly = true;
       } else if (tok === "--all") {
-        all = true;
+        sinceSeq = 0;
       } else if (tok === "--since" || tok === "--since-seq") {
         const rawVal = tokens[++i];
         const parsed = Number.parseInt(rawVal, 10);
@@ -450,11 +673,12 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       if (!sessionId) return;
     }
 
-    await attachToSession(sessionId, { readOnly, all, sinceSeq }, ctx);
+    await attachToSession(sessionId, { readOnly, sinceSeq }, ctx);
   };
 
   const handleVakhtaCommand = async (rawArgs, ctx) => {
     currentCtx = ctx;
+    if (canUseNativeMirror(ctx)) commandCtx = ctx;
     const tokens = tokenizeArgs(rawArgs);
     const sub = tokens[0] ?? "";
     const rest = tokens.slice(1);
@@ -500,7 +724,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
           return;
 
         case "detach": {
-          const prev = detach(ctx);
+          const prev = await detach(ctx);
           if (!prev) {
             notify(
               ctx,
@@ -519,7 +743,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
           const lines = [
             `Vakhta server: ${env.VAKHTA_SERVER_URL || "http://127.0.0.1:8080"}${loadedFromFile ? ` (from ${envFile})` : ""}`,
             attachedState
-              ? `Attached: ${attachedState.sessionId} (host=${attachedState.hostId}${attachedState.pinnedHostId ? " pinned" : ""}, epoch=${attachedState.epoch}, seq=${attachedState.lastSeq}, mode=${attachedState.readOnly ? "read-only" : "steer"}, connected=${attachedState.connected})`
+              ? `Attached: ${attachedState.sessionId} (host=${attachedState.hostId}${attachedState.pinnedHostId ? " pinned" : ""}, epoch=${attachedState.epoch}, seq=${attachedState.lastSeq}, mode=${attachedState.readOnly ? "read-only" : "steer"}, view=${nativeMirrorActive ? "native" : "cards"}, connected=${attachedState.connected})`
               : "Attached: none (local omp mode)",
           ];
           postTranscript(lines.join("\n"));
@@ -553,7 +777,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             throw new Error("vakhta new response did not include session_id");
           }
           if (autoAttach) {
-            await attachToSession(createdId, { all: true }, ctx);
+            await attachToSession(createdId, { sinceSeq: 0 }, ctx);
           } else {
             postTranscript(`[vakhta] created session ${createdId}`);
           }
@@ -615,8 +839,10 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             attachedState.pinnedHostId = host;
             syncUI(ctx);
           }
-          postTranscript(
-            `[vakhta] pinned ${targetId} to ${host}${force ? " (forced)" : ""}`,
+          notify(
+            ctx,
+            `Pinned ${targetId} to ${host}${force ? " (forced)" : ""}`,
+            "info",
           );
           return;
         }
@@ -629,7 +855,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             attachedState.pinnedHostId = null;
             syncUI(ctx);
           }
-          postTranscript(`[vakhta] unpinned ${targetId}`);
+          notify(ctx, `Unpinned ${targetId}`, "info");
           return;
         }
 
@@ -638,9 +864,9 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             throw new Error("Usage: /vakhta rm <session-id...>");
           await removeSessions(rest, cliOptions);
           if (attachedState && rest.includes(attachedState.sessionId)) {
-            detach(ctx, { silent: true });
+            await detach(ctx, { silent: true });
           }
-          postTranscript(`[vakhta] removed ${rest.join(", ")}`);
+          notify(ctx, `Removed ${rest.join(", ")}`, "info");
           return;
         }
 
@@ -668,7 +894,6 @@ export default function vakhtaExtension(pi, testOptions = {}) {
         }
 
         default: {
-          // Treat `/vakhta <sess-id>` as a convenient shorthand for `/vakhta attach <sess-id>`.
           if (
             sub.startsWith("sess-") ||
             cachedSessions.some((e) => e?.session?.session_id === sub)
@@ -684,7 +909,9 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       notify(ctx, msg, "error");
-      postTranscript(`[vakhta error] ${msg}`, { event: "error" });
+      if (!nativeMirrorActive) {
+        postTranscript(`[vakhta error] ${msg}`, { event: "error" });
+      }
     }
   };
 
@@ -914,9 +1141,6 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       attachedState.lastError = msg;
       syncUI(ctx);
       notify(ctx, msg, "error");
-      postTranscript(`[vakhta error] steer ${targetId} failed: ${msg}`, {
-        event: "error",
-      });
     }
     return { handled: true };
   });
@@ -942,11 +1166,14 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   });
 
   pi.on("session_switch", (_event, ctx) => {
-    detach(ctx, { silent: true });
     currentCtx = ctx;
+    if (internalSwitchDepth > 0) return;
+    // User manually switched sessions (e.g. /resume or /new): detach without overriding
+    // their chosen destination session.
+    void detach(ctx, { silent: true, skipSessionRestore: true });
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    detach(ctx, { silent: true });
+    void detach(ctx, { silent: true, skipSessionRestore: true });
   });
 }

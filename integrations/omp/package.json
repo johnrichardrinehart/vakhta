@@ -13,6 +13,7 @@
     "index.mjs",
     "client.mjs",
     "env.mjs",
+    "session-mirror.mjs",
     "stream-state.mjs",
     "README.md"
   ],

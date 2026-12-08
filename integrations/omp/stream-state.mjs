@@ -331,22 +331,38 @@ export function renderStatusText(state) {
 export function renderWidgetLines(state, options = {}) {
   if (!state) return undefined;
   const maxLines = options.maxLines ?? 14;
+  const nativeMode = Boolean(options.nativeMode);
+  const fl = state.inFlight;
+  const hasLiveActivity = Boolean(
+    fl || state.pendingPrompt || state.lastError || !state.connected,
+  );
+
+  // In native session mirror mode, keep the screen clean when idle (the footer
+  // status pill still shows the attached session). Show the live widget only
+  // while streaming, connecting, waiting on a runner, or reporting an error.
+  if (nativeMode && !hasLiveActivity) {
+    return undefined;
+  }
+
   const dot = state.connected ? "●" : state.reconnecting ? "◌" : "○";
   const host = state.hostId === "unassigned" ? "<pool>" : state.hostId;
   const pin = state.pinnedHostId ? " pinned" : "";
   const mode = state.readOnly ? "READ-ONLY" : "STEER";
   const lines = [
     `vakhta ${dot} ${state.sessionId}  host=${host}${pin}  epoch=${state.epoch}  seq=${state.lastSeq}  [${mode}]`,
-    state.readOnly
-      ? "  observing live stream · /vakhta attach <id> for write · /vakhta switch · /vakhta detach"
-      : "  type any prompt to steer this session · /vakhta switch · /vakhta detach",
   ];
+  if (!nativeMode) {
+    lines.push(
+      state.readOnly
+        ? "  observing live stream · /vakhta attach <id> for write · /vakhta switch · /vakhta detach"
+        : "  type any prompt to steer this session · /vakhta switch · /vakhta detach",
+    );
+  }
 
   if (state.lastError) {
     lines.push(`  ! ${compactOneLine(state.lastError, 110)}`);
   }
 
-  const fl = state.inFlight;
   if (fl) {
     if (fl.thinking && !fl.text && fl.toolOrder.length === 0) {
       const thinkLines = fl.thinking.trim().split(/\r?\n/).slice(-2);

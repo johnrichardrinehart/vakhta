@@ -1,7 +1,7 @@
 # vakhta omp Extension
 
 This extension connects Oh My Pi (`omp`) to the `vakhta` CLI.
-You can attach to a remote `vakhta` session inside `omp`, drive it from the normal `omp` prompt, detach cleanly, and switch to another session.
+When you attach to a `vakhta` session, the extension mirrors the full remote session history into a native `omp` session view (native user messages, assistant responses, and tool calls), streams live activity above the editor while a turn runs, and restores your previous local `omp` session when you detach.
 
 ## Load the Extension
 
@@ -22,9 +22,9 @@ Set `VAKHTA_BIN` to override the `vakhta` executable path.
 | ------------------------------------------------------------ | ---------------------------------------------------- |
 | `/vakhta`                                                    | Open a session picker (interactive) or list sessions |
 | `/vakhta sessions`                                           | List all sessions grouped by classification          |
-| `/vakhta attach [id] [--ro] [--all] [--since <seq>]`         | Attach `omp` to a session                            |
-| `/vakhta switch [id] [--ro]`                                 | Detach the current session and attach another        |
-| `/vakhta detach`                                             | Detach and restore the local `omp` agent prompt      |
+| `/vakhta attach [id] [--ro] [--since <seq>]`                 | Attach `omp` natively to a session                   |
+| `/vakhta switch [id] [--ro]`                                 | Switch native view to another remote session         |
+| `/vakhta detach`                                             | Detach and restore your previous local `omp` session |
 | `/vakhta new [--host <h>] [--pin] [--no-attach] [prompt...]` | Create a session and attach                          |
 | `/vakhta steer [id] <prompt>`                                | Send one steering prompt without attaching           |
 | `/vakhta status`                                             | Show server URL and current attachment state         |
@@ -40,8 +40,8 @@ Shorthand commands `/vattach [id]` and `/vdetach` map to `/vakhta attach` and `/
 ## Attached Mode Behavior
 
 1. Run `/vakhta attach <session-id>` or `/vattach`.
-2. `omp` opens a live `vakhta attach --read-only --json` stream and shows streaming thinking, tool calls, tool results, and assistant text in a live widget above the editor.
-3. Durable deltas appear as transcript cards without triggering the local `omp` model.
-4. Type any normal prompt to forward it to `vakhta steer <session-id>`.
-5. Slash commands (`/vakhta detach`, `/vakhta switch <other-id>`, `/quit`) stay local.
-6. Run `/vakhta detach` to stop the stream and resume normal local `omp` conversation.
+2. `omp` remembers your current local session file, writes a native `omp` v3 session mirror from the full `vakhta` session history, and switches into it via `ctx.switchSession`.
+3. `vakhta attach --read-only --json` hydrates full CAS turn outputs and streams live thinking, tool calls, tool results, and assistant text in a transient above-editor widget while a turn is active.
+4. Completed prompts and responses refresh straight into the native `omp` transcript while preserving any draft text in the editor.
+5. Type any normal prompt to forward it to `vakhta steer <session-id>`. Slash commands stay local.
+6. Run `/vakhta switch <other-id>` to jump to another session, or `/vakhta detach` to stop the stream and snap back to your previous local `omp` session.
