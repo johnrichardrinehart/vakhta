@@ -11,10 +11,19 @@ use vakhta_relay::relay::{
 };
 use vakhta_relay::ws::{WsError, WsMessage, connect_websocket};
 
-async fn raw_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+async fn raw_http_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect relay");
     let body_bytes = body.unwrap_or("").as_bytes();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
     if body.is_some() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -38,7 +47,12 @@ async fn raw_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .expect("status code");
-    (status, body_part.to_string())
+    (status, head.to_string(), body_part.to_string())
+}
+
+async fn raw_http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let (status, _head, body_part) = raw_http_with_headers(addr, method, path, &[], body).await;
+    (status, body_part)
 }
 
 #[tokio::test]
@@ -80,10 +94,14 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
 
     let (status, portal_html) = raw_http(relay_addr, "GET", "/portal", None).await;
     assert_eq!(status, 200);
-    assert!(portal_html.contains("gvisor/netstack"));
-    assert!(portal_html.contains("/ws/udp"));
-    assert!(portal_html.contains("guest-ephemeral"));
-    assert!(portal_html.contains("X-Step-Up-Token"));
+    assert!(portal_html.contains("vakhta tabnet"));
+    assert!(portal_html.contains("/tabnet/wasm_exec.js"));
+    assert!(portal_html.contains("/tabnet/app.js"));
+
+    let (status, app_js) = raw_http(relay_addr, "GET", "/tabnet/app.js", None).await;
+    assert_eq!(status, 200);
+    assert!(app_js.contains("/ws/udp"));
+    assert!(app_js.contains("/v1/tabnet/sessions"));
 
     // 4. Reject invalid invite secret (401) and non-guest SPIFFE principal (403).
     let (status, _) = raw_http(
@@ -220,6 +238,7 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
         expires_at_ms: now_ms().saturating_sub(1_000),
         max_bytes: 1024,
         allowed_peers: vec![echo_addr],
+        scoped_session_id: None,
     };
     let expired_signed =
         sign_ticket(&expired_ticket, signing_secret.as_bytes()).expect("sign expired");
@@ -272,4 +291,256 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
 
     echo_task.abort();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn tabnet_readonly_bridge_enforces_tickets_scoping_and_serves_wasm_assets() {
+    use tokio::net::TcpListener;
+
+    // 1. Create a temporary tabnet asset directory containing dummy WASM + glue.
+    let tmp_dir = std::env::temp_dir().join(format!("vakhta-tabnet-test-{}", now_ms()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir tabnet dir");
+    std::fs::write(tmp_dir.join("tabnet.wasm"), b"\0asm\x01\0\0\0").expect("write wasm");
+    std::fs::write(tmp_dir.join("wasm_exec.js"), b"// go wasm_exec").expect("write wasm_exec");
+
+    // 2. Spawn a mock upstream vakhtad control plane over HTTP.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock cp");
+    let upstream_addr = upstream_listener.local_addr().expect("mock cp addr");
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let path = target.split('?').next().unwrap_or(target);
+
+                let (status, ct, body) = match (method, path) {
+                    ("GET", "/v1/sessions") => (
+                        "200 OK",
+                        "application/json",
+                        r#"[{"session":{"session_id":"sess-1","host_id":"uz801-0","pinned_host_id":"uz801-0","status":"active","epoch":1}},{"session":{"session_id":"sess-2","host_id":"framie","status":"active","epoch":1}}]"#,
+                    ),
+                    ("GET", "/v1/sessions/sess-1") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"session":{"session_id":"sess-1","host_id":"uz801-0","pinned_host_id":"uz801-0","status":"active","epoch":1},"deltas":[]}"#,
+                    ),
+                    ("GET", "/v1/sessions/sess-1/events") => (
+                        "200 OK",
+                        "text/event-stream; charset=utf-8",
+                        "id: 1\nevent: delta\ndata: {\"session_id\":\"sess-1\",\"epoch\":1,\"seq\":1,\"timestamp_ms\":1000,\"kind\":\"turn_digest\",\"summary\":\"short\",\"cas_digest\":\"deadbeef\",\"payload\":{}}\n\n",
+                    ),
+                    ("GET", "/v1/cas/deadbeef") => (
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "Full untruncated turn transcript from CAS\nLine 2",
+                    ),
+                    ("GET", "/v1/runners") => (
+                        "200 OK",
+                        "application/json",
+                        r#"[{"host_id":"uz801-0","alive":true,"capabilities":["shell","psi"]}]"#,
+                    ),
+                    ("POST", "/v1/stepup/challenge") => (
+                        "201 Created",
+                        "application/json",
+                        r#"{"challenge_id":"stp-1","status":"pending"}"#,
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#,
+                    ),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 3. Start vakhta-relay wired to the mock control plane and tabnet_dir.
+    let signing_secret = "tabnet-signing-secret";
+    let invite_secret = "tabnet-invite-secret";
+    let mut config = RelayConfig::new(
+        vec!["127.0.0.1:4242".parse().unwrap()],
+        signing_secret,
+        invite_secret,
+    );
+    config.tabnet_dir = Some(tmp_dir.clone());
+    config.control_plane = Some(vakhta_client::ClientConnectionConfig {
+        server: format!("http://{upstream_addr}"),
+        tls_ca: None,
+        tls_cert: None,
+        tls_key: None,
+    });
+    let server = RelayServer::bind("127.0.0.1:0".parse().unwrap(), config)
+        .await
+        .expect("bind relay");
+    let relay_addr = server.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    // 4. Verify /healthz reports WASM bundle + control-plane bridge active.
+    let (status, health) = raw_http(relay_addr, "GET", "/healthz", None).await;
+    assert_eq!(status, 200);
+    let health_json: serde_json::Value = serde_json::from_str(&health).expect("health json");
+    assert_eq!(health_json["tabnet_wasm"], true);
+    assert_eq!(health_json["control_plane_bridge"], true);
+
+    // 5. Verify static assets and path traversal rejection.
+    let (status, head, wasm_body) =
+        raw_http_with_headers(relay_addr, "GET", "/tabnet/tabnet.wasm", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(head.contains("application/wasm"));
+    assert!(wasm_body.starts_with("\0asm"));
+
+    let (status, _, glue) =
+        raw_http_with_headers(relay_addr, "GET", "/tabnet/wasm_exec.js", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(glue.contains("wasm_exec"));
+
+    let (status, _) = raw_http(relay_addr, "GET", "/tabnet/..%2Fsecret", None).await;
+    assert!(status == 400 || status == 404);
+    let (status, _) = raw_http(relay_addr, "GET", "/tabnet/../secret", None).await;
+    assert_eq!(status, 400);
+
+    // 6. Onboard with scoped_session_id = "sess-1".
+    let (status, onboard_body) = raw_http(
+        relay_addr,
+        "POST",
+        "/v1/guest/onboard",
+        Some(&format!(
+            r#"{{"invite_secret":"{invite_secret}","guest_spiffe_id":"spiffe://vakhta.internal/guest/watch-1","scoped_session_id":"sess-1","ttl_secs":120}}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let onboard: OnboardResponse = serde_json::from_str(&onboard_body).expect("decode onboard");
+    assert_eq!(onboard.scoped_session_id.as_deref(), Some("sess-1"));
+    assert!(
+        onboard
+            .portal_url
+            .contains("/portal?session=sess-1#ticket="),
+        "unexpected portal_url: {}",
+        onboard.portal_url
+    );
+
+    let auth = [("X-Vakhta-Relay-Ticket", onboard.ticket.as_str())];
+
+    // 7. Scoped /v1/tabnet/sessions returns ONLY sess-1.
+    let (status, _, sessions_body) =
+        raw_http_with_headers(relay_addr, "GET", "/v1/tabnet/sessions", &auth, None).await;
+    assert_eq!(status, 200);
+    let sessions: Vec<serde_json::Value> = serde_json::from_str(&sessions_body).expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session"]["session_id"], "sess-1");
+
+    // 8. Allowed session succeeds; out-of-scope session is rejected with 403.
+    let (status, _, sess_body) =
+        raw_http_with_headers(relay_addr, "GET", "/v1/tabnet/sessions/sess-1", &auth, None).await;
+    assert_eq!(status, 200);
+    assert!(sess_body.contains("uz801-0"));
+
+    let (status, _, _) =
+        raw_http_with_headers(relay_addr, "GET", "/v1/tabnet/sessions/sess-2", &auth, None).await;
+    assert_eq!(status, 403);
+
+    // 9. SSE stream, CAS full transcript, runners, and step-up challenge all succeed.
+    let (status, sse_head, sse_body) = raw_http_with_headers(
+        relay_addr,
+        "GET",
+        &format!(
+            "/v1/tabnet/sessions/sess-1/events?ticket={}",
+            onboard.ticket
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(sse_head.contains("text/event-stream"));
+    assert!(sse_body.contains("deadbeef"));
+
+    let (status, _, cas_body) =
+        raw_http_with_headers(relay_addr, "GET", "/v1/tabnet/cas/deadbeef", &auth, None).await;
+    assert_eq!(status, 200);
+    assert!(cas_body.contains("Full untruncated turn transcript from CAS"));
+
+    let (status, _, runners_body) =
+        raw_http_with_headers(relay_addr, "GET", "/v1/tabnet/runners", &auth, None).await;
+    assert_eq!(status, 200);
+    assert!(runners_body.contains("uz801-0"));
+
+    let (status, _, stepup_body) = raw_http_with_headers(
+        relay_addr,
+        "POST",
+        "/v1/tabnet/stepup/challenge",
+        &auth,
+        Some(r#"{"action":"steer_session","resource":"sess-1"}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(stepup_body.contains("stp-1"));
+
+    // 10. Mutation endpoints are never exposed on the read-only tabnet bridge.
+    let (status, _, _) = raw_http_with_headers(
+        relay_addr,
+        "DELETE",
+        "/v1/tabnet/sessions/sess-1",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _, _) = raw_http_with_headers(
+        relay_addr,
+        "POST",
+        "/v1/tabnet/sessions/sess-1/steer",
+        &auth,
+        Some(r#"{"prompt":"nope"}"#),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // 11. Missing ticket returns 401; expired ticket returns 403.
+    let (status, _) = raw_http(relay_addr, "GET", "/v1/tabnet/sessions", None).await;
+    assert_eq!(status, 401);
+
+    let expired = RelayTicket {
+        ticket_id: "rly-exp".into(),
+        guest_spiffe_id: SpiffeIdentity::parse("spiffe://vakhta.internal/guest/expired")
+            .expect("guest"),
+        issued_at_ms: now_ms().saturating_sub(10_000),
+        expires_at_ms: now_ms().saturating_sub(1_000),
+        max_bytes: 1024,
+        allowed_peers: vec!["127.0.0.1:4242".parse().unwrap()],
+        scoped_session_id: None,
+    };
+    let expired_signed = sign_ticket(&expired, signing_secret.as_bytes()).expect("sign");
+    let (status, _, _) = raw_http_with_headers(
+        relay_addr,
+        "GET",
+        "/v1/tabnet/sessions",
+        &[("X-Vakhta-Relay-Ticket", expired_signed.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    server_task.abort();
+    upstream_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

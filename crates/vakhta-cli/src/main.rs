@@ -172,6 +172,34 @@ enum Commands {
         summary_only: bool,
     },
 
+    /// Mint a one-click ephemeral browser monitoring URL (tabnet) via vakhta-relay.
+    WatchUrl {
+        /// Optional session identifier to scope the ephemeral view-only link to.
+        session_id: Option<String>,
+        /// Ticket lifetime in seconds (1..=900, default 600).
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+        /// Optional guest SPIFFE ID (defaults to `spiffe://vakhta.internal/guest/watch-<ts>`).
+        #[arg(long)]
+        guest_id: Option<String>,
+        /// Base URL of vakhta-relay (env `VAKHTA_RELAY_URL`, default `http://127.0.0.1:8444`).
+        #[arg(
+            long,
+            env = "VAKHTA_RELAY_URL",
+            default_value = "http://127.0.0.1:8444"
+        )]
+        relay: String,
+        /// Relay invite secret (env `VAKHTA_RELAY_INVITE_SECRET`).
+        #[arg(long, env = "VAKHTA_RELAY_INVITE_SECRET")]
+        invite_secret: Option<String>,
+        /// Path to a file containing the relay invite secret (env `VAKHTA_RELAY_INVITE_SECRET_FILE`).
+        #[arg(long, env = "VAKHTA_RELAY_INVITE_SECRET_FILE")]
+        invite_secret_file: Option<PathBuf>,
+        /// Output full JSON onboarding response instead of the URL summary.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Send an idempotent steering prompt to a session.
     Steer {
         /// Session identifier.
@@ -881,6 +909,117 @@ fn display_host_label(raw_host: &str) -> &str {
     } else {
         raw_host
     }
+}
+
+fn resolve_relay_invite_secret(
+    inline: Option<&str>,
+    file: Option<&std::path::Path>,
+) -> Result<String, CliError> {
+    if let Some(secret) = inline.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(secret.to_string());
+    }
+    if let Some(path) = file {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            CliError::InvalidArg(format!(
+                "failed to read relay invite secret from {}: {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::InvalidArg(format!(
+                "relay invite secret file {} is empty",
+                path.display()
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let default_path =
+            PathBuf::from(home).join(".local/share/vakhta-vm/client-pki/relay-invite.secret");
+        if let Ok(raw) = fs::read_to_string(&default_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    Err(CliError::InvalidArg(
+        "missing relay invite secret; pass --invite-secret, --invite-secret-file, or set VAKHTA_RELAY_INVITE_SECRET_FILE".into(),
+    ))
+}
+
+fn format_watch_url_output(resp: &Value, ttl_secs: u64, is_tty: bool, color: bool) -> String {
+    let portal_url = resp["portal_url"].as_str().unwrap_or("");
+    if !is_tty {
+        return format!("{portal_url}\n");
+    }
+    let (dim, reset) = if color {
+        ("\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let scope = resp["scoped_session_id"].as_str().unwrap_or("all sessions");
+    let guest = resp["guest_spiffe_id"].as_str().unwrap_or("guest");
+    format!(
+        "{portal_url}\n{dim}ephemeral read-only · scope: {scope} · guest: {guest} · ttl: {ttl_secs}s (closes on tab exit){reset}\n"
+    )
+}
+
+async fn run_watch_url(
+    session_id: Option<&str>,
+    ttl_secs: u64,
+    guest_id: Option<&str>,
+    relay_url: &str,
+    invite_secret: Option<&str>,
+    invite_secret_file: Option<&std::path::Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let secret = resolve_relay_invite_secret(invite_secret, invite_secret_file)?;
+    let guest_spiffe_id = guest_id.map_or_else(
+        || format!("spiffe://vakhta.internal/guest/watch-{}", now_ms()),
+        str::to_string,
+    );
+    let mut body = serde_json::Map::new();
+    body.insert("invite_secret".to_string(), json!(secret));
+    body.insert("guest_spiffe_id".to_string(), json!(guest_spiffe_id));
+    body.insert("ttl_secs".to_string(), json!(ttl_secs));
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("scoped_session_id".to_string(), json!(sid));
+    }
+
+    let endpoint = format!("{}/v1/guest/onboard", relay_url.trim_end_matches('/'));
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(&endpoint)
+        .json(&Value::Object(body))
+        .send()
+        .await
+        .map_err(|err| {
+            CliError::Http(format!("failed to reach vakhta-relay at {endpoint}: {err}"))
+        })?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|err| CliError::Http(format!("failed to read vakhta-relay response: {err}")))?;
+    if !status.is_success() {
+        return Err(CliError::Http(format!(
+            "vakhta-relay returned HTTP {}: {text}",
+            status.as_u16()
+        )));
+    }
+    let val: Value = serde_json::from_str(&text)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        let is_tty = std::io::stdout().is_terminal();
+        print!(
+            "{}",
+            format_watch_url_output(&val, ttl_secs, is_tty, use_color())
+        );
+    }
+    Ok(())
 }
 
 fn format_new_session_styled(resp: &Value, initial_prompt: Option<&str>, color: bool) -> String {
@@ -1787,6 +1926,26 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 )
                 .await?;
             }
+        }
+        Commands::WatchUrl {
+            session_id,
+            ttl,
+            guest_id,
+            relay,
+            invite_secret,
+            invite_secret_file,
+            json: as_json,
+        } => {
+            run_watch_url(
+                session_id.as_deref(),
+                ttl,
+                guest_id.as_deref(),
+                &relay,
+                invite_secret.as_deref(),
+                invite_secret_file.as_deref(),
+                as_json,
+            )
+            .await?;
         }
         Commands::Steer {
             id,
@@ -3152,5 +3311,43 @@ mod tests {
 
         let fallback = format_attach_delta(&delta, None);
         assert!(fallback.contains("truncated…"));
+    }
+
+    #[test]
+    fn watch_url_cli_parses_and_formats_output() {
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "watch-url",
+            "sess-1a252e41017-1",
+            "--ttl",
+            "300",
+            "--relay",
+            "http://127.0.0.1:8444",
+            "--invite-secret",
+            "sec-123",
+        ])
+        .expect("watch-url");
+        assert!(matches!(
+            cli.command,
+            Commands::WatchUrl {
+                session_id: Some(ref sid),
+                ttl: 300,
+                ..
+            } if sid == "sess-1a252e41017-1"
+        ));
+
+        let resp = json!({
+            "portal_url": "http://127.0.0.1:8444/portal?session=sess-1#ticket=abc.def",
+            "scoped_session_id": "sess-1",
+            "guest_spiffe_id": "spiffe://vakhta.internal/guest/watch-1"
+        });
+        assert_eq!(
+            format_watch_url_output(&resp, 300, false, false),
+            "http://127.0.0.1:8444/portal?session=sess-1#ticket=abc.def\n"
+        );
+        let tty_out = format_watch_url_output(&resp, 300, true, false);
+        assert!(tty_out.contains("http://127.0.0.1:8444/portal?session=sess-1#ticket=abc.def"));
+        assert!(tty_out.contains("scope: sess-1"));
+        assert!(tty_out.contains("ttl: 300s"));
     }
 }

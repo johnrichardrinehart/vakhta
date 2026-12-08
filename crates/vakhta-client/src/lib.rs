@@ -84,6 +84,7 @@ impl VakhtaClient {
             }
         };
 
+        let _ = aws_lc_rs::default_provider().install_default();
         let mut builder = Client::builder();
 
         if let Some(ca_path) = cfg.tls_ca.as_deref() {

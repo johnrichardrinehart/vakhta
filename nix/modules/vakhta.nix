@@ -131,12 +131,22 @@ let
       mint_cert "guest-cli" "guest-cli@${cfg.trustDomain}" \
         "spiffe://${cfg.trustDomain}/guest/cli-ephemeral" \
         "127.0.0.1" "1h"
+      mint_cert "tabnet-relay" "tabnet-relay@${cfg.trustDomain}" \
+        "spiffe://${cfg.trustDomain}/guest/tabnet-relay" \
+        "127.0.0.1" "24h"
       mint_cert "uz801-0" "uz801-0.${cfg.trustDomain}" \
         "spiffe://${cfg.trustDomain}/host/uz801-0/session/uz801-0" \
         "10.77.0.11" "12h"
       mint_cert "uz801-1" "uz801-1.${cfg.trustDomain}" \
         "spiffe://${cfg.trustDomain}/host/uz801-1/session/uz801-1" \
         "10.77.0.13" "12h"
+
+      if [ ! -r /run/vakhta/relay-invite.secret ]; then
+        umask 0177
+        openssl rand -hex 24 > /run/vakhta/relay-invite.secret
+      fi
+      chown vakhta:vakhta /run/vakhta/relay-invite.secret
+      chmod 0640 /run/vakhta/relay-invite.secret
 
       chmod 0644 "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem"
       chown -R vakhta:vakhta "$pki_dir"
@@ -148,6 +158,7 @@ let
                 "$pki_dir/guest-cli.pem" "$pki_dir/guest-cli.key" \
                 "$pki_dir/uz801-0.pem" "$pki_dir/uz801-0.key" \
                 "$pki_dir/uz801-1.pem" "$pki_dir/uz801-1.key" \
+                /run/vakhta/relay-invite.secret \
                 "${cfg.clientPkiExportDir}/"
           chmod 0644 "${cfg.clientPkiExportDir}/ca.pem" \
                      "${cfg.clientPkiExportDir}/ca-pq.pem" \
@@ -158,7 +169,8 @@ let
           chmod 0600 "${cfg.clientPkiExportDir}/human-john.key" \
                      "${cfg.clientPkiExportDir}/guest-cli.key" \
                      "${cfg.clientPkiExportDir}/uz801-0.key" \
-                     "${cfg.clientPkiExportDir}/uz801-1.key"
+                     "${cfg.clientPkiExportDir}/uz801-1.key" \
+                     "${cfg.clientPkiExportDir}/relay-invite.secret"
           if [ -r "${cfg.clientPkiExportDir}/vakhtad.env" ]; then
             install -o vakhta -g vakhta -m 0600 \
               "${cfg.clientPkiExportDir}/vakhtad.env" /run/vakhta/vakhtad.env
@@ -311,6 +323,12 @@ in
         ];
         description = "Allowlisted Nebula UDP peer destinations for blind relay forwarding.";
       };
+
+      tabnetPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Optional package providing compiled tabnet.wasm, wasm_exec.js, and static browser UI assets.";
+      };
     };
 
     clientPkiExportDir = lib.mkOption {
@@ -424,7 +442,12 @@ in
     systemd.services.vakhta-relay = lib.mkIf cfg.relay.enable {
       description = "Vakhta blind WebSocket-to-UDP edge relay and tabnet portal";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
+      after = [
+        "network.target"
+        "vakhtad.service"
+      ]
+      ++ lib.optionals cfg.openbao.enable [ "vakhta-bootstrap-pki.service" ];
+      requires = lib.optionals cfg.openbao.enable [ "vakhta-bootstrap-pki.service" ];
       serviceConfig = {
         Type = "simple";
         User = "vakhta";
@@ -439,10 +462,26 @@ in
             ${pkgs.openssl}/bin/openssl rand -hex 24 > /run/vakhta/relay-invite.secret
           fi
           invite="$(tr -d '\r\n' < /run/vakhta/relay-invite.secret)"
-          exec ${cfg.relayPackage}/bin/vakhta-relay serve \
-            --listen "${cfg.relay.listenAddress}" \
-            --invite-secret "$invite" \
-            ${lib.concatMapStringsSep " " (p: "--allow-peer ${lib.escapeShellArg p}") cfg.relay.allowPeers}
+          args=(
+            serve
+            --listen "${cfg.relay.listenAddress}"
+            --invite-secret "$invite"
+            --control-plane-url "${if cfg.mtls.enable then "https" else "http"}://127.0.0.1:8443"
+          )
+          ${lib.optionalString (cfg.relay.tabnetPackage != null) ''
+            args+=(--tabnet-dir ${lib.escapeShellArg (toString cfg.relay.tabnetPackage)})
+          ''}
+          ${lib.optionalString cfg.mtls.enable ''
+            args+=(
+              --tls-ca ${lib.escapeShellArg cfg.mtls.clientCaFile}
+              --tls-cert /run/vakhta/pki/tabnet-relay.pem
+              --tls-key /run/vakhta/pki/tabnet-relay.key
+            )
+          ''}
+          ${lib.concatMapStringsSep "\n" (
+            p: "args+=(--allow-peer ${lib.escapeShellArg p})"
+          ) cfg.relay.allowPeers}
+          exec ${cfg.relayPackage}/bin/vakhta-relay "''${args[@]}"
         '';
         Restart = "on-failure";
         RestartSec = "2s";

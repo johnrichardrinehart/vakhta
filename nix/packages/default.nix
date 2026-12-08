@@ -15,7 +15,13 @@
           ../../Cargo.toml
           ../../Cargo.lock
           ../../crates
+          ../../tabnet
         ];
+      };
+
+      tabnetSrc = pkgs.lib.fileset.toSource {
+        root = ../../tabnet;
+        fileset = ../../tabnet;
       };
 
       mkSingleBinary =
@@ -79,6 +85,42 @@
           description = "Blind WebSocket-to-UDP edge relay for vakhta";
         };
 
+        vakhta-tabnet-wasm = pkgs.stdenv.mkDerivation {
+          pname = "vakhta-tabnet-wasm";
+          version = "0.1.0";
+          src = tabnetSrc;
+          nativeBuildInputs = [
+            pkgs.go
+          ];
+          buildPhase = ''
+            runHook preBuild
+            export HOME="$TMPDIR"
+            export GOCACHE="$TMPDIR/go-cache"
+            (
+              cd wasm
+              go test -v ./...
+              GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$TMPDIR/tabnet.wasm" .
+            )
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp "$TMPDIR/tabnet.wasm" "$out/tabnet.wasm"
+            goroot="$(go env GOROOT)"
+            if [ -f "$goroot/lib/wasm/wasm_exec.js" ]; then
+              cp "$goroot/lib/wasm/wasm_exec.js" "$out/wasm_exec.js"
+            else
+              cp "$goroot/misc/wasm/wasm_exec.js" "$out/wasm_exec.js"
+            fi
+            cp web/index.html web/app.js web/styles.css "$out/"
+            runHook postInstall
+          '';
+          meta = {
+            description = "Compiled Go WebAssembly blind-relay codec and browser bundle for vakhta tabnet";
+          };
+        };
+
         vakhta = pkgs.rustPlatform.buildRustPackage {
           pname = "vakhta";
           version = "0.1.0";
@@ -109,6 +151,7 @@
           inherit pkgs system;
           vakhtadPkg = config.packages.vakhtad;
           vakhtaRelayPkg = config.packages.vakhta-relay;
+          vakhtaTabnetPkg = config.packages.vakhta-tabnet-wasm;
           vakhtaModule = import ../modules/vakhta.nix;
         };
       };

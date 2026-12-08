@@ -590,6 +590,10 @@ impl Authorizer for CedarAuthorizer {
             "is_bootstrap_admin".to_string(),
             RestrictedExpression::new_bool(is_bootstrap_admin),
         );
+        principal_attrs.insert(
+            "is_single_user_mode".to_string(),
+            RestrictedExpression::new_bool(!state.has_any_policy_admin_grant(req.now_ms)),
+        );
 
         // Merge registered principal attributes from Postgres `authz_principals`.
         if let Some(rec) = state.principals.get(&req.principal.spiffe_id) {
@@ -984,18 +988,28 @@ const BUILTIN_CEDAR_POLICIES: &[(&str, &str)] = &[
             principal.is_session == true
         };"#,
     ),
-    // Guest principals may observe single-user/local sessions read-only (never foreign corporate
-    // employee sessions unless explicitly granted).
+    // Guest principals may observe single-user/local sessions and runners read-only. Once
+    // corporate multi-user policy administration is enabled (`is_single_user_mode == false`),
+    // guests only see sessions explicitly shared or granted to them.
     (
         "builtin:permit-guest-local-observe",
         r#"permit(
             principal,
-            action in [Action::"session:list", Action::"session:read_metadata", Action::"session:read_transcript"],
+            action in [
+                Action::"session:list",
+                Action::"session:read_metadata",
+                Action::"session:read_transcript",
+                Action::"runner:view"
+            ],
             resource
         ) when {
             principal.is_guest == true
-            && resource.kind == "session"
-            && (resource.owner_spiffe_id == "" || resource.owner_spiffe_id == "spiffe://vakhta.internal/human/local")
+            && (resource.kind == "session" || resource.kind == "runner")
+            && (
+                principal.is_single_user_mode == true
+                || resource.owner_spiffe_id == ""
+                || resource.owner_spiffe_id == "spiffe://vakhta.internal/human/local"
+            )
         };"#,
     ),
     // Guest principals that passed human-verified step-up authentication are permitted the

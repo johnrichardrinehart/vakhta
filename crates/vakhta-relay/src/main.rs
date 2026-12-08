@@ -1,6 +1,8 @@
 use std::net::{SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use vakhta_client::ClientConnectionConfig;
 use vakhta_relay::relay::{
     DEFAULT_MAX_BYTES, DEFAULT_TICKET_TTL_SECS, MAX_BYTES_CEILING, MAX_TICKET_TTL_SECS,
     RelayConfig, RelayError, RelayServer, start_guest_tunnel,
@@ -49,6 +51,21 @@ enum Commands {
         /// Optional public WebSocket base URL advertised in onboarding responses.
         #[arg(long)]
         public_ws_base: Option<String>,
+        /// Optional directory containing compiled tabnet WASM assets (`tabnet.wasm`, `wasm_exec.js`).
+        #[arg(long, env = "VAKHTA_TABNET_DIR")]
+        tabnet_dir: Option<PathBuf>,
+        /// Optional upstream `vakhtad` control-plane URL for the read-only guest tabnet viewer bridge.
+        #[arg(long, env = "VAKHTA_CONTROL_PLANE_URL")]
+        control_plane_url: Option<String>,
+        /// CA bundle for verifying the upstream `vakhtad` HTTPS server.
+        #[arg(long, env = "VAKHTA_RELAY_TLS_CA")]
+        tls_ca: Option<PathBuf>,
+        /// Read-only guest mTLS client certificate presented to `vakhtad`.
+        #[arg(long, env = "VAKHTA_RELAY_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+        /// Private key paired with `--tls-cert`.
+        #[arg(long, env = "VAKHTA_RELAY_TLS_KEY")]
+        tls_key: Option<PathBuf>,
     },
 
     /// Bind a local zero-root UDP socket and tunnel opaque Nebula packets over WebSocket.
@@ -78,11 +95,23 @@ async fn run(cli: Cli) -> Result<(), RelayError> {
             default_ttl_secs,
             default_max_bytes,
             public_ws_base,
+            tabnet_dir,
+            control_plane_url,
+            tls_ca,
+            tls_cert,
+            tls_key,
         } => {
             let mut config = RelayConfig::new(allow_peers, signing_secret, invite_secret);
             config.default_ttl_secs = default_ttl_secs.min(MAX_TICKET_TTL_SECS);
             config.default_max_bytes = default_max_bytes.min(MAX_BYTES_CEILING);
             config.public_ws_base = public_ws_base;
+            config.tabnet_dir = tabnet_dir;
+            config.control_plane = control_plane_url.map(|server| ClientConnectionConfig {
+                server,
+                tls_ca,
+                tls_cert,
+                tls_key,
+            });
 
             let server = RelayServer::bind(listen, config).await?;
             let bound = server.local_addr();

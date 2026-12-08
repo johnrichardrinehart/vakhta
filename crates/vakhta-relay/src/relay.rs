@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -8,12 +9,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use hmac::{Hmac, Mac};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
+use vakhta_client::{ClientConnectionConfig, VakhtaClient};
 use vakhta_core::identity::{SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::now_ms;
 
@@ -96,7 +99,8 @@ pub fn decode_udp_frame(frame: &[u8]) -> Result<(SocketAddrV4, &[u8]), RelayErro
     Ok((SocketAddrV4::new(ip, port), payload))
 }
 
-/// Short-lived HMAC-authenticated ticket authorizing a blind guest UDP relay session.
+/// Short-lived HMAC-authenticated ticket authorizing a blind guest UDP relay session
+/// and read-only tabnet browser monitoring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTicket {
     pub ticket_id: String,
@@ -105,6 +109,8 @@ pub struct RelayTicket {
     pub expires_at_ms: u64,
     pub max_bytes: u64,
     pub allowed_peers: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_session_id: Option<String>,
 }
 
 /// Sign a `RelayTicket` with HMAC-SHA256 into `<base64url(json)>.<hex-mac>`.
@@ -190,6 +196,11 @@ pub struct RelayConfig {
     pub max_bytes_ceiling: u64,
     /// Optional public WebSocket base URL (defaults to `ws://<Host>/ws/udp`).
     pub public_ws_base: Option<String>,
+    /// Optional directory containing compiled tabnet WASM artifacts (`tabnet.wasm`, `wasm_exec.js`).
+    pub tabnet_dir: Option<PathBuf>,
+    /// Optional upstream `vakhtad` mTLS connection config (using a strictly read-only guest cert)
+    /// backing `/v1/tabnet/*` browser monitoring endpoints.
+    pub control_plane: Option<ClientConnectionConfig>,
 }
 
 impl RelayConfig {
@@ -209,6 +220,8 @@ impl RelayConfig {
             default_max_bytes: DEFAULT_MAX_BYTES,
             max_bytes_ceiling: MAX_BYTES_CEILING,
             public_ws_base: None,
+            tabnet_dir: None,
+            control_plane: None,
         }
     }
 
@@ -244,6 +257,8 @@ pub struct OnboardRequest {
     pub max_bytes: Option<u64>,
     #[serde(default)]
     pub requested_peers: Option<Vec<SocketAddr>>,
+    #[serde(default)]
+    pub scoped_session_id: Option<String>,
 }
 
 /// Response payload returned by `POST /v1/guest/onboard`.
@@ -252,7 +267,10 @@ pub struct OnboardResponse {
     pub ticket_id: String,
     pub ticket: String,
     pub ws_url: String,
+    pub portal_url: String,
     pub guest_spiffe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_session_id: Option<String>,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub max_bytes: u64,
@@ -261,94 +279,38 @@ pub struct OnboardResponse {
     pub step_up_required_for_mutations: bool,
 }
 
-/// Static HTML/JS `tabnet` portal page served at `GET /portal`.
-pub const TABNET_PORTAL_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>vakhta tabnet guest portal</title>
-  <style>
-    :root { color-scheme: dark; }
-    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0a0a0c; color: #e6e6eb; margin: 2rem auto; max-width: 52rem; line-height: 1.5; padding: 0 1rem; }
-    h1, h2 { color: #ffffff; }
-    section { border: 1px solid #26262e; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; background: #111116; }
-    code, pre { background: #191920; padding: 0.15rem 0.4rem; border-radius: 4px; }
-    pre { padding: 0.75rem; overflow-x: auto; }
-    label { display: block; margin-top: 0.6rem; font-size: 0.9rem; color: #b8b8c4; }
-    input, button { font: inherit; padding: 0.45rem 0.65rem; border-radius: 4px; border: 1px solid #32323d; background: #16161d; color: #fff; }
-    input { width: 100%; box-sizing: border-box; margin-top: 0.25rem; }
-    button { margin-top: 0.8rem; cursor: pointer; background: #243b55; border-color: #3a5c84; }
-    button:hover { background: #2e4b6c; }
-    .warn { color: #f6c177; }
-  </style>
-</head>
-<body>
-  <h1>vakhta tabnet — Zero-Install Guest Portal</h1>
-  <section>
-    <h2>1. Blind Nebula-WASM Transport (gvisor/netstack)</h2>
-    <p>This portal bootstraps an ephemeral Nebula-WASM userspace tunnel inside the browser tab using <code>gvisor/netstack</code> over WebSocket <code>/ws/udp</code>.</p>
-    <ul>
-      <li>Outer frame format: <code>[4B IPv4][2B big-endian port][opaque Nebula UDP ciphertext]</code>.</li>
-      <li>The edge relay never decrypts inner Noise/Nebula packets and enforces an explicit UDP peer allowlist.</li>
-      <li>Guest certificates belong to firewall group <code>guest-ephemeral</code> (C2 gateway HTTPS only; zero lateral movement to Mycelium hosts).</li>
-    </ul>
-  </section>
-  <section>
-    <h2>2. Mint Short-Lived Relay Ticket</h2>
-    <label>Guest SPIFFE ID
-      <input id="spiffeId" value="spiffe://vakhta.internal/guest/browser-1" />
-    </label>
-    <label>Invite Secret
-      <input id="inviteSecret" type="password" placeholder="ephemeral invite secret" />
-    </label>
-    <button id="onboardBtn" type="button">Request Relay Ticket</button>
-    <pre id="ticketOut">Waiting for onboarding request...</pre>
-  </section>
-  <section>
-    <h2>3. Read-Only Default and Step-Up Authentication</h2>
-    <p class="warn">Guest sessions can observe session streams immediately. Privileged actions (<code>steer</code>, <code>approve</code>, <code>trust</code>, <code>scrub</code>) require a human-verified <code>X-Step-Up-Token</code>.</p>
-    <pre>vakhta stepup challenge --spiffe-id spiffe://vakhta.internal/guest/browser-1 --action steer --resource &lt;session-id&gt;
-# Approve from owned device:
-vakhta stepup verify &lt;challenge-id&gt; --approver-spiffe-id spiffe://vakhta.internal/human/&lt;user&gt; --method fido2</pre>
-  </section>
-  <script>
-    document.getElementById('onboardBtn').addEventListener('click', async () => {
-      const out = document.getElementById('ticketOut');
-      const guest_spiffe_id = document.getElementById('spiffeId').value.trim();
-      const invite_secret = document.getElementById('inviteSecret').value;
-      out.textContent = 'Requesting short-lived relay ticket...';
-      try {
-        const res = await fetch('/v1/guest/onboard', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ guest_spiffe_id, invite_secret })
-        });
-        const text = await res.text();
-        out.textContent = res.status + ' ' + res.statusText + '\n' + text;
-      } catch (err) {
-        out.textContent = 'Request failed: ' + err;
-      }
-    });
-  </script>
-</body>
-</html>
-"#;
+/// Static HTML `tabnet` portal page served at `GET /portal`.
+pub const TABNET_PORTAL_HTML: &str = include_str!("../../../tabnet/web/index.html");
+
+/// Built-in browser application script served at `GET /tabnet/app.js`.
+pub const TABNET_APP_JS: &str = include_str!("../../../tabnet/web/app.js");
+
+/// Built-in browser stylesheet served at `GET /tabnet/styles.css`.
+pub const TABNET_STYLES_CSS: &str = include_str!("../../../tabnet/web/styles.css");
 
 /// Bound blind WebSocket-to-UDP edge relay server.
 pub struct RelayServer {
     listener: TcpListener,
     config: Arc<RelayConfig>,
+    upstream: Option<VakhtaClient>,
 }
 
 impl RelayServer {
     /// Bind the relay HTTP/WebSocket listener on `listen_addr`.
     pub async fn bind(listen_addr: SocketAddr, config: RelayConfig) -> Result<Self, RelayError> {
         config.validate()?;
+        let upstream =
+            match &config.control_plane {
+                Some(cfg) => Some(VakhtaClient::connect(cfg).map_err(|err| {
+                    RelayError::InvalidConfig(format!("control plane TLS: {err}"))
+                })?),
+                None => None,
+            };
         let listener = TcpListener::bind(listen_addr).await?;
         Ok(Self {
             listener,
             config: Arc::new(config),
+            upstream,
         })
     }
 
@@ -364,8 +326,9 @@ impl RelayServer {
         loop {
             let (stream, _peer) = self.listener.accept().await?;
             let cfg = Arc::clone(&self.config);
+            let upstream = self.upstream.clone();
             tokio::spawn(async move {
-                let _ = handle_connection(stream, cfg).await;
+                let _ = handle_connection(stream, cfg, upstream).await;
             });
         }
     }
@@ -495,6 +458,7 @@ async fn write_json_error(
 async fn handle_connection(
     mut stream: TcpStream,
     config: Arc<RelayConfig>,
+    upstream: Option<VakhtaClient>,
 ) -> Result<(), RelayError> {
     let req = read_http_request(&mut stream).await?;
     let (path, query) = match req.target.split_once('?') {
@@ -508,6 +472,11 @@ async fn handle_connection(
                 "status": "ok",
                 "service": "vakhta-relay",
                 "allowed_peers": config.allowed_peers,
+                "tabnet_wasm": config
+                    .tabnet_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join("tabnet.wasm").is_file()),
+                "control_plane_bridge": upstream.is_some(),
             }))?;
             write_http_response(&mut stream, 200, "OK", "application/json", &body).await
         }
@@ -521,10 +490,437 @@ async fn handle_connection(
             )
             .await
         }
+        ("GET", p) if p.starts_with("/tabnet/") => {
+            handle_tabnet_asset(&mut stream, p, config.tabnet_dir.as_deref()).await
+        }
         ("POST", "/v1/guest/onboard") => handle_onboard(&mut stream, &req, &config).await,
         ("GET", "/ws/udp") => handle_ws_udp(stream, &req, query, config).await,
+        ("GET", p) if p.starts_with("/v1/tabnet/") => {
+            handle_tabnet_api_get(stream, &req, p, query, &config, upstream.as_ref()).await
+        }
+        ("POST", "/v1/tabnet/stepup/challenge") => {
+            handle_tabnet_stepup_challenge(&mut stream, &req, query, &config, upstream.as_ref())
+                .await
+        }
         _ => write_json_error(&mut stream, 404, "Not Found", "route not found").await,
     }
+}
+
+async fn handle_tabnet_asset(
+    stream: &mut TcpStream,
+    path: &str,
+    tabnet_dir: Option<&std::path::Path>,
+) -> Result<(), RelayError> {
+    let Some(filename) = path.strip_prefix("/tabnet/") else {
+        return write_json_error(stream, 404, "Not Found", "asset not found").await;
+    };
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return write_json_error(stream, 400, "Bad Request", "invalid asset path").await;
+    }
+
+    let content_type = match filename {
+        "tabnet.wasm" => "application/wasm",
+        "wasm_exec.js" | "app.js" => "application/javascript; charset=utf-8",
+        "styles.css" => "text/css; charset=utf-8",
+        "index.html" => "text/html; charset=utf-8",
+        _ => {
+            return write_json_error(stream, 404, "Not Found", "unknown tabnet asset").await;
+        }
+    };
+
+    if let Some(dir) = tabnet_dir {
+        let candidate = dir.join(filename);
+        if let Ok(bytes) = tokio::fs::read(&candidate).await {
+            return write_http_response(stream, 200, "OK", content_type, &bytes).await;
+        }
+    }
+
+    match filename {
+        "app.js" => {
+            write_http_response(stream, 200, "OK", content_type, TABNET_APP_JS.as_bytes()).await
+        }
+        "styles.css" => {
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                content_type,
+                TABNET_STYLES_CSS.as_bytes(),
+            )
+            .await
+        }
+        "index.html" => {
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                content_type,
+                TABNET_PORTAL_HTML.as_bytes(),
+            )
+            .await
+        }
+        _ => write_json_error(stream, 404, "Not Found", "tabnet WASM asset not bundled").await,
+    }
+}
+
+fn authenticate_tabnet_ticket(
+    req: &ParsedHttpRequest,
+    query: Option<&str>,
+    config: &RelayConfig,
+) -> Result<RelayTicket, (u16, &'static str, String)> {
+    let raw_ticket = req
+        .headers
+        .get("x-vakhta-relay-ticket")
+        .cloned()
+        .or_else(|| query.and_then(|q| extract_query_param(q, "ticket")))
+        .ok_or_else(|| (401, "Unauthorized", "missing relay ticket".to_string()))?;
+
+    verify_ticket(&raw_ticket, config.signing_secret.as_bytes(), now_ms()).map_err(
+        |err| match err {
+            RelayError::TicketExpired => (403, "Forbidden", "relay ticket has expired".to_string()),
+            other => (401, "Unauthorized", other.to_string()),
+        },
+    )
+}
+
+fn check_session_scope(
+    ticket: &RelayTicket,
+    session_id: &str,
+) -> Result<(), (u16, &'static str, String)> {
+    if let Some(ref scoped) = ticket.scoped_session_id {
+        if scoped != session_id {
+            return Err((
+                403,
+                "Forbidden",
+                format!("ephemeral ticket is scoped to session '{scoped}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_tabnet_api_get(
+    mut stream: TcpStream,
+    req: &ParsedHttpRequest,
+    path: &str,
+    query: Option<&str>,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+) -> Result<(), RelayError> {
+    let ticket = match authenticate_tabnet_ticket(req, query, config) {
+        Ok(t) => t,
+        Err((code, reason, msg)) => return write_json_error(&mut stream, code, reason, &msg).await,
+    };
+    let Some(client) = upstream else {
+        return write_json_error(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+
+    let guest_uri = ticket.guest_spiffe_id.to_uri();
+    let rest = path.trim_start_matches("/v1/tabnet/");
+
+    // 1. Live SSE stream: GET /v1/tabnet/sessions/{id}/events
+    if let Some(sid_part) = rest.strip_prefix("sessions/") {
+        if let Some(sid) = sid_part.strip_suffix("/events") {
+            let sid = percent_decode(sid);
+            if sid.is_empty() || sid.contains('/') {
+                return write_json_error(&mut stream, 400, "Bad Request", "invalid session_id")
+                    .await;
+            }
+            if let Err((code, reason, msg)) = check_session_scope(&ticket, &sid) {
+                return write_json_error(&mut stream, code, reason, &msg).await;
+            }
+            let since_seq = query
+                .and_then(|q| extract_query_param(q, "since_seq"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            return proxy_tabnet_sse(stream, client, &sid, since_seq, &ticket).await;
+        }
+
+        // 2. Single session metadata + deltas: GET /v1/tabnet/sessions/{id}
+        if !sid_part.contains('/') && !sid_part.is_empty() {
+            let sid = percent_decode(sid_part);
+            if let Err((code, reason, msg)) = check_session_scope(&ticket, &sid) {
+                return write_json_error(&mut stream, code, reason, &msg).await;
+            }
+            return proxy_upstream_get(
+                &mut stream,
+                client,
+                &format!("/v1/sessions/{}", percent_encode(&sid)),
+                &guest_uri,
+                "application/json",
+            )
+            .await;
+        }
+    }
+
+    // 3. Session list (filtered to scoped_session_id if ticket is scoped): GET /v1/tabnet/sessions
+    if rest == "sessions" {
+        let resp = match client
+            .http()
+            .get(client.url("/v1/sessions"))
+            .header("x-spiffe-id", &guest_uri)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return write_json_error(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    &format!("upstream control plane request failed: {err}"),
+                )
+                .await;
+            }
+        };
+        let status = resp.status().as_u16();
+        let reason = resp.status().canonical_reason().unwrap_or("OK");
+        let bytes = resp.bytes().await.unwrap_or_default();
+        if status == 200 {
+            if let Some(ref scoped) = ticket.scoped_session_id {
+                if let Ok(mut list) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+                    list.retain(|item| item["session"]["session_id"].as_str() == Some(scoped));
+                    let filtered = serde_json::to_vec(&list)?;
+                    return write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        &filtered,
+                    )
+                    .await;
+                }
+            }
+        }
+        return write_http_response(&mut stream, status, reason, "application/json", &bytes).await;
+    }
+
+    // 4. Read-only runner list: GET /v1/tabnet/runners
+    if rest == "runners" {
+        return proxy_upstream_get(
+            &mut stream,
+            client,
+            "/v1/runners",
+            &guest_uri,
+            "application/json",
+        )
+        .await;
+    }
+
+    // 5. Read-only full CAS turn transcript artifact: GET /v1/tabnet/cas/{digest}
+    if let Some(digest) = rest.strip_prefix("cas/") {
+        if digest.is_empty()
+            || digest.contains('/')
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return write_json_error(&mut stream, 400, "Bad Request", "invalid CAS digest").await;
+        }
+        return proxy_upstream_get(
+            &mut stream,
+            client,
+            &format!("/v1/cas/{digest}"),
+            &guest_uri,
+            "text/plain; charset=utf-8",
+        )
+        .await;
+    }
+
+    write_json_error(&mut stream, 404, "Not Found", "tabnet route not found").await
+}
+
+async fn proxy_upstream_get(
+    stream: &mut TcpStream,
+    client: &VakhtaClient,
+    upstream_path: &str,
+    guest_uri: &str,
+    default_ct: &str,
+) -> Result<(), RelayError> {
+    let resp = match client
+        .http()
+        .get(client.url(upstream_path))
+        .header("x-spiffe-id", guest_uri)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("upstream control plane request failed: {err}"),
+            )
+            .await;
+        }
+    };
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(default_ct)
+        .to_string();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    write_http_response(stream, status, reason, &content_type, &bytes).await
+}
+
+async fn proxy_tabnet_sse(
+    mut stream: TcpStream,
+    client: &VakhtaClient,
+    session_id: &str,
+    since_seq: u64,
+    ticket: &RelayTicket,
+) -> Result<(), RelayError> {
+    let guest_uri = ticket.guest_spiffe_id.to_uri();
+    let upstream_path = format!(
+        "/v1/sessions/{}/events?since_seq={since_seq}",
+        percent_encode(session_id)
+    );
+    let mut upstream_resp = match client
+        .http()
+        .get(client.url(&upstream_path))
+        .header("accept", "text/event-stream")
+        .header("x-spiffe-id", &guest_uri)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to open upstream SSE stream: {err}"),
+            )
+            .await;
+        }
+    };
+
+    if !upstream_resp.status().is_success() {
+        let status = upstream_resp.status().as_u16();
+        let reason = upstream_resp.status().canonical_reason().unwrap_or("Error");
+        let body = upstream_resp.bytes().await.unwrap_or_default();
+        return write_http_response(&mut stream, status, reason, "application/json", &body).await;
+    }
+
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream; charset=utf-8\r\n\
+                Cache-Control: no-cache\r\n\
+                Connection: keep-alive\r\n\
+                Transfer-Encoding: chunked\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let remaining_ms = ticket.expires_at_ms.saturating_sub(now_ms());
+    let deadline = tokio::time::sleep(Duration::from_millis(remaining_ms));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            () = &mut deadline => {
+                let _ = write_http_chunk(&mut stream, b"event: expired\ndata: {\"reason\":\"ticket expired\"}\n\n").await;
+                break;
+            }
+            chunk_res = upstream_resp.chunk() => {
+                match chunk_res {
+                    Ok(Some(chunk)) if !chunk.is_empty() => {
+                        if write_http_chunk(&mut stream, &chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+    Ok(())
+}
+
+async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> Result<(), RelayError> {
+    let prefix = format!("{:x}\r\n", data.len());
+    stream.write_all(prefix.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn handle_tabnet_stepup_challenge(
+    stream: &mut TcpStream,
+    req: &ParsedHttpRequest,
+    query: Option<&str>,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+) -> Result<(), RelayError> {
+    let ticket = match authenticate_tabnet_ticket(req, query, config) {
+        Ok(t) => t,
+        Err((code, reason, msg)) => return write_json_error(stream, code, reason, &msg).await,
+    };
+    let Some(client) = upstream else {
+        return write_json_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+
+    let mut payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &format!("invalid step-up challenge JSON: {err}"),
+            )
+            .await;
+        }
+    };
+    let guest_uri = ticket.guest_spiffe_id.to_uri();
+    if let Some(obj) = payload.as_object_mut() {
+        // Never allow client-supplied guest_spiffe_id to mismatch the mTLS peer identity.
+        obj.remove("guest_spiffe_id");
+    }
+
+    let resp = match client
+        .http()
+        .request(Method::POST, client.url("/v1/stepup/challenge"))
+        .header("x-spiffe-id", &guest_uri)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("step-up challenge upstream error: {err}"),
+            )
+            .await;
+        }
+    };
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let bytes = resp.bytes().await.unwrap_or_default();
+    write_http_response(stream, status, reason, "application/json", &bytes).await
 }
 
 async fn handle_onboard(
@@ -625,6 +1021,13 @@ async fn handle_onboard(
     let seq = TICKET_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ticket_id = format!("rly-{seq:06}");
 
+    let scoped_session_id = payload
+        .scoped_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let ticket = RelayTicket {
         ticket_id: ticket_id.clone(),
         guest_spiffe_id: guest_id.clone(),
@@ -632,24 +1035,41 @@ async fn handle_onboard(
         expires_at_ms,
         max_bytes,
         allowed_peers: allowed_peers.clone(),
+        scoped_session_id: scoped_session_id.clone(),
     };
     let signed = sign_ticket(&ticket, config.signing_secret.as_bytes())?;
 
-    let ws_base = config.public_ws_base.clone().unwrap_or_else(|| {
-        let host = req
-            .headers
-            .get("host")
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:8443".to_string());
-        format!("ws://{host}/ws/udp")
-    });
+    let host_header = req
+        .headers
+        .get("host")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:8444".to_string());
+    let ws_base = config
+        .public_ws_base
+        .clone()
+        .unwrap_or_else(|| format!("ws://{host_header}/ws/udp"));
     let ws_url = format!("{ws_base}?ticket={}", percent_encode(&signed));
+    let http_scheme = if ws_base.starts_with("wss://") {
+        "https"
+    } else {
+        "http"
+    };
+    let portal_query = match scoped_session_id.as_deref() {
+        Some(sid) => format!("?session={}", percent_encode(sid)),
+        None => String::new(),
+    };
+    let portal_url = format!(
+        "{http_scheme}://{host_header}/portal{portal_query}#ticket={}",
+        percent_encode(&signed)
+    );
 
     let resp = OnboardResponse {
         ticket_id,
         ticket: signed,
         ws_url,
+        portal_url,
         guest_spiffe_id: guest_id.to_uri(),
+        scoped_session_id,
         issued_at_ms,
         expires_at_ms,
         max_bytes,
@@ -1053,6 +1473,7 @@ mod tests {
                 Ipv4Addr::new(127, 0, 0, 1),
                 4242,
             ))],
+            scoped_session_id: Some("sess-1".to_string()),
         };
         let signed = sign_ticket(&ticket, secret).expect("sign");
         let verified = verify_ticket(&signed, secret, 20_000).expect("verify");

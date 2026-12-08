@@ -4,6 +4,7 @@
   system,
   vakhtadPkg,
   vakhtaRelayPkg,
+  vakhtaTabnetPkg,
   vakhtaModule,
 }:
 let
@@ -36,6 +37,7 @@ let
             enable = true;
             package = vakhtadPkg;
             relayPackage = vakhtaRelayPkg;
+            relay.tabnetPackage = vakhtaTabnetPkg;
             bindAddress = "0.0.0.0:8443";
             # NixOS qemu-vm.nix mounts host $SHARED_DIR via virtiofs at /tmp/shared.
             clientPkiExportDir = "/tmp/shared";
@@ -195,7 +197,7 @@ pkgs.writeShellApplication {
     fi
 
     # Clear stale ephemeral certs and optional secret env before boot.
-    rm -f "$pki_dir"/*.pem "$pki_dir"/*.key "$pki_dir/vakhtad.env"
+    rm -f "$pki_dir"/*.pem "$pki_dir"/*.key "$pki_dir/vakhtad.env" "$pki_dir/relay-invite.secret"
 
     if [ ! -e "$state_dir/extra.env.example" ]; then
       cat > "$state_dir/extra.env.example" <<'EOF'
@@ -242,6 +244,8 @@ pkgs.writeShellApplication {
     export VAKHTA_TLS_CA="$pki_dir/ca.pem"
     export VAKHTA_TLS_CERT="$pki_dir/human-john.pem"
     export VAKHTA_TLS_KEY="$pki_dir/human-john.key"
+    export VAKHTA_RELAY_URL="http://$bind_host:$relay_port"
+    export VAKHTA_RELAY_INVITE_SECRET_FILE="$pki_dir/relay-invite.secret"
     EOF
     chmod 0600 "$pki_dir/env.sh"
 
