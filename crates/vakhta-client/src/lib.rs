@@ -141,6 +141,81 @@ impl VakhtaClient {
         Ok(Self { base_url, http })
     }
 
+    /// Build an mTLS client from in-memory PEM certificate chain and private key strings.
+    pub fn connect_with_pem(
+        server: &str,
+        tls_ca: Option<&Path>,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<Self, CliError> {
+        let base_url = server.trim().trim_end_matches('/').to_string();
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err(CliError::InvalidUrl(server.to_string()));
+        }
+        let _ = aws_lc_rs::default_provider().install_default();
+        let mut builder = Client::builder();
+
+        if let Some(ca_path) = tls_ca {
+            let ca_certs = load_pem_certs(ca_path)?;
+            let mut roots = RootCertStore::empty();
+            for cert in ca_certs {
+                roots.add(cert).map_err(|err| {
+                    CliError::InvalidArg(format!("invalid CA certificate: {err}"))
+                })?;
+            }
+            let chain: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| {
+                        CliError::InvalidArg(format!("decode in-memory PEM certificate: {err}"))
+                    })?;
+            if chain.is_empty() {
+                return Err(CliError::InvalidArg(
+                    "in-memory PEM certificate chain is empty".to_string(),
+                ));
+            }
+            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|err| {
+                CliError::InvalidArg(format!("decode in-memory PEM private key: {err}"))
+            })?;
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![
+                kx_group::X25519MLKEM768,
+                kx_group::MLKEM1024,
+                kx_group::SECP256R1MLKEM768,
+                kx_group::SECP384R1,
+            ];
+            provider.cipher_suites = vec![
+                cipher_suite::TLS13_AES_256_GCM_SHA384,
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ];
+            let mut tls_cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|err| CliError::Http(format!("configure TLS 1.3 client: {err}")))?
+                .with_root_certificates(roots)
+                .with_client_auth_cert(chain, key)
+                .map_err(|err| CliError::InvalidArg(format!("invalid client mTLS key: {err}")))?;
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            builder = builder.use_preconfigured_tls(tls_cfg);
+        } else {
+            let mut combined = cert_pem.as_bytes().to_vec();
+            combined.push(b'\n');
+            combined.extend_from_slice(key_pem.as_bytes());
+            let identity = Identity::from_pem(&combined).map_err(|err| {
+                CliError::InvalidArg(format!("load in-memory mTLS identity PEM: {err}"))
+            })?;
+            builder = builder.identity(identity);
+        }
+
+        let http = builder
+            .build()
+            .map_err(|err| CliError::Http(format!("build HTTP client: {err}")))?;
+        Ok(Self { base_url, http })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }

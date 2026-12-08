@@ -495,7 +495,7 @@ async fn tabnet_readonly_bridge_enforces_tickets_scoping_and_serves_wasm_assets(
     assert_eq!(status, 201);
     assert!(stepup_body.contains("stp-1"));
 
-    // 10. Mutation endpoints are never exposed on the read-only tabnet bridge.
+    // 10. Delete is never exposed; steer without a session:steer grant or step-up token returns 403.
     let (status, _, _) = raw_http_with_headers(
         relay_addr,
         "DELETE",
@@ -513,7 +513,7 @@ async fn tabnet_readonly_bridge_enforces_tickets_scoping_and_serves_wasm_assets(
         Some(r#"{"prompt":"nope"}"#),
     )
     .await;
-    assert_eq!(status, 404);
+    assert_eq!(status, 403);
 
     // 11. Missing ticket returns 401; expired ticket returns 403.
     let (status, _) = raw_http(relay_addr, "GET", "/v1/tabnet/sessions", None).await;

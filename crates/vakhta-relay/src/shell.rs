@@ -476,9 +476,19 @@ fn build_shell_motd(view: &ShellGrantView, spiffe_id: &str) -> String {
     if let Some(ref warn) = view.partial_grant_warning {
         out.push_str(&format!("\x1b[1;33mWARNING: {warn}\x1b[0m\r\n"));
     }
-    out.push_str(
-        "\x1b[2mTry: vakhta sessions | vakhta runners | vakhta attach --read-only <id>\x1b[0m\r\n\r\n",
-    );
+    if view
+        .granted_permissions
+        .iter()
+        .any(|p| p == "session:steer")
+    {
+        out.push_str(
+            "\x1b[2mTry: vakhta sessions | vakhta steer <id> \"<prompt>\" | vakhta attach <id>\x1b[0m\r\n\r\n",
+        );
+    } else {
+        out.push_str(
+            "\x1b[2mTry: vakhta sessions | vakhta runners | vakhta attach --read-only <id>\x1b[0m\r\n\r\n",
+        );
+    }
     out
 }
 

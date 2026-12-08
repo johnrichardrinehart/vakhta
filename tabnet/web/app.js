@@ -22,6 +22,7 @@
     shellReconnectTimer: null,
     shellExplicitClose: false,
     ansiState: { bold: false, dim: false, color: "" },
+    stepUpToken: null,
   };
 
   const els = {
@@ -91,10 +92,17 @@
     autoScrollToggle: document.getElementById("autoScrollToggle"),
     stepupToggleBtn: document.getElementById("stepupToggleBtn"),
     stepupDrawer: document.getElementById("stepupDrawer"),
+    stepupHint: document.getElementById("stepupHint"),
     stepupAction: document.getElementById("stepupAction"),
     requestStepupBtn: document.getElementById("requestStepupBtn"),
     stepupOutput: document.getElementById("stepupOutput"),
+    stepupApplyForm: document.getElementById("stepupApplyForm"),
+    stepupTokenInput: document.getElementById("stepupTokenInput"),
     streamLog: document.getElementById("streamLog"),
+    steerForm: document.getElementById("steerForm"),
+    steerPromptInput: document.getElementById("steerPromptInput"),
+    steerSubmitBtn: document.getElementById("steerSubmitBtn"),
+    steerFeedback: document.getElementById("steerFeedback"),
 
     footerWsState: document.getElementById("footerWsState"),
     footerQuota: document.getElementById("footerQuota"),
@@ -694,11 +702,45 @@
     }
   }
 
+  function hasSteerCapability() {
+    const knockGrants =
+      state.knock && Array.isArray(state.knock.grantedPermissions)
+        ? state.knock.grantedPermissions
+        : [];
+    return knockGrants.includes("session:steer") || Boolean(state.stepUpToken);
+  }
+
+  function updateSteerBarVisibility() {
+    const canSteer = hasSteerCapability();
+    const show = Boolean(state.activeSessionId) && canSteer;
+    els.steerForm.hidden = !show;
+    if (show) {
+      els.steerPromptInput.placeholder = `Steer ${state.activeSessionId}… (Enter to send)`;
+    }
+    if (els.stepupHint) {
+      if (
+        state.knock &&
+        Array.isArray(state.knock.grantedPermissions) &&
+        state.knock.grantedPermissions.includes("session:steer")
+      ) {
+        els.stepupHint.textContent = `This tab already holds session:steer via ${state.knock.requestId}. Use the Steer bar below or \`vakhta steer\` in the shell.`;
+      } else if (state.stepUpToken) {
+        els.stepupHint.textContent =
+          "Step-up token active in this tab. Use the Steer bar below to send prompts.";
+      } else {
+        els.stepupHint.textContent =
+          "Read-only guests must obtain approval from an owned device before mutating a session.";
+      }
+    }
+  }
+
   async function selectSession(sessionId) {
     if (!sessionId) return;
     state.activeSessionId = sessionId;
     state.seenSeqs.clear();
     state.liveCards.clear();
+    els.steerFeedback.hidden = true;
+    updateSteerBarVisibility();
     els.streamLog.innerHTML =
       '<div class="empty-state">Loading session transcript…</div>';
     renderSessions();
@@ -761,22 +803,27 @@
   }
 
   function appendTerminalAnsi(rawText) {
-    // Strip OSC sequences and handle basic clear screen (\x1b[2J) + SGR colors.
-    let cleaned = rawText.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
-    if (cleaned.includes("\x1b[2J")) {
-      const idx = cleaned.lastIndexOf("\x1b[2J");
-      els.terminalScreen.innerHTML = "";
-      cleaned = cleaned.slice(idx + 4).replace(/^\x1b\[H/, "");
-    }
-    cleaned = cleaned.replace(/\r\n/g, "\n").replace(/\r/g, "");
+    // Strip OSC sequences and handle terminal clear-screen sequences (\x1b[2J,
+    // \x1b[3J, \x1b[H\x1b[J, \x1bc) plus basic SGR styling.
+    let cleaned = rawText
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "");
 
-    const re = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+    const re = /\x1bc|\x1b\[([0-9;?]*)([A-Za-z])/g;
     let lastIndex = 0;
     let match;
-    const frag = document.createDocumentFragment();
+    let frag = document.createDocumentFragment();
+    let justMovedHome = false;
+
+    const clearScreenNow = () => {
+      els.terminalScreen.innerHTML = "";
+      frag = document.createDocumentFragment();
+    };
 
     const pushSegment = (text) => {
       if (!text) return;
+      justMovedHome = false;
       const cls = [];
       if (state.ansiState.bold) cls.push("ansi-bold");
       if (state.ansiState.dim) cls.push("ansi-dim");
@@ -793,9 +840,25 @@
 
     while ((match = re.exec(cleaned)) !== null) {
       pushSegment(cleaned.slice(lastIndex, match.index));
+      if (match[0] === "\x1bc") {
+        clearScreenNow();
+        state.ansiState = { bold: false, dim: false, color: "" };
+        justMovedHome = true;
+        lastIndex = re.lastIndex;
+        continue;
+      }
       const params = match[1];
       const cmd = match[2];
-      if (cmd === "m") {
+      if (cmd === "H" || cmd === "f") {
+        if (!params || params === "1;1" || params === ";") {
+          justMovedHome = true;
+        }
+      } else if (cmd === "J") {
+        const mode = params || "0";
+        if (mode === "2" || mode === "3" || (mode === "0" && justMovedHome)) {
+          clearScreenNow();
+        }
+      } else if (cmd === "m") {
         const codes = (params || "0").split(";").map((s) => Number(s || 0));
         for (const c of codes) {
           if (c === 0) {
@@ -955,9 +1018,13 @@
       requestId: reqView.request_id,
       claimSecret: state.knock ? state.knock.claimSecret : null,
       grantToken,
+      grantedPermissions: Array.isArray(reqView.granted_permissions)
+        ? reqView.granted_permissions
+        : [],
       expiresAtMs: reqView.grant_expires_at_ms || 0,
       graceSecs: reqView.reconnect_grace_secs || 30,
     };
+    updateSteerBarVisibility();
 
     const hasControl = (reqView.granted_permissions || []).some((p) =>
       [
@@ -1085,7 +1152,10 @@
     state.ticket = null;
     state.ticketInfo = null;
     state.knock = null;
+    state.stepUpToken = null;
     state.activeSessionId = null;
+    els.steerForm.hidden = true;
+    els.stepupTokenInput.value = "";
     state.sessions = [];
     state.casCache.clear();
     state.seenSeqs.clear();
@@ -1329,6 +1399,10 @@
   for (const btn of document.querySelectorAll("[data-shell-cmd]")) {
     btn.addEventListener("click", () => {
       const cmd = btn.getAttribute("data-shell-cmd");
+      if (cmd === "clear") {
+        els.terminalScreen.innerHTML = "";
+        state.ansiState = { bold: false, dim: false, color: "" };
+      }
       if (cmd) sendShellInput(`${cmd}\r`);
     });
   }
@@ -1397,6 +1471,58 @@
         `  vakhta stepup verify ${resp.challenge_id} --approver-spiffe-id spiffe://vakhta.internal/human/john --method fido2`;
     } catch (err) {
       els.stepupOutput.textContent = `Step-up challenge failed: ${err.message}`;
+    }
+  });
+
+  els.stepupApplyForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const token = els.stepupTokenInput.value.trim();
+    if (!token) return;
+    state.stepUpToken = token;
+    els.stepupOutput.hidden = false;
+    els.stepupOutput.textContent =
+      "Step-up token applied to this tab. The Steer bar is now unlocked below.";
+    updateSteerBarVisibility();
+  });
+
+  els.steerForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!state.activeSessionId) return;
+    const prompt = els.steerPromptInput.value.trim();
+    if (!prompt) return;
+
+    els.steerSubmitBtn.disabled = true;
+    els.steerFeedback.hidden = false;
+    els.steerFeedback.textContent = "Sending…";
+    try {
+      const body = { prompt };
+      if (state.knock && state.knock.requestId && state.knock.grantToken) {
+        body.tab_request_id = state.knock.requestId;
+        body.grant_token = state.knock.grantToken;
+      }
+      if (state.stepUpToken) {
+        body.step_up_token = state.stepUpToken;
+      }
+      await fetchJson(
+        `/v1/tabnet/sessions/${encodeURIComponent(state.activeSessionId)}/steer`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      els.steerPromptInput.value = "";
+      els.steerFeedback.textContent = "Sent";
+      setTimeout(() => {
+        if (els.steerFeedback.textContent === "Sent") {
+          els.steerFeedback.hidden = true;
+        }
+      }, 2000);
+    } catch (err) {
+      els.steerFeedback.textContent = `Steer failed: ${err.message}`;
+    } finally {
+      els.steerSubmitBtn.disabled = false;
+      els.steerPromptInput.focus();
     }
   });
 

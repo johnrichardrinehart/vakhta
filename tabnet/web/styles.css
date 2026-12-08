@@ -756,6 +756,26 @@ select {
   }
 }
 
+.steer-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 1rem;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.steer-bar input {
+  flex: 1;
+  min-width: 0;
+}
+
+.drawer-controls input {
+  flex: 1;
+  min-width: 0;
+}
+
 .transport-footer {
   display: flex;
   align-items: center;

@@ -483,6 +483,7 @@ in
               ++ [
                 pkgs.bashInteractive
                 pkgs.coreutils
+                pkgs.ncurses
                 pkgs.jq
                 pkgs.gnugrep
                 pkgs.less

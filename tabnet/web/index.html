@@ -380,7 +380,7 @@
           <div id="stepupDrawer" class="drawer" hidden>
             <div class="drawer-row">
               <strong>Request Human-Verified Step-Up Token</strong>
-              <span class="muted small"
+              <span id="stepupHint" class="muted small"
                 >Read-only guests must obtain approval from an owned device
                 before mutating a session.</span
               >
@@ -400,6 +400,18 @@
               </button>
             </div>
             <pre id="stepupOutput" class="code-box" hidden></pre>
+            <form id="stepupApplyForm" class="drawer-controls">
+              <input
+                id="stepupTokenInput"
+                type="text"
+                placeholder="Paste verified vkt-stepup-… token to unlock steering"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="applyStepupTokenBtn" class="btn btn-sm" type="submit">
+                Apply Token
+              </button>
+            </form>
           </div>
 
           <div id="streamLog" class="stream-log">
@@ -408,6 +420,24 @@
               turn output.
             </div>
           </div>
+
+          <form id="steerForm" class="steer-bar" hidden>
+            <input
+              id="steerPromptInput"
+              type="text"
+              placeholder="Steer this session… (Enter to send)"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="steerSubmitBtn"
+              type="submit"
+              class="btn btn-sm btn-primary"
+            >
+              Steer
+            </button>
+            <span id="steerFeedback" class="muted small" hidden></span>
+          </form>
 
           <footer class="transport-footer">
             <span

@@ -619,6 +619,13 @@ async fn handle_connection(
         ("GET", p) if p.starts_with("/v1/tabnet/") => {
             handle_tabnet_api_get(stream, &req, p, query, &config, upstream.as_ref()).await
         }
+        ("POST", p) if p.starts_with("/v1/tabnet/sessions/") && p.ends_with("/steer") => {
+            let sid = p
+                .trim_start_matches("/v1/tabnet/sessions/")
+                .trim_end_matches("/steer");
+            handle_tabnet_session_steer(&mut stream, &req, sid, query, &config, upstream.as_ref())
+                .await
+        }
         ("POST", "/v1/tabnet/stepup/challenge") => {
             handle_tabnet_stepup_challenge(&mut stream, &req, query, &config, upstream.as_ref())
                 .await
@@ -1509,6 +1516,259 @@ async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> Result<(), Rel
     stream.write_all(b"\r\n").await?;
     stream.flush().await?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct TabnetSteerRequest {
+    prompt: String,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    tab_request_id: Option<String>,
+    #[serde(default)]
+    grant_token: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+}
+
+async fn handle_tabnet_session_steer(
+    stream: &mut TcpStream,
+    req: &ParsedHttpRequest,
+    raw_sid: &str,
+    query: Option<&str>,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+) -> Result<(), RelayError> {
+    let ticket = match authenticate_tabnet_ticket(req, query, config) {
+        Ok(t) => t,
+        Err((code, reason, msg)) => return write_json_error(stream, code, reason, &msg).await,
+    };
+    let sid = percent_decode(raw_sid);
+    if sid.is_empty() || sid.contains('/') {
+        return write_json_error(stream, 400, "Bad Request", "invalid session_id").await;
+    }
+    if let Err((code, reason, msg)) = check_session_scope(&ticket, &sid) {
+        return write_json_error(stream, code, reason, &msg).await;
+    }
+    let Some(client) = upstream else {
+        return write_json_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+
+    let body: TabnetSteerRequest = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &format!("invalid steer request JSON: {err}"),
+            )
+            .await;
+        }
+    };
+    let prompt = body.prompt.trim();
+    if prompt.is_empty() {
+        return write_json_error(stream, 400, "Bad Request", "prompt must not be empty").await;
+    }
+
+    let request_id = body
+        .request_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("tabnet-{}", now_ms()));
+    let steer_path = format!("/v1/sessions/{}/steer", percent_encode(&sid));
+
+    // Path 1: Approved ephemeral tab grant with `session:steer` — present the tab's own
+    // ephemeral mTLS client certificate so vakhtad/Cedar enforces its attenuated permissions.
+    if let (Some(tab_req_id), Some(grant_token)) = (
+        body.tab_request_id.as_deref().filter(|s| !s.is_empty()),
+        body.grant_token.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        let creds_resp = match client
+            .http()
+            .post(client.url(&format!(
+                "/v1/tab-requests/{}/credentials",
+                percent_encode(tab_req_id)
+            )))
+            .json(&serde_json::json!({ "grant_token": grant_token }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return write_json_error(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    &format!("failed to verify tab grant credentials: {err}"),
+                )
+                .await;
+            }
+        };
+        if !creds_resp.status().is_success() {
+            let status = creds_resp.status().as_u16();
+            let reason = creds_resp
+                .status()
+                .canonical_reason()
+                .unwrap_or("Forbidden");
+            let bytes = creds_resp.bytes().await.unwrap_or_default();
+            return write_http_response(stream, status, reason, "application/json", &bytes).await;
+        }
+        let creds: ShellGrantCredentials = match creds_resp.json().await {
+            Ok(c) => c,
+            Err(err) => {
+                return write_json_error(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    &format!("invalid tab grant credentials payload: {err}"),
+                )
+                .await;
+            }
+        };
+        if !creds
+            .request
+            .granted_permissions
+            .iter()
+            .any(|p| p == "session:steer")
+        {
+            return write_json_error(
+                stream,
+                403,
+                "Forbidden",
+                "approved tab grant does not include session:steer",
+            )
+            .await;
+        }
+        if let Some(ref allowed_sessions) = creds.request.granted_session_ids {
+            if !allowed_sessions.iter().any(|s| s == &sid) {
+                return write_json_error(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &format!("approved tab grant is not scoped to session '{sid}'"),
+                )
+                .await;
+            }
+        }
+
+        let payload = serde_json::json!({
+            "request_id": request_id,
+            "prompt": prompt,
+            "requested_by": creds.spiffe_id,
+        });
+        let resp = if let (Some(cert_pem), Some(key_pem)) = (
+            creds.client_cert_pem.as_deref(),
+            creds.client_key_pem.as_deref(),
+        ) {
+            let tls_ca = config
+                .control_plane
+                .as_ref()
+                .and_then(|c| c.tls_ca.as_deref());
+            let tab_client = match VakhtaClient::connect_with_pem(
+                client.base_url(),
+                tls_ca,
+                cert_pem,
+                key_pem,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    return write_json_error(
+                        stream,
+                        502,
+                        "Bad Gateway",
+                        &format!("failed to build ephemeral tab mTLS client: {err}"),
+                    )
+                    .await;
+                }
+            };
+            tab_client
+                .http()
+                .request(Method::POST, tab_client.url(&steer_path))
+                .json(&payload)
+                .send()
+                .await
+        } else {
+            client
+                .http()
+                .request(Method::POST, client.url(&steer_path))
+                .header("x-spiffe-id", &creds.spiffe_id)
+                .json(&payload)
+                .send()
+                .await
+        };
+        return match resp {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let reason = r.status().canonical_reason().unwrap_or("OK");
+                let bytes = r.bytes().await.unwrap_or_default();
+                write_http_response(stream, status, reason, "application/json", &bytes).await
+            }
+            Err(err) => {
+                write_json_error(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    &format!("upstream steer request failed: {err}"),
+                )
+                .await
+            }
+        };
+    }
+
+    // Path 2: Read-only guest with an explicit verified step-up token.
+    let step_up_token = body
+        .step_up_token
+        .as_deref()
+        .or_else(|| req.headers.get("x-step-up-token").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(token) = step_up_token else {
+        return write_json_error(
+            stream,
+            403,
+            "Forbidden",
+            "steering requires an approved session:steer grant or a verified step-up token",
+        )
+        .await;
+    };
+
+    let guest_uri = ticket.guest_spiffe_id.to_uri();
+    let payload = serde_json::json!({
+        "request_id": request_id,
+        "prompt": prompt,
+        "requested_by": guest_uri,
+    });
+    match client
+        .http()
+        .request(Method::POST, client.url(&steer_path))
+        .header("x-spiffe-id", &guest_uri)
+        .header("x-step-up-token", token)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let reason = r.status().canonical_reason().unwrap_or("OK");
+            let bytes = r.bytes().await.unwrap_or_default();
+            write_http_response(stream, status, reason, "application/json", &bytes).await
+        }
+        Err(err) => {
+            write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("upstream step-up steer request failed: {err}"),
+            )
+            .await
+        }
+    }
 }
 
 async fn handle_tabnet_stepup_challenge(
