@@ -1,0 +1,542 @@
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { parseEnvShellFile, resolveVakhtaEnv } from "../env.mjs";
+import vakhtaExtension, {
+  CUSTOM_MESSAGE_TYPE,
+  STATUS_KEY,
+  WIDGET_KEY,
+  tokenizeArgs,
+} from "../index.mjs";
+import {
+  applyStreamEvent,
+  createAttachedState,
+  renderStatusText,
+  renderWidgetLines,
+} from "../stream-state.mjs";
+
+function waitFor(predicate, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      if (predicate()) return resolve();
+      if (Date.now() - start > timeoutMs) {
+        return reject(new Error("timed out waiting for condition"));
+      }
+      setTimeout(tick, 20);
+    };
+    tick();
+  });
+}
+
+function createMockVakhtaBin(dir, logPath) {
+  const scriptPath = join(dir, "mock-vakhta");
+  const script = `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, server: process.env.VAKHTA_SERVER_URL || null }) + "\\n");
+
+const cmd = args[0];
+
+if (cmd === "sessions") {
+  console.log(JSON.stringify([
+    {
+      classification: { group: "ops", facet: "fleet", description: "Check uz801 cluster" },
+      session: {
+        session_id: "sess-alpha",
+        host_id: "uz801-0",
+        pinned_host_id: "uz801-0",
+        epoch: 1,
+        status: "active",
+        next_seq: 12,
+        deltas: [
+          {
+            session_id: "sess-alpha",
+            epoch: 1,
+            seq: 11,
+            kind: "turn_digest",
+            summary: "Cluster healthy",
+            payload: { host_id: "uz801-0", exit_code: 0 },
+            timestamp_ms: 1700000000000
+          }
+        ]
+      }
+    },
+    {
+      classification: { group: "dev", facet: "general", description: "Build plugin" },
+      session: {
+        session_id: "sess-beta",
+        host_id: "uz801-1",
+        pinned_host_id: null,
+        epoch: 2,
+        status: "active",
+        next_seq: 4,
+        deltas: []
+      }
+    }
+  ]));
+  process.exit(0);
+}
+
+if (cmd === "runners") {
+  console.log(JSON.stringify([
+    { host_id: "uz801-0", alive: true, active_sessions: ["sess-alpha"], max_concurrency: 4, capabilities: ["pty", "steer"] },
+    { host_id: "uz801-1", alive: true, active_sessions: [], max_concurrency: 4, capabilities: ["pty", "steer"] }
+  ]));
+  process.exit(0);
+}
+
+if (cmd === "new") {
+  console.log(JSON.stringify({ session: { session_id: "sess-created-1", host_id: "uz801-0", epoch: 1, status: "active", next_seq: 1 } }));
+  process.exit(0);
+}
+
+if (cmd === "steer") {
+  console.log("steered " + args[1]);
+  process.exit(0);
+}
+
+if (cmd === "pin" || cmd === "unpin" || cmd === "rm") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+if (cmd === "attach") {
+  const sessionId = args[args.length - 1];
+  console.log(JSON.stringify({ event: "connected", session_id: sessionId, read_only: true, since_seq: 0 }));
+  console.log(JSON.stringify({
+    event: "stream_chunk",
+    chunk: {
+      session_id: sessionId,
+      epoch: 1,
+      request_id: "req-1",
+      kind: "thinking_delta",
+      text: "Inspecting remote state",
+      timestamp_ms: 1700000000010
+    }
+  }));
+  console.log(JSON.stringify({
+    event: "stream_chunk",
+    chunk: {
+      session_id: sessionId,
+      epoch: 1,
+      request_id: "req-1",
+      kind: "tool_call_delta",
+      tool_call_id: "tc-1",
+      tool_name: "bash",
+      text: "{\\"command\\":\\"uname -a\\"}",
+      payload: null,
+      timestamp_ms: 1700000000020
+    }
+  }));
+  console.log(JSON.stringify({
+    event: "stream_chunk",
+    chunk: {
+      session_id: sessionId,
+      epoch: 1,
+      request_id: "req-1",
+      kind: "tool_output_delta",
+      tool_call_id: "tc-1",
+      tool_name: "bash",
+      text: "Linux uz801-0 aarch64",
+      payload: null,
+      timestamp_ms: 1700000000030
+    }
+  }));
+  console.log(JSON.stringify({
+    event: "stream_chunk",
+    chunk: {
+      session_id: sessionId,
+      epoch: 1,
+      request_id: "req-1",
+      kind: "assistant_text_delta",
+      text: "Streaming answer for " + sessionId,
+      payload: null,
+      timestamp_ms: 1700000000040
+    }
+  }));
+  setTimeout(() => {
+    console.log(JSON.stringify({
+      event: "delta",
+      delta: {
+        session_id: sessionId,
+        epoch: 1,
+        seq: 12,
+        kind: "turn_digest",
+        summary: "Short summary",
+        payload: { request_id: "req-1", host_id: "uz801-0", model: "claude-sonnet", exit_code: 0 },
+        timestamp_ms: 1700000000050
+      },
+      cas_output: "Full CAS response for " + sessionId
+    }));
+  }, 50);
+  // Keep stream open until terminated by detach/switch.
+  const keepAlive = setInterval(() => {}, 1000);
+  process.on("SIGTERM", () => {
+    clearInterval(keepAlive);
+    process.exit(0);
+  });
+}
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+function createHarness() {
+  const commands = new Map();
+  const tools = new Map();
+  const handlers = new Map();
+  const messages = [];
+  const notifications = [];
+  const statuses = new Map();
+  const widgets = new Map();
+  let selectChoice = undefined;
+
+  const pi = {
+    registerCommand(name, def) {
+      commands.set(name, def);
+    },
+    registerTool(def) {
+      tools.set(def.name, def);
+    },
+    on(event, handler) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(handler);
+    },
+    sendMessage(msg, opts) {
+      messages.push({ msg, opts });
+    },
+  };
+
+  const ctx = {
+    hasUI: true,
+    ui: {
+      setStatus(key, text) {
+        if (text === undefined) statuses.delete(key);
+        else statuses.set(key, text);
+      },
+      setWidget(key, content) {
+        if (content === undefined) widgets.delete(key);
+        else widgets.set(key, content);
+      },
+      notify(message, type) {
+        notifications.push({ message, type });
+      },
+      async select(_title, items) {
+        return typeof selectChoice === "function"
+          ? selectChoice(items)
+          : selectChoice;
+      },
+    },
+  };
+
+  const emit = async (eventName, payload) => {
+    let last;
+    for (const h of handlers.get(eventName) ?? []) {
+      last = await h(payload, ctx);
+    }
+    return last;
+  };
+
+  return {
+    pi,
+    ctx,
+    commands,
+    tools,
+    messages,
+    notifications,
+    statuses,
+    widgets,
+    emit,
+    setSelectChoice(v) {
+      selectChoice = v;
+    },
+  };
+}
+
+describe("env.mjs", () => {
+  it("parses export lines and loads local vakhta env file when VAKHTA_SERVER_URL is unset", () => {
+    const parsed = parseEnvShellFile(
+      [
+        "# comment",
+        'export VAKHTA_SERVER_URL="https://127.0.0.1:8443"',
+        "export VAKHTA_TLS_CA='$HOME/ca.pem'",
+        'export VAKHTA_TLS_CERT="$HOME/client.pem"',
+      ].join("\n"),
+      "/home/testuser",
+    );
+    assert.equal(parsed.VAKHTA_SERVER_URL, "https://127.0.0.1:8443");
+    assert.equal(parsed.VAKHTA_TLS_CA, "$HOME/ca.pem");
+    assert.equal(parsed.VAKHTA_TLS_CERT, "/home/testuser/client.pem");
+
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-env-"));
+    try {
+      const envPath = join(dir, "env.sh");
+      writeFileSync(
+        envPath,
+        'export VAKHTA_SERVER_URL="https://10.0.0.1:8443"\n',
+        "utf8",
+      );
+
+      const loaded = resolveVakhtaEnv(
+        { HOME: dir },
+        { envFile: envPath, homeDir: dir },
+      );
+      assert.equal(loaded.loadedFromFile, true);
+      assert.equal(loaded.env.VAKHTA_SERVER_URL, "https://10.0.0.1:8443");
+
+      const overridden = resolveVakhtaEnv(
+        { HOME: dir, VAKHTA_SERVER_URL: "https://override:9443" },
+        { homeDir: dir },
+      );
+      assert.equal(overridden.loadedFromFile, false);
+      assert.equal(overridden.env.VAKHTA_SERVER_URL, "https://override:9443");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stream-state.mjs", () => {
+  it("coalesces streaming chunks into widget lines and clears in-flight state on turn_digest", () => {
+    const state = createAttachedState(
+      {
+        session: {
+          session_id: "sess-1",
+          host_id: "uz801-0",
+          pinned_host_id: "uz801-0",
+          epoch: 1,
+          status: "active",
+        },
+      },
+      { readOnly: false },
+    );
+
+    applyStreamEvent(state, { event: "connected" });
+    assert.match(renderStatusText(state), /vakhta ● sess-1 \(uz801-0 pinned\)/);
+
+    applyStreamEvent(state, {
+      event: "stream_chunk",
+      chunk: {
+        request_id: "r1",
+        kind: "tool_call_delta",
+        tool_call_id: "t1",
+        tool_name: "read",
+        text: '{"path":"a.rs"}',
+      },
+    });
+    applyStreamEvent(state, {
+      event: "stream_chunk",
+      chunk: { request_id: "r1", kind: "assistant_text_delta", text: "Hello " },
+    });
+    applyStreamEvent(state, {
+      event: "stream_chunk",
+      chunk: { request_id: "r1", kind: "assistant_text_delta", text: "world" },
+    });
+
+    const lines = renderWidgetLines(state);
+    assert.ok(lines.some((l) => l.includes("▸ read(")));
+    assert.ok(lines.some((l) => l.includes("Hello world")));
+
+    const { card } = applyStreamEvent(state, {
+      event: "delta",
+      delta: {
+        session_id: "sess-1",
+        epoch: 1,
+        seq: 5,
+        kind: "turn_digest",
+        summary: "Hello world",
+        payload: { request_id: "r1", host_id: "uz801-0", exit_code: 0 },
+      },
+      cas_output: "Hello world (full)",
+    });
+    assert.equal(state.inFlight, null);
+    assert.equal(state.lastSeq, 5);
+    assert.ok(card);
+    assert.match(card.content, /Hello world \(full\)/);
+  });
+});
+
+describe("vakhta omp extension lifecycle", () => {
+  it("supports attach, live streaming, prompt steering, read-only guard, switch, detach, and context filtering", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-test-"));
+    const logPath = join(dir, "invocations.jsonl");
+    const mockBin = createMockVakhtaBin(dir, logPath);
+    const harness = createHarness();
+
+    try {
+      vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+        },
+        homeDir: dir,
+        reconnectBaseDelayMs: 50,
+      });
+
+      assert.deepEqual(tokenizeArgs('new --host uz801-0 "hello world"'), [
+        "new",
+        "--host",
+        "uz801-0",
+        "hello world",
+      ]);
+
+      await harness.emit("session_start", {});
+
+      // 1. Before attaching, normal input passes through to local omp.
+      const detachedInput = await harness.emit("input", {
+        type: "input",
+        text: "local prompt",
+        source: "interactive",
+      });
+      assert.equal(detachedInput, undefined);
+
+      // 2. Attach to sess-alpha via /vakhta attach.
+      const vakhtaCmd = harness.commands.get("vakhta");
+      await vakhtaCmd.handler("attach sess-alpha", harness.ctx);
+
+      // Wait until live chunks and turn_digest delta arrive from mock attach stream.
+      await waitFor(() =>
+        harness.messages.some((m) =>
+          String(m.msg.content).includes("Full CAS response for sess-alpha"),
+        ),
+      );
+      assert.match(harness.statuses.get(STATUS_KEY), /sess-alpha/);
+      assert.ok(Array.isArray(harness.widgets.get(WIDGET_KEY)));
+
+      // 3. Slash commands remain local while attached.
+      const slashRes = await harness.emit("input", {
+        type: "input",
+        text: "/help",
+        source: "interactive",
+      });
+      assert.equal(slashRes, undefined);
+
+      // 4. Plain prompt while attached is intercepted and forwarded to `vakhta steer sess-alpha`.
+      const steerRes = await harness.emit("input", {
+        type: "input",
+        text: "Check memory usage",
+        source: "interactive",
+      });
+      assert.deepEqual(steerRes, { handled: true });
+
+      // 5. Switch to sess-beta in read-only mode.
+      await vakhtaCmd.handler("switch sess-beta --ro", harness.ctx);
+      await waitFor(() =>
+        harness.messages.some((m) =>
+          String(m.msg.content).includes("Full CAS response for sess-beta"),
+        ),
+      );
+      assert.match(harness.statuses.get(STATUS_KEY), /sess-beta.*\[RO\]/);
+
+      // Plain prompt in read-only mode is blocked from steering and from local LLM.
+      const roRes = await harness.emit("input", {
+        type: "input",
+        text: "Should not steer",
+        source: "interactive",
+      });
+      assert.deepEqual(roRes, { handled: true });
+
+      // 6. Detach cleans up status, widget, and restores local input pass-through.
+      const vdetachCmd = harness.commands.get("vdetach");
+      await vdetachCmd.handler("", harness.ctx);
+      assert.equal(harness.statuses.has(STATUS_KEY), false);
+      assert.equal(harness.widgets.has(WIDGET_KEY), false);
+
+      const postDetachInput = await harness.emit("input", {
+        type: "input",
+        text: "Back to local omp",
+        source: "interactive",
+      });
+      assert.equal(postDetachInput, undefined);
+
+      // 7. Context filter strips vakhta-event custom cards from local LLM context.
+      const ctxFiltered = await harness.emit("context", {
+        type: "context",
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "custom",
+            customType: CUSTOM_MESSAGE_TYPE,
+            content: "remote stream",
+          },
+          { role: "assistant", content: "hello" },
+        ],
+      });
+      assert.equal(ctxFiltered.messages.length, 2);
+
+      // 8. Interactive picker via /vattach with no args selects sess-alpha.
+      harness.setSelectChoice((items) =>
+        items.find((i) => i.includes("sess-alpha")),
+      );
+      const vattachCmd = harness.commands.get("vattach");
+      await vattachCmd.handler("", harness.ctx);
+      await waitFor(() =>
+        harness.statuses.get(STATUS_KEY)?.includes("sess-alpha"),
+      );
+
+      // 9. LLM tool works for runners & tail.
+      const tool = harness.tools.get("vakhta");
+      const runnersOut = await tool.execute("call-1", { action: "runners" });
+      assert.match(runnersOut.content[0].text, /uz801-0/);
+      const tailOut = await tool.execute("call-2", {
+        action: "tail",
+        session_id: "sess-alpha",
+      });
+      assert.match(tailOut.content[0].text, /Cluster healthy/);
+
+      // 10. Shutdown cleanly stops any active attach stream.
+      await harness.emit("session_shutdown", {});
+
+      // Verify exact CLI invocations recorded.
+      const calls = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.args[0] === "steer" &&
+            c.args[1] === "sess-alpha" &&
+            c.args[2] === "Check memory usage",
+        ),
+      );
+      assert.equal(
+        calls.some(
+          (c) => c.args[0] === "steer" && c.args[2] === "Should not steer",
+        ),
+        false,
+      );
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.args[0] === "attach" &&
+            c.args.includes("--json") &&
+            c.args.includes("sess-alpha"),
+        ),
+      );
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.args[0] === "attach" &&
+            c.args.includes("--json") &&
+            c.args.includes("sess-beta"),
+        ),
+      );
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,32 @@
+{
+  "name": "vakhta-omp-extension",
+  "version": "0.1.0",
+  "description": "Attach to, observe, steer, and switch between vakhta sessions inside Oh My Pi (omp)",
+  "type": "module",
+  "keywords": [
+    "omp",
+    "pi-package",
+    "pi-extension",
+    "vakhta"
+  ],
+  "files": [
+    "index.mjs",
+    "client.mjs",
+    "env.mjs",
+    "stream-state.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/vakhta-omp.test.mjs"
+  },
+  "omp": {
+    "extensions": [
+      "./index.mjs"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./index.mjs"
+    ]
+  }
+}

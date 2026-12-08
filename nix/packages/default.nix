@@ -24,6 +24,11 @@
         fileset = ../../tabnet;
       };
 
+      ompExtensionSrc = pkgs.lib.fileset.toSource {
+        root = ../../integrations/omp;
+        fileset = ../../integrations/omp;
+      };
+
       mkSingleBinary =
         {
           pname,
@@ -118,6 +123,31 @@
           '';
           meta = {
             description = "Compiled Go WebAssembly blind-relay codec and browser bundle for vakhta tabnet";
+          };
+        };
+
+        vakhta-omp-extension = pkgs.stdenv.mkDerivation {
+          pname = "vakhta-omp-extension";
+          version = "0.1.0";
+          src = ompExtensionSrc;
+          nativeCheckInputs = [
+            pkgs.nodejs
+          ];
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            node --test test/vakhta-omp.test.mjs
+            runHook postCheck
+          '';
+          installPhase = ''
+            runHook preInstall
+            pkgRoot="$out/lib/node_modules/vakhta-omp-extension"
+            mkdir -p "$pkgRoot"
+            cp package.json index.mjs client.mjs env.mjs stream-state.mjs README.md "$pkgRoot/"
+            runHook postInstall
+          '';
+          meta = {
+            description = "Oh My Pi (omp) extension for attaching to, steering, and switching between vakhta sessions";
           };
         };
 
