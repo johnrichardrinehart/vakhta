@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { parseEnvShellFile, resolveVakhtaEnv } from "../env.mjs";
 import vakhtaExtension, {
+  BELOW_WIDGET_KEY,
   CUSTOM_MESSAGE_TYPE,
   STATUS_KEY,
   WIDGET_KEY,
@@ -21,8 +22,11 @@ import {
   parseLegacyPsiTurnTranscript,
 } from "../session-mirror.mjs";
 import {
+  SPINNER_FRAMES,
+  WIDGET_SPACER_LINE,
   applyStreamEvent,
   createAttachedState,
+  renderBelowEditorLines,
   renderStatusText,
   renderWidgetLines,
 } from "../stream-state.mjs";
@@ -721,12 +725,51 @@ describe("vakhta omp extension lifecycle", () => {
         liveEntries[3].message.content[1].text,
         "Halfway through streaming...",
       );
+      const idleNativeState = createAttachedState({
+        session: { session_id: "sess-live", host_id: "uz801-0" },
+      });
+      idleNativeState.connected = true;
+      assert.deepEqual(
+        renderWidgetLines(idleNativeState, { nativeMode: true }),
+        [WIDGET_SPACER_LINE],
+      );
+      assert.deepEqual(
+        renderBelowEditorLines(idleNativeState, { nativeMode: true }),
+        [WIDGET_SPACER_LINE],
+      );
+
+      // Active native state shows compact animated spinner + active tool name + spacer, never raw JSON args.
+      const activeNativeState = createAttachedState({
+        session: { session_id: "sess-live", host_id: "uz801-0" },
+      });
+      activeNativeState.connected = true;
+      activeNativeState.activityStartedAt = 1_000;
+      applyStreamEvent(activeNativeState, {
+        event: "stream_chunk",
+        chunk: {
+          request_id: "r-spin",
+          kind: "tool_call",
+          tool_call_id: "tc-spin",
+          tool_name: "bash",
+          arguments: { command: "secret-raw-json-should-not-appear" },
+        },
+      });
+      const activeWidget = renderWidgetLines(activeNativeState, {
+        nativeMode: true,
+        spinnerFrame: 2,
+        nowMs: 5_200,
+      });
+      assert.deepEqual(activeWidget, [
+        `  ${SPINNER_FRAMES[2]} vakhta · running bash… (4s)`,
+        WIDGET_SPACER_LINE,
+      ]);
+      assert.ok(!activeWidget.join("\n").includes("secret-raw-json"));
       assert.equal(
-        renderWidgetLines(
-          createAttachedState({ session: { session_id: "sess-live" } }),
-          { nativeMode: true },
-        ),
-        undefined,
+        renderStatusText(activeNativeState, {
+          spinnerFrame: 2,
+          nowMs: 5_200,
+        }),
+        `vakhta ${SPINNER_FRAMES[2]} sess-live (uz801-0) · running bash… (4s)`,
       );
 
       vakhtaExtension(harness.pi, {
@@ -768,6 +811,8 @@ describe("vakhta omp extension lifecycle", () => {
       });
 
       await vakhtaCmd.handler("detach", harness.ctx);
+      assert.equal(harness.widgets.has(WIDGET_KEY), false);
+      assert.equal(harness.widgets.has(BELOW_WIDGET_KEY), false);
       assert.equal(
         switchedPaths[switchedPaths.length - 1],
         join(dir, "local-session.jsonl"),

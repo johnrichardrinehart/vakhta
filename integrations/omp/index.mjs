@@ -14,18 +14,22 @@ import {
 import { resolveVakhtaEnv } from "./env.mjs";
 import { writeNativeSessionMirror } from "./session-mirror.mjs";
 import {
+  SPINNER_FRAMES,
   applyStreamEvent,
   createAttachedState,
   formatDeltaCard,
   formatRunnersSummary,
   formatSessionRow,
   formatSessionsSummary,
+  isActivityInProgress,
+  renderBelowEditorLines,
   renderStatusText,
   renderWidgetLines,
 } from "./stream-state.mjs";
 
 export const STATUS_KEY = "vakhta";
 export const WIDGET_KEY = "vakhta-live";
+export const BELOW_WIDGET_KEY = "vakhta-footer-spacer";
 export const CUSTOM_MESSAGE_TYPE = "vakhta-event";
 
 const SUBCOMMANDS = [
@@ -223,6 +227,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   };
   const reconnectBaseDelayMs = testOptions.reconnectBaseDelayMs ?? 1500;
   const hydrationDebounceMs = testOptions.hydrationDebounceMs ?? 120;
+  const spinnerIntervalMs = testOptions.spinnerIntervalMs ?? 120;
 
   let currentCtx = null;
   let commandCtx = null;
@@ -232,6 +237,8 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   let cachedSessions = [];
+  let spinnerFrame = 0;
+  let spinnerTimer = null;
 
   // Native session mirror state
   let nativeMirrorActive = false;
@@ -247,17 +254,60 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   const canUseNativeMirror = (ctx) =>
     Boolean(ctx && typeof ctx.switchSession === "function");
 
-  const syncUI = (ctx = currentCtx) => {
+  const stopSpinner = () => {
+    if (spinnerTimer) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = null;
+    }
+    spinnerFrame = 0;
+  };
+
+  const renderUI = (ctx = currentCtx) => {
     if (!ctx?.hasUI) return;
-    ctx.ui.setStatus(STATUS_KEY, renderStatusText(attachedState));
+    const renderOpts = {
+      nativeMode: nativeMirrorActive,
+      spinnerFrame,
+    };
+    ctx.ui.setStatus(STATUS_KEY, renderStatusText(attachedState, renderOpts));
     const lines = attachedState
-      ? renderWidgetLines(attachedState, { nativeMode: nativeMirrorActive })
+      ? renderWidgetLines(attachedState, renderOpts)
       : undefined;
     ctx.ui.setWidget(
       WIDGET_KEY,
       lines,
       lines ? { placement: "aboveEditor" } : undefined,
     );
+    const belowLines = attachedState
+      ? renderBelowEditorLines(attachedState, renderOpts)
+      : undefined;
+    ctx.ui.setWidget(
+      BELOW_WIDGET_KEY,
+      belowLines,
+      belowLines ? { placement: "belowEditor" } : undefined,
+    );
+  };
+
+  const syncSpinner = () => {
+    if (isActivityInProgress(attachedState)) {
+      if (!spinnerTimer) {
+        spinnerTimer = setInterval(() => {
+          if (!isActivityInProgress(attachedState)) {
+            stopSpinner();
+            return;
+          }
+          spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+          renderUI(currentCtx);
+        }, spinnerIntervalMs);
+        spinnerTimer.unref();
+      }
+    } else {
+      stopSpinner();
+    }
+  };
+
+  const syncUI = (ctx = currentCtx) => {
+    syncSpinner();
+    renderUI(ctx);
   };
 
   const postTranscript = (content, details = {}) => {
@@ -280,6 +330,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   };
 
   const clearTimers = () => {
+    stopSpinner();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1144,6 +1195,9 @@ export default function vakhtaExtension(pi, testOptions = {}) {
 
     const targetId = attachedState.sessionId;
     attachedState.pendingPrompt = trimmed;
+    if (!attachedState.activityStartedAt) {
+      attachedState.activityStartedAt = Date.now();
+    }
     syncUI(ctx);
 
     try {
@@ -1156,6 +1210,7 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       attachedState.pendingPrompt = null;
+      attachedState.activityStartedAt = null;
       attachedState.lastError = msg;
       syncUI(ctx);
       notify(ctx, msg, "error");

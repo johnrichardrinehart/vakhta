@@ -1,6 +1,20 @@
 const MAX_CARD_CHARS = 12_000;
 const MAX_INFLIGHT_CHARS = 8_000;
 
+export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// Zero-width space keeps omp's WidgetLine from collapsing blank spacer rows.
+export const WIDGET_SPACER_LINE = "\u200b";
+
+function formatElapsed(startedAt, nowMs = Date.now()) {
+  if (!startedAt || typeof startedAt !== "number") return "";
+  const secs = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+  if (secs < 1) return "";
+  if (secs < 60) return ` (${secs}s)`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return ` (${mins}m ${String(rem).padStart(2, "0")}s)`;
+}
+
 function truncate(text, maxChars) {
   if (!text || text.length <= maxChars) return text ?? "";
   return `${text.slice(0, maxChars)}\n… [truncated ${text.length - maxChars} chars]`;
@@ -35,9 +49,50 @@ export function createAttachedState(sessionMeta, options = {}) {
     reconnecting: false,
     lastSeq: options.sinceSeq ?? 0,
     pendingPrompt: null,
+    activityStartedAt: null,
     inFlight: null,
     lastError: null,
   };
+}
+
+export function isActivityInProgress(state) {
+  if (!state) return false;
+  if (state.inFlight && !state.inFlight.done) return true;
+  if (state.pendingPrompt) return true;
+  if (!state.connected) return true;
+  return false;
+}
+
+export function describeActivity(state, nowMs = Date.now()) {
+  if (!state) return "";
+  const elapsed = formatElapsed(state.activityStartedAt, nowMs);
+  if (state.inFlight && !state.inFlight.done) {
+    const fl = state.inFlight;
+    const runningTools = [];
+    for (const key of fl.toolOrder) {
+      const tool = fl.tools.get(key);
+      if (tool && (tool.status === "running" || tool.status === "streaming")) {
+        if (tool.name && !runningTools.includes(tool.name)) {
+          runningTools.push(tool.name);
+        }
+      }
+    }
+    if (runningTools.length > 0) {
+      return `running ${runningTools.slice(0, 2).join(", ")}…${elapsed}`;
+    }
+    if (fl.text) return `streaming response…${elapsed}`;
+    if (fl.thinking) return `thinking…${elapsed}`;
+    if (fl.toolOrder.length > 0) return `processing tool output…${elapsed}`;
+    return `working…${elapsed}`;
+  }
+  if (state.pendingPrompt) {
+    const host = state.hostId === "unassigned" ? "runner" : state.hostId;
+    return `waiting for ${host}…${elapsed}`;
+  }
+  if (!state.connected) {
+    return state.reconnecting ? "reconnecting…" : "connecting…";
+  }
+  return "";
 }
 
 function ensureInFlight(state, requestId) {
@@ -159,6 +214,7 @@ export function applyStreamEvent(state, evt) {
     switch (chunk.kind) {
       case "turn_start":
         fl.done = false;
+        if (!state.activityStartedAt) state.activityStartedAt = Date.now();
         break;
       case "thinking_delta":
         if (chunk.text) {
@@ -253,6 +309,7 @@ export function applyStreamEvent(state, evt) {
       }
       case "turn_end":
         fl.done = true;
+        state.activityStartedAt = null;
         break;
       default:
         break;
@@ -286,8 +343,10 @@ export function applyStreamEvent(state, evt) {
         payload.prompt ?? delta.summary ?? "",
         80,
       );
+      if (!state.activityStartedAt) state.activityStartedAt = Date.now();
     } else if (delta.kind === "turn_digest") {
       state.pendingPrompt = null;
+      state.activityStartedAt = null;
       if (
         state.inFlight &&
         (!payload.request_id || state.inFlight.requestId === payload.request_id)
@@ -319,25 +378,29 @@ export function applyStreamEvent(state, evt) {
   return { widgetChanged: false, statusChanged: false, card: null };
 }
 
-export function renderStatusText(state) {
+export function renderStatusText(state, options = {}) {
   if (!state) return undefined;
-  const dot = state.connected ? "●" : state.reconnecting ? "◌" : "○";
+  const active = isActivityInProgress(state);
+  const frame =
+    SPINNER_FRAMES[
+      Math.abs(Number(options.spinnerFrame ?? 0)) % SPINNER_FRAMES.length
+    ];
+  const dot = active
+    ? frame
+    : state.connected
+      ? "●"
+      : state.reconnecting
+        ? "◌"
+        : "○";
   const host = state.hostId === "unassigned" ? "pool" : state.hostId;
   const pin = state.pinnedHostId ? " pinned" : "";
   const mode = state.readOnly ? " [RO]" : "";
   let activity = "";
   if (state.lastError) {
     activity = ` · ! ${compactOneLine(state.lastError, 48)}`;
-  } else if (state.inFlight && !state.inFlight.done) {
-    const fl = state.inFlight;
-    if (fl.text) activity = " · streaming…";
-    else if (fl.thinking) activity = " · thinking…";
-    else if (fl.toolOrder.length > 0) activity = " · running tool…";
-    else activity = " · working…";
-  } else if (state.pendingPrompt) {
-    activity = " · waiting…";
-  } else if (!state.connected) {
-    activity = state.reconnecting ? " · reconnecting…" : " · connecting…";
+  } else if (active) {
+    const desc = describeActivity(state, options.nowMs);
+    if (desc) activity = ` · ${desc}`;
   }
   return `vakhta ${dot} ${state.sessionId} (${host}${pin})${mode}${activity}`;
 }
@@ -345,9 +408,24 @@ export function renderStatusText(state) {
 export function renderWidgetLines(state, options = {}) {
   if (!state) return undefined;
   // In native session mirror mode, live thinking, tool calls, and assistant
-  // text render directly in the omp transcript instead of an above-editor box.
+  // text render directly in the omp transcript. Keep only a compact 1-line
+  // spinner when active plus a single blank spacer row above the input field.
   if (options.nativeMode) {
-    return undefined;
+    if (isActivityInProgress(state)) {
+      const frame =
+        SPINNER_FRAMES[
+          Math.abs(Number(options.spinnerFrame ?? 0)) % SPINNER_FRAMES.length
+        ];
+      const desc = describeActivity(state, options.nowMs) || "working…";
+      return [`  ${frame} vakhta · ${desc}`, WIDGET_SPACER_LINE];
+    }
+    if (state.lastError) {
+      return [
+        `  ! vakhta · ${compactOneLine(state.lastError, 110)}`,
+        WIDGET_SPACER_LINE,
+      ];
+    }
+    return [WIDGET_SPACER_LINE];
   }
   const maxLines = options.maxLines ?? 14;
   const fl = state.inFlight;
@@ -400,6 +478,11 @@ export function renderWidgetLines(state, options = {}) {
   }
 
   return lines.slice(0, maxLines);
+}
+
+export function renderBelowEditorLines(state, options = {}) {
+  if (!state || !options.nativeMode) return undefined;
+  return [WIDGET_SPACER_LINE];
 }
 
 export function formatSessionRow(entry, attachedId = null) {
