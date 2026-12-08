@@ -1310,3 +1310,154 @@ async fn session_mcp_dispatches_to_runner_and_enforces_trust_policy_and_audit() 
         "expected mcp:host_exec audit entry: {audit}"
     );
 }
+
+#[tokio::test]
+async fn driver_acquire_assigns_alive_pinned_host_and_checkpoint_survives_runner_claim_epoch_bump()
+{
+    let (_tmp, _cp, router) = build_test_router();
+
+    // 1. Create a pending/unassigned session pinned to uz801-0 before runner registers.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "session_id": "sess-epoch-drift",
+            "host_id": "unassigned",
+            "pinned_host_id": "uz801-0"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Acquire driver lease while no runner is alive yet (stays unassigned at lease epoch).
+    let (st, acq) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-epoch-drift/driver/acquire",
+        Some(json!({
+            "driver_id": "omp-tab-1",
+            "tool_locality": "remote",
+            "lease_ttl_ms": 30_000,
+            "force": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "acquire failed: {acq}");
+    let lease_epoch = acq["lease"]["epoch"].as_u64().expect("lease epoch");
+
+    // 3. Register uz801-0 and trigger runner claim via pending MCP dispatch (bumping session.epoch!).
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "uz801-0",
+            "capabilities": ["pty", "mcp", "steer"],
+            "lease_ttl_ms": 30_000,
+            "max_concurrency": 4
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let runner_router = router.clone();
+    let runner_task = tokio::spawn(async move {
+        let (pst, poll) = send_json(
+            &runner_router,
+            Method::POST,
+            "/v1/runners/poll",
+            Some(json!({ "host_id": "uz801-0", "timeout_ms": 2_000 })),
+        )
+        .await;
+        assert_eq!(pst, StatusCode::OK);
+        let op_id = poll["work"]["op_id"].as_str().expect("op_id");
+        let (rst, _) = send_json(
+            &runner_router,
+            Method::POST,
+            &format!("/v1/runners/pty-result/{op_id}"),
+            Some(json!({
+                "ok": true,
+                "rpc": { "jsonrpc": "2.0", "id": 1, "result": { "serverInfo": { "name": "vakhta-runner-mcp-uz801-0" } } }
+            })),
+        )
+        .await;
+        assert_eq!(rst, StatusCode::OK);
+    });
+
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-epoch-drift/mcp",
+        Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    runner_task.await.expect("runner task");
+
+    // 4. Heartbeat reports updated host_id=uz801-0 and session_epoch > lease_epoch.
+    let (st, hb) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-epoch-drift/driver/heartbeat",
+        Some(json!({ "driver_id": "omp-tab-1", "epoch": lease_epoch })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "heartbeat failed: {hb}");
+    assert_eq!(hb["host_id"], "uz801-0");
+    assert!(hb["session_epoch"].as_u64().unwrap() > lease_epoch);
+
+    // 5. Checkpoint with the driver's original lease_epoch MUST succeed despite session_epoch advancing.
+    let (st, ckpt) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-epoch-drift/driver/checkpoint",
+        Some(json!({
+            "driver_id": "omp-tab-1",
+            "epoch": lease_epoch,
+            "checkpoint_text": "{\"type\":\"session\",\"version\":3}\n",
+            "summary": "checkpoint after runner claim",
+            "model": "claude-opus-5-5"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "checkpoint failed after claim: {ckpt}");
+
+    // 6. Release lease cleanly.
+    let (st, rel) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-epoch-drift/driver/release",
+        Some(json!({ "driver_id": "omp-tab-1", "epoch": lease_epoch })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "release failed: {rel}");
+
+    // 7. Pending pinned session acquired while uz801-0 is ALREADY alive immediately assigns uz801-0.
+    let (st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        Some(json!({
+            "session_id": "sess-instant-assign",
+            "host_id": "unassigned",
+            "pinned_host_id": "uz801-0"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, acq2) = send_json(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-instant-assign/driver/acquire",
+        Some(json!({
+            "driver_id": "omp-tab-2",
+            "tool_locality": "remote",
+            "lease_ttl_ms": 30_000,
+            "force": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "acquire2 failed: {acq2}");
+    assert_eq!(acq2["session"]["host_id"], "uz801-0");
+}

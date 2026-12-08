@@ -2608,28 +2608,51 @@ async fn driver_acquire(
         }
     }
 
-    let (lease, delta, session_snapshot): (DriverLease, SemanticDelta, SessionState) = {
+    let now = now_ms();
+    let (lease, emitted_deltas, session_snapshot): (DriverLease, Vec<SemanticDelta>, SessionState) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?;
+        let mut deltas = Vec::new();
+        if session.status == SessionStatus::Pending || session.host_id.is_unassigned() {
+            let candidate = if let Some(pinned) = session.pinned_host_id.clone() {
+                cp.runner_pool
+                    .is_runner_alive(&pinned, now)
+                    .then_some(pinned)
+            } else {
+                cp.runner_pool
+                    .list(now)
+                    .into_iter()
+                    .find(|r| r.alive)
+                    .map(|r| r.host_id)
+            };
+            if let Some(target_host) = candidate {
+                if let Ok(claim_delta) = session.claim_by_host(target_host, now) {
+                    deltas.push(claim_delta);
+                }
+            }
+        }
         let (lease, delta) = session.acquire_driver_lease(
             driver_id,
             principal.spiffe_id.clone(),
             req.tool_locality,
             req.lease_ttl_ms,
             req.force,
-            now_ms(),
+            now,
         )?;
+        deltas.push(delta);
         let snapshot = session.clone();
         cp.persist_locked(&mut guard)?;
-        (lease, delta, snapshot)
+        (lease, deltas, snapshot)
     };
 
     if req.force {
         cp.runner_pool.mark_steer_finished(&sid);
     }
-    cp.publish_delta(&delta);
+    for delta in &emitted_deltas {
+        cp.publish_delta(delta);
+    }
 
     let checkpoint_text = if let Some(ref digest) = session_snapshot.checkpoint_cas_digest {
         cp.cas
@@ -2674,7 +2697,7 @@ async fn driver_heartbeat(
 ) -> Result<Json<Value>, ApiError> {
     let sid = SessionId::new(id);
     let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
-    let lease = {
+    let (lease, host_id, session_epoch) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
@@ -2686,10 +2709,17 @@ async fn driver_heartbeat(
             req.tool_locality,
             now_ms(),
         )?;
+        let host_id = session.host_id.clone();
+        let session_epoch = session.epoch;
         cp.persist_locked(&mut guard)?;
-        lease
+        (lease, host_id, session_epoch)
     };
-    Ok(Json(serde_json::json!({ "ok": true, "lease": lease })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "lease": lease,
+        "host_id": host_id,
+        "session_epoch": session_epoch,
+    })))
 }
 
 async fn driver_checkpoint(
@@ -2748,10 +2778,11 @@ async fn driver_checkpoint(
         {
             session.preferred_model = Some((*model_name).to_string());
         }
+        let current_epoch = session.epoch;
         let mut emitted = Vec::new();
         for (kind, summary, art_digest, payload) in prepared_deltas {
             let delta = session.append_delta(
-                Epoch(req.epoch),
+                current_epoch,
                 kind,
                 summary,
                 art_digest,
@@ -2768,7 +2799,7 @@ async fn driver_checkpoint(
                 .filter(|s| !s.is_empty())
             {
                 let delta = session.append_delta(
-                    Epoch(req.epoch),
+                    current_epoch,
                     DeltaKind::TurnDigest,
                     summary.to_string(),
                     checkpoint_digest.clone(),

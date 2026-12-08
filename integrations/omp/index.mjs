@@ -491,11 +491,25 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       });
     }
 
-    await drv.mcpBridge.request("initialize", {
+    const initResp = await drv.mcpBridge.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
       clientInfo: { name: "vakhta-omp", version: "0.1.0" },
     });
+    const mcpServerName = initResp?.result?.serverInfo?.name;
+    if (
+      drv.hostId === "unassigned" &&
+      typeof mcpServerName === "string" &&
+      mcpServerName.startsWith("vakhta-runner-mcp-")
+    ) {
+      const resolvedHost = mcpServerName.slice("vakhta-runner-mcp-".length);
+      if (resolvedHost) {
+        drv.hostId = resolvedHost;
+        if (attachedState && attachedState.sessionId === drv.sessionId) {
+          attachedState.hostId = resolvedHost;
+        }
+      }
+    }
     drv.mcpBridge.notify("notifications/initialized", {});
     const listResp = await drv.mcpBridge.request("tools/list", {});
     if (listResp?.error) {
@@ -1135,7 +1149,24 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             tools: drv.toolLocality,
           },
           cliOptions,
-        ).catch((err) => {
+        )
+          .then((resp) => {
+            if (driverState !== drv) return;
+            const liveHost = resp?.host_id;
+            if (
+              typeof liveHost === "string" &&
+              liveHost &&
+              liveHost !== "unassigned" &&
+              liveHost !== drv.hostId
+            ) {
+              drv.hostId = liveHost;
+              if (attachedState && attachedState.sessionId === drv.sessionId) {
+                attachedState.hostId = liveHost;
+                syncUI(currentCtx);
+              }
+            }
+          })
+          .catch((err) => {
           if (driverState !== drv) return;
           const msg = err instanceof Error ? err.message : String(err);
           if (msg.includes("409") || /lease|epoch|conflict/i.test(msg)) {
