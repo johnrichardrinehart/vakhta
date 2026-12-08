@@ -293,12 +293,20 @@
         <section class="shell-pane" id="shellPane" hidden>
           <div class="shell-header">
             <div class="viewer-title-row">
-              <h2>Sandbox Shell (<code>vakhta</code> on <code>PATH</code>)</h2>
+              <h2>Sandbox Shell (<code>omp</code> + <code>vakhta</code>)</h2>
               <span class="pill pill-live" id="shellConnBadge"
                 >connecting…</span
               >
             </div>
             <div class="shell-quick-cmds">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                data-shell-cmd="omp"
+                title="Launch omp with /vakhta extension"
+              >
+                omp
+              </button>
               <button
                 type="button"
                 class="btn btn-sm"
@@ -457,6 +465,7 @@
     </main>
 
     <script src="/tabnet/wasm_exec.js"></script>
+    <script src="/tabnet/vt100.js"></script>
     <script src="/tabnet/app.js"></script>
   </body>
 </html>

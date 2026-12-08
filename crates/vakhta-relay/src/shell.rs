@@ -285,10 +285,31 @@ impl TabShellManager {
             env_pairs.push(("VAKHTA_SPIFFE_ID".to_string(), creds.spiffe_id.clone()));
         }
 
+        let has_omp = self
+            .config
+            .shell_path
+            .split(':')
+            .any(|dir| !dir.is_empty() && Path::new(dir).join("omp").is_file());
+        let rcfile = if has_omp {
+            let rc_path = home_dir.join(".vakhta-bashrc");
+            let rc_body = concat!(
+                "export PS1='vakhta[tabnet]$ '\n",
+                "if [ -z \"${VAKHTA_TABNET_NO_AUTO_OMP:-}\" ] && [ -z \"${VAKHTA_TABNET_OMP_STARTED:-}\" ] && command -v omp >/dev/null 2>&1; then\n",
+                "  export VAKHTA_TABNET_OMP_STARTED=1\n",
+                "  omp\n",
+                "fi\n",
+            );
+            let _ = fs::write(&rc_path, rc_body);
+            Some(rc_path)
+        } else {
+            None
+        };
+
         let (master_fd, child_pid) = spawn_sandbox_pty(
             &self.config.shell_bin,
             &home_dir,
             &env_pairs,
+            rcfile.as_deref(),
             cols.max(20),
             rows.max(4),
         )?;
@@ -496,6 +517,7 @@ fn spawn_sandbox_pty(
     shell_bin: &Path,
     cwd: &Path,
     env_pairs: &[(String, String)],
+    rcfile: Option<&Path>,
     cols: u16,
     rows: u16,
 ) -> Result<(RawFd, libc::pid_t), String> {
@@ -539,13 +561,25 @@ fn spawn_sandbox_pty(
         .is_some_and(|n| n == "bash");
     let c_norc = CString::new("--norc").expect("norc");
     let c_noprofile = CString::new("--noprofile").expect("noprofile");
+    let c_rcfile_flag = CString::new("--rcfile").expect("rcfile");
+    let c_rcfile_path = rcfile.and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
     let c_argv: Vec<*const libc::c_char> = if is_bash {
-        vec![
-            c_shell.as_ptr(),
-            c_norc.as_ptr(),
-            c_noprofile.as_ptr(),
-            std::ptr::null(),
-        ]
+        if let Some(ref rc_path) = c_rcfile_path {
+            vec![
+                c_shell.as_ptr(),
+                c_noprofile.as_ptr(),
+                c_rcfile_flag.as_ptr(),
+                rc_path.as_ptr(),
+                std::ptr::null(),
+            ]
+        } else {
+            vec![
+                c_shell.as_ptr(),
+                c_norc.as_ptr(),
+                c_noprofile.as_ptr(),
+                std::ptr::null(),
+            ]
+        }
     } else {
         vec![c_shell.as_ptr(), std::ptr::null()]
     };

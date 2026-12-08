@@ -301,6 +301,9 @@ pub const TABNET_PORTAL_HTML: &str = include_str!("../../../tabnet/web/index.htm
 /// Built-in browser application script served at `GET /tabnet/app.js`.
 pub const TABNET_APP_JS: &str = include_str!("../../../tabnet/web/app.js");
 
+/// Built-in VT100 screen-grid terminal renderer served at `GET /tabnet/vt100.js`.
+pub const TABNET_VT100_JS: &str = include_str!("../../../tabnet/web/vt100.js");
+
 /// Built-in browser stylesheet served at `GET /tabnet/styles.css`.
 pub const TABNET_STYLES_CSS: &str = include_str!("../../../tabnet/web/styles.css");
 
@@ -1183,7 +1186,7 @@ async fn handle_tabnet_asset(
 
     let content_type = match filename {
         "tabnet.wasm" => "application/wasm",
-        "wasm_exec.js" | "app.js" => "application/javascript; charset=utf-8",
+        "wasm_exec.js" | "app.js" | "vt100.js" => "application/javascript; charset=utf-8",
         "styles.css" => "text/css; charset=utf-8",
         "index.html" => "text/html; charset=utf-8",
         _ => {
@@ -1201,6 +1204,9 @@ async fn handle_tabnet_asset(
     match filename {
         "app.js" => {
             write_http_response(stream, 200, "OK", content_type, TABNET_APP_JS.as_bytes()).await
+        }
+        "vt100.js" => {
+            write_http_response(stream, 200, "OK", content_type, TABNET_VT100_JS.as_bytes()).await
         }
         "styles.css" => {
             write_http_response(

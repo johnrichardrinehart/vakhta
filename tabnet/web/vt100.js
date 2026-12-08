@@ -1,0 +1,661 @@
+// Zero-dependency VT100/ANSI screen-grid terminal renderer for vakhta tabnet.
+// Supports 2D cursor positioning, alternate screen (?1049h/l), scroll regions,
+// SGR 16/256/truecolor attributes, synchronized output (?2026h/l), and resize
+// so full-screen TUI tools such as `omp` render natively inside the browser.
+(() => {
+  "use strict";
+
+  const ANSI16 = [
+    "#181a24",
+    "#f38ba8",
+    "#a6e3a1",
+    "#f9e2af",
+    "#89b4fa",
+    "#cba6f7",
+    "#94e2d5",
+    "#cdd6f4",
+    "#585b70",
+    "#f38ba8",
+    "#a6e3a1",
+    "#f9e2af",
+    "#89b4fa",
+    "#f5c2e7",
+    "#94e2d5",
+    "#ffffff",
+  ];
+
+  function color256(n) {
+    if (n < 0 || n > 255) return "";
+    if (n < 16) return ANSI16[n];
+    if (n >= 232) {
+      const v = 8 + (n - 232) * 10;
+      return `rgb(${v},${v},${v})`;
+    }
+    const idx = n - 16;
+    const r = Math.floor(idx / 36);
+    const g = Math.floor((idx % 36) / 6);
+    const b = idx % 6;
+    const steps = [0, 95, 135, 175, 215, 255];
+    return `rgb(${steps[r]},${steps[g]},${steps[b]})`;
+  }
+
+  function cloneStyle(s) {
+    return {
+      fg: s.fg,
+      bg: s.bg,
+      bold: s.bold,
+      dim: s.dim,
+      italic: s.italic,
+      underline: s.underline,
+      inverse: s.inverse,
+    };
+  }
+
+  function defaultStyle() {
+    return {
+      fg: "",
+      bg: "",
+      bold: false,
+      dim: false,
+      italic: false,
+      underline: false,
+      inverse: false,
+    };
+  }
+
+  function styleKey(s) {
+    return `${s.fg}|${s.bg}|${s.bold ? 1 : 0}${s.dim ? 1 : 0}${s.italic ? 1 : 0}${s.underline ? 1 : 0}${s.inverse ? 1 : 0}`;
+  }
+
+  function blankCell(style) {
+    return { ch: " ", style: style ? cloneStyle(style) : defaultStyle() };
+  }
+
+  function makeRow(cols, style) {
+    const row = new Array(cols);
+    for (let i = 0; i < cols; i += 1) row[i] = blankCell(style);
+    return row;
+  }
+
+  class VT100Terminal {
+    constructor(containerEl, cols = 100, rows = 30) {
+      this.el = containerEl;
+      this.cols = Math.max(20, cols);
+      this.rows = Math.max(6, rows);
+      this.scrollback = [];
+      this.maxScrollback = 800;
+      this.grid = this._newGrid(this.cols, this.rows);
+      this.altGrid = null;
+      this.altState = null;
+      this.inAltScreen = false;
+      this.cx = 0;
+      this.cy = 0;
+      this.saved = { cx: 0, cy: 0, style: defaultStyle() };
+      this.scrollTop = 0;
+      this.scrollBottom = this.rows - 1;
+      this.style = defaultStyle();
+      this.cursorVisible = true;
+      this.syncDepth = 0;
+      this.pendingWrap = false;
+      this.parseState = "text";
+      this.escBuf = "";
+      this._rafId = 0;
+      this._dirty = false;
+    }
+
+    _newGrid(cols, rows) {
+      const g = new Array(rows);
+      for (let r = 0; r < rows; r += 1) g[r] = makeRow(cols);
+      return g;
+    }
+
+    reset() {
+      this.scrollback = [];
+      this.inAltScreen = false;
+      this.altGrid = null;
+      this.altState = null;
+      this.grid = this._newGrid(this.cols, this.rows);
+      this.cx = 0;
+      this.cy = 0;
+      this.scrollTop = 0;
+      this.scrollBottom = this.rows - 1;
+      this.style = defaultStyle();
+      this.cursorVisible = true;
+      this.syncDepth = 0;
+      this.pendingWrap = false;
+      this.parseState = "text";
+      this.escBuf = "";
+      this._scheduleRender();
+    }
+
+    resize(cols, rows) {
+      const nc = Math.max(20, Math.min(240, Math.floor(cols)));
+      const nr = Math.max(6, Math.min(100, Math.floor(rows)));
+      if (nc === this.cols && nr === this.rows) return;
+      const resizeGrid = (oldGrid) => {
+        const ng = this._newGrid(nc, nr);
+        const copyRows = Math.min(oldGrid.length, nr);
+        for (let r = 0; r < copyRows; r += 1) {
+          const copyCols = Math.min(oldGrid[r].length, nc);
+          for (let c = 0; c < copyCols; c += 1) {
+            ng[r][c] = oldGrid[r][c];
+          }
+        }
+        return ng;
+      };
+      this.grid = resizeGrid(this.grid);
+      if (this.altGrid) this.altGrid = resizeGrid(this.altGrid);
+      this.cols = nc;
+      this.rows = nr;
+      this.scrollTop = 0;
+      this.scrollBottom = nr - 1;
+      this.cx = Math.min(this.cx, nc - 1);
+      this.cy = Math.min(this.cy, nr - 1);
+      this.pendingWrap = false;
+      this._scheduleRender();
+    }
+
+    write(text) {
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        const code = ch.charCodeAt(0);
+        if (this.parseState === "text") {
+          if (code === 0x1b) {
+            this.parseState = "esc";
+            this.escBuf = "";
+          } else if (code === 0x0d) {
+            this.cx = 0;
+            this.pendingWrap = false;
+          } else if (code === 0x0a || code === 0x0b || code === 0x0c) {
+            this._lineFeed();
+          } else if (code === 0x08) {
+            this.pendingWrap = false;
+            if (this.cx > 0) this.cx -= 1;
+          } else if (code === 0x09) {
+            this.pendingWrap = false;
+            this.cx = Math.min(this.cols - 1, (Math.floor(this.cx / 8) + 1) * 8);
+          } else if (code === 0x07 || code === 0x00 || code === 0x0e || code === 0x0f) {
+            // BEL / NUL / SI / SO ignored
+          } else if (code >= 0x20) {
+            // Handle surrogate pairs (emoji/symbols) cleanly as a single glyph.
+            let glyph = ch;
+            if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+              glyph += text[i + 1];
+              i += 1;
+            }
+            this._putChar(glyph);
+          }
+        } else if (this.parseState === "esc") {
+          if (ch === "[") {
+            this.parseState = "csi";
+            this.escBuf = "";
+          } else if (ch === "]") {
+            this.parseState = "osc";
+            this.escBuf = "";
+          } else if (ch === "P" || ch === "_" || ch === "^") {
+            this.parseState = "st";
+            this.escBuf = "";
+          } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+            this.parseState = "charset";
+          } else if (ch === "7") {
+            this.saved = { cx: this.cx, cy: this.cy, style: cloneStyle(this.style) };
+            this.parseState = "text";
+          } else if (ch === "8") {
+            this.cx = Math.min(this.cols - 1, this.saved.cx);
+            this.cy = Math.min(this.rows - 1, this.saved.cy);
+            this.style = cloneStyle(this.saved.style);
+            this.pendingWrap = false;
+            this.parseState = "text";
+          } else if (ch === "M") {
+            this._reverseIndex();
+            this.parseState = "text";
+          } else if (ch === "D") {
+            this._lineFeed();
+            this.parseState = "text";
+          } else if (ch === "E") {
+            this.cx = 0;
+            this._lineFeed();
+            this.parseState = "text";
+          } else if (ch === "c") {
+            this.reset();
+            this.parseState = "text";
+          } else {
+            this.parseState = "text";
+          }
+        } else if (this.parseState === "charset") {
+          this.parseState = "text";
+        } else if (this.parseState === "osc" || this.parseState === "st") {
+          if (code === 0x07) {
+            this.parseState = "text";
+          } else if (code === 0x1b) {
+            this.parseState = "osc_esc";
+          }
+        } else if (this.parseState === "osc_esc") {
+          this.parseState = ch === "\\" ? "text" : "osc";
+        } else if (this.parseState === "csi") {
+          if (code >= 0x40 && code <= 0x7e) {
+            this._handleCsi(this.escBuf, ch);
+            this.parseState = "text";
+          } else {
+            this.escBuf += ch;
+            if (this.escBuf.length > 128) this.parseState = "text";
+          }
+        }
+      }
+      if (this.syncDepth === 0) this._scheduleRender();
+    }
+
+    _putChar(glyph) {
+      if (this.pendingWrap) {
+        this.cx = 0;
+        this._lineFeed();
+      }
+      this.grid[this.cy][this.cx] = { ch: glyph, style: cloneStyle(this.style) };
+      if (this.cx >= this.cols - 1) {
+        this.pendingWrap = true;
+      } else {
+        this.cx += 1;
+      }
+    }
+
+    _lineFeed() {
+      this.pendingWrap = false;
+      if (this.cy === this.scrollBottom) {
+        this._scrollUp(1);
+      } else if (this.cy < this.rows - 1) {
+        this.cy += 1;
+      }
+    }
+
+    _reverseIndex() {
+      this.pendingWrap = false;
+      if (this.cy === this.scrollTop) {
+        this._scrollDown(1);
+      } else if (this.cy > 0) {
+        this.cy -= 1;
+      }
+    }
+
+    _scrollUp(n) {
+      const count = Math.max(1, n);
+      for (let k = 0; k < count; k += 1) {
+        const removed = this.grid.splice(this.scrollTop, 1)[0];
+        if (!this.inAltScreen && this.scrollTop === 0 && removed) {
+          this.scrollback.push(removed);
+          if (this.scrollback.length > this.maxScrollback) {
+            this.scrollback.shift();
+          }
+        }
+        this.grid.splice(this.scrollBottom, 0, makeRow(this.cols));
+      }
+    }
+
+    _scrollDown(n) {
+      const count = Math.max(1, n);
+      for (let k = 0; k < count; k += 1) {
+        this.grid.splice(this.scrollBottom, 1);
+        this.grid.splice(this.scrollTop, 0, makeRow(this.cols));
+      }
+    }
+
+    _handleCsi(rawParams, cmd) {
+      const isPrivate = rawParams.startsWith("?");
+      const cleaned = rawParams.replace(/^[?>=<]/, "");
+      const parts = cleaned === "" ? [] : cleaned.split(";");
+      const p = (idx, def = 0) => {
+        const v = Number.parseInt(parts[idx] ?? "", 10);
+        return Number.isNaN(v) ? def : v;
+      };
+
+      if (isPrivate) {
+        if (cmd === "h" || cmd === "l") {
+          const enable = cmd === "h";
+          for (const part of parts) {
+            const mode = Number.parseInt(part, 10);
+            if (mode === 25) {
+              this.cursorVisible = enable;
+            } else if (mode === 1049 || mode === 1047 || mode === 47) {
+              this._setAltScreen(enable, mode === 1049);
+            } else if (mode === 2026) {
+              this.syncDepth = enable ? this.syncDepth + 1 : Math.max(0, this.syncDepth - 1);
+              if (this.syncDepth === 0) this._scheduleRender();
+            }
+          }
+        }
+        return;
+      }
+
+      this.pendingWrap = false;
+      switch (cmd) {
+        case "A":
+          this.cy = Math.max(this.scrollTop, this.cy - Math.max(1, p(0, 1)));
+          break;
+        case "B":
+          this.cy = Math.min(this.scrollBottom, this.cy + Math.max(1, p(0, 1)));
+          break;
+        case "C":
+          this.cx = Math.min(this.cols - 1, this.cx + Math.max(1, p(0, 1)));
+          break;
+        case "D":
+          this.cx = Math.max(0, this.cx - Math.max(1, p(0, 1)));
+          break;
+        case "E":
+          this.cx = 0;
+          this.cy = Math.min(this.scrollBottom, this.cy + Math.max(1, p(0, 1)));
+          break;
+        case "F":
+          this.cx = 0;
+          this.cy = Math.max(this.scrollTop, this.cy - Math.max(1, p(0, 1)));
+          break;
+        case "G":
+          this.cx = Math.max(0, Math.min(this.cols - 1, p(0, 1) - 1));
+          break;
+        case "d":
+          this.cy = Math.max(0, Math.min(this.rows - 1, p(0, 1) - 1));
+          break;
+        case "H":
+        case "f":
+          this.cy = Math.max(0, Math.min(this.rows - 1, p(0, 1) - 1));
+          this.cx = Math.max(0, Math.min(this.cols - 1, p(1, 1) - 1));
+          break;
+        case "J": {
+          const mode = p(0, 0);
+          if (mode === 0) {
+            for (let c = this.cx; c < this.cols; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+            for (let r = this.cy + 1; r < this.rows; r += 1) this.grid[r] = makeRow(this.cols, this.style);
+          } else if (mode === 1) {
+            for (let r = 0; r < this.cy; r += 1) this.grid[r] = makeRow(this.cols, this.style);
+            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+          } else if (mode === 2 || mode === 3) {
+            this.grid = this._newGrid(this.cols, this.rows);
+            if (mode === 3 && !this.inAltScreen) this.scrollback = [];
+          }
+          break;
+        }
+        case "K": {
+          const mode = p(0, 0);
+          if (mode === 0) {
+            for (let c = this.cx; c < this.cols; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+          } else if (mode === 1) {
+            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+          } else if (mode === 2) {
+            this.grid[this.cy] = makeRow(this.cols, this.style);
+          }
+          break;
+        }
+        case "L": {
+          const n = Math.max(1, p(0, 1));
+          if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
+            for (let k = 0; k < n; k += 1) {
+              this.grid.splice(this.scrollBottom, 1);
+              this.grid.splice(this.cy, 0, makeRow(this.cols, this.style));
+            }
+          }
+          break;
+        }
+        case "M": {
+          const n = Math.max(1, p(0, 1));
+          if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
+            for (let k = 0; k < n; k += 1) {
+              this.grid.splice(this.cy, 1);
+              this.grid.splice(this.scrollBottom, 0, makeRow(this.cols, this.style));
+            }
+          }
+          break;
+        }
+        case "P": {
+          const n = Math.max(1, p(0, 1));
+          const row = this.grid[this.cy];
+          row.splice(this.cx, n);
+          while (row.length < this.cols) row.push(blankCell(this.style));
+          break;
+        }
+        case "@": {
+          const n = Math.max(1, p(0, 1));
+          const row = this.grid[this.cy];
+          for (let k = 0; k < n; k += 1) row.splice(this.cx, 0, blankCell(this.style));
+          row.length = this.cols;
+          break;
+        }
+        case "X": {
+          const n = Math.max(1, p(0, 1));
+          for (let c = this.cx; c < Math.min(this.cols, this.cx + n); c += 1) {
+            this.grid[this.cy][c] = blankCell(this.style);
+          }
+          break;
+        }
+        case "S":
+          this._scrollUp(Math.max(1, p(0, 1)));
+          break;
+        case "T":
+          this._scrollDown(Math.max(1, p(0, 1)));
+          break;
+        case "r": {
+          const top = Math.max(0, p(0, 1) - 1);
+          const bot = Math.min(this.rows - 1, (parts.length >= 2 ? p(1, this.rows) : this.rows) - 1);
+          if (top < bot) {
+            this.scrollTop = top;
+            this.scrollBottom = bot;
+          } else {
+            this.scrollTop = 0;
+            this.scrollBottom = this.rows - 1;
+          }
+          this.cx = 0;
+          this.cy = 0;
+          break;
+        }
+        case "s":
+          this.saved = { cx: this.cx, cy: this.cy, style: cloneStyle(this.style) };
+          break;
+        case "u":
+          this.cx = Math.min(this.cols - 1, this.saved.cx);
+          this.cy = Math.min(this.rows - 1, this.saved.cy);
+          this.style = cloneStyle(this.saved.style);
+          break;
+        case "m":
+          this._handleSgr(parts.length === 0 ? [0] : parts.map((x) => Number.parseInt(x || "0", 10) || 0));
+          break;
+        default:
+          break;
+      }
+    }
+
+    _setAltScreen(enable, saveCursor) {
+      if (enable && !this.inAltScreen) {
+        this.altGrid = this.grid;
+        this.altState = {
+          cx: this.cx,
+          cy: this.cy,
+          scrollTop: this.scrollTop,
+          scrollBottom: this.scrollBottom,
+          style: cloneStyle(this.style),
+        };
+        this.grid = this._newGrid(this.cols, this.rows);
+        this.cx = 0;
+        this.cy = 0;
+        this.scrollTop = 0;
+        this.scrollBottom = this.rows - 1;
+        this.inAltScreen = true;
+      } else if (!enable && this.inAltScreen) {
+        this.grid = this.altGrid || this._newGrid(this.cols, this.rows);
+        this.altGrid = null;
+        if (this.altState) {
+          if (saveCursor) {
+            this.cx = Math.min(this.cols - 1, this.altState.cx);
+            this.cy = Math.min(this.rows - 1, this.altState.cy);
+          }
+          this.scrollTop = 0;
+          this.scrollBottom = this.rows - 1;
+          this.style = cloneStyle(this.altState.style);
+          this.altState = null;
+        }
+        this.inAltScreen = false;
+      }
+    }
+
+    _handleSgr(codes) {
+      for (let i = 0; i < codes.length; i += 1) {
+        const c = codes[i];
+        if (c === 0) {
+          this.style = defaultStyle();
+        } else if (c === 1) {
+          this.style.bold = true;
+        } else if (c === 2) {
+          this.style.dim = true;
+        } else if (c === 3) {
+          this.style.italic = true;
+        } else if (c === 4) {
+          this.style.underline = true;
+        } else if (c === 7) {
+          this.style.inverse = true;
+        } else if (c === 22) {
+          this.style.bold = false;
+          this.style.dim = false;
+        } else if (c === 23) {
+          this.style.italic = false;
+        } else if (c === 24) {
+          this.style.underline = false;
+        } else if (c === 27) {
+          this.style.inverse = false;
+        } else if (c >= 30 && c <= 37) {
+          this.style.fg = ANSI16[c - 30];
+        } else if (c === 39) {
+          this.style.fg = "";
+        } else if (c >= 40 && c <= 47) {
+          this.style.bg = ANSI16[c - 40];
+        } else if (c === 49) {
+          this.style.bg = "";
+        } else if (c >= 90 && c <= 97) {
+          this.style.fg = ANSI16[8 + (c - 90)];
+        } else if (c >= 100 && c <= 107) {
+          this.style.bg = ANSI16[8 + (c - 100)];
+        } else if (c === 38 || c === 48) {
+          const target = c === 38 ? "fg" : "bg";
+          const mode = codes[i + 1];
+          if (mode === 5 && i + 2 < codes.length) {
+            this.style[target] = color256(codes[i + 2]);
+            i += 2;
+          } else if (mode === 2 && i + 4 < codes.length) {
+            this.style[target] = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+            i += 4;
+          }
+        }
+      }
+    }
+
+    _scheduleRender() {
+      this._dirty = true;
+      if (this._rafId) return;
+      this._rafId = window.requestAnimationFrame(() => {
+        this._rafId = 0;
+        if (this._dirty) {
+          this._dirty = false;
+          this.renderNow();
+        }
+      });
+    }
+
+    _renderRow(row, cursorCol) {
+      const div = document.createElement("div");
+      div.className = "vt-row";
+      let lastNonBlank = row.length - 1;
+      if (cursorCol < 0) {
+        while (lastNonBlank >= 0) {
+          const cell = row[lastNonBlank];
+          if (cell.ch !== " " || cell.style.bg || cell.style.inverse || cell.style.underline) {
+            break;
+          }
+          lastNonBlank -= 1;
+        }
+      } else {
+        lastNonBlank = Math.max(lastNonBlank, cursorCol);
+        while (lastNonBlank > cursorCol) {
+          const cell = row[lastNonBlank];
+          if (cell.ch !== " " || cell.style.bg || cell.style.inverse || cell.style.underline) {
+            break;
+          }
+          lastNonBlank -= 1;
+        }
+      }
+      if (lastNonBlank < 0) {
+        div.textContent = " ";
+        return div;
+      }
+
+      let runText = "";
+      let runKey = null;
+      let runStyle = null;
+      let runCursor = false;
+
+      const flush = () => {
+        if (!runText) return;
+        const isPlain =
+          !runCursor &&
+          !runStyle.fg &&
+          !runStyle.bg &&
+          !runStyle.bold &&
+          !runStyle.dim &&
+          !runStyle.italic &&
+          !runStyle.underline &&
+          !runStyle.inverse;
+        if (isPlain) {
+          div.appendChild(document.createTextNode(runText));
+        } else {
+          const span = document.createElement("span");
+          let fg = runStyle.fg;
+          let bg = runStyle.bg;
+          if (runStyle.inverse || runCursor) {
+            const tmp = fg || "#cdd6f4";
+            fg = bg || "#0b0d14";
+            bg = tmp;
+          }
+          if (fg) span.style.color = fg;
+          if (bg) span.style.backgroundColor = bg;
+          if (runStyle.bold) span.style.fontWeight = "700";
+          if (runStyle.dim) span.style.opacity = "0.65";
+          if (runStyle.italic) span.style.fontStyle = "italic";
+          if (runStyle.underline) span.style.textDecoration = "underline";
+          span.textContent = runText;
+          div.appendChild(span);
+        }
+        runText = "";
+      };
+
+      for (let c = 0; c <= lastNonBlank; c += 1) {
+        const cell = row[c] || blankCell();
+        const isCursor = c === cursorCol;
+        const key = `${styleKey(cell.style)}|${isCursor ? 1 : 0}`;
+        if (key !== runKey) {
+          flush();
+          runKey = key;
+          runStyle = cell.style;
+          runCursor = isCursor;
+        }
+        runText += cell.ch;
+      }
+      flush();
+      return div;
+    }
+
+    renderNow() {
+      const frag = document.createDocumentFragment();
+      if (!this.inAltScreen) {
+        for (let i = 0; i < this.scrollback.length; i += 1) {
+          frag.appendChild(this._renderRow(this.scrollback[i], -1));
+        }
+      }
+      for (let r = 0; r < this.rows; r += 1) {
+        const cursorCol = this.cursorVisible && r === this.cy ? this.cx : -1;
+        frag.appendChild(this._renderRow(this.grid[r], cursorCol));
+      }
+      this.el.replaceChildren(frag);
+      if (!this.inAltScreen) {
+        this.el.scrollTop = this.el.scrollHeight;
+      } else {
+        this.el.scrollTop = 0;
+      }
+    }
+  }
+
+  window.VT100Terminal = VT100Terminal;
+})();

@@ -336,6 +336,12 @@ in
         description = "Optional vakhta-cli package placed on the restricted PATH of approved in-tab sandbox shells.";
       };
 
+      ompPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Optional omp wrapper package (preloaded with vakhta-omp-extension) placed on the sandbox shell PATH.";
+      };
+
       doorbellCodeFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -480,6 +486,10 @@ in
           sandbox_path="${
             lib.makeBinPath (
               lib.optionals (cfg.relay.cliPackage != null) [ cfg.relay.cliPackage ]
+              ++ lib.optionals (cfg.relay.ompPackage != null) [
+                cfg.relay.ompPackage
+                pkgs.nodejs
+              ]
               ++ [
                 pkgs.bashInteractive
                 pkgs.coreutils

@@ -21,6 +21,7 @@
     shellWs: null,
     shellReconnectTimer: null,
     shellExplicitClose: false,
+    vt: null,
     ansiState: { bold: false, dim: false, color: "" },
     stepUpToken: null,
   };
@@ -802,7 +803,20 @@
     }
   }
 
+  function ensureVt() {
+    if (!state.vt && typeof window.VT100Terminal === "function") {
+      const { cols, rows } = estimateTerminalDims();
+      state.vt = new window.VT100Terminal(els.terminalScreen, cols, rows);
+    }
+    return state.vt;
+  }
+
   function appendTerminalAnsi(rawText) {
+    const vt = ensureVt();
+    if (vt) {
+      vt.write(rawText);
+      return;
+    }
     // Strip OSC sequences and handle terminal clear-screen sequences (\x1b[2J,
     // \x1b[3J, \x1b[H\x1b[J, \x1bc) plus basic SGR styling.
     let cleaned = rawText
@@ -905,8 +919,10 @@
   }
 
   function sendShellResize() {
-    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
     const { cols, rows } = estimateTerminalDims();
+    const vt = ensureVt();
+    if (vt) vt.resize(cols, rows);
+    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
     state.shellWs.send(JSON.stringify({ type: "resize", cols, rows }));
   }
 
@@ -1369,6 +1385,8 @@
       ArrowLeft: "\x1b[D",
       Home: "\x1b[H",
       End: "\x1b[F",
+      PageUp: "\x1b[5~",
+      PageDown: "\x1b[6~",
       Delete: "\x1b[3~",
     };
     if (special[ev.key]) {
@@ -1400,10 +1418,15 @@
     btn.addEventListener("click", () => {
       const cmd = btn.getAttribute("data-shell-cmd");
       if (cmd === "clear") {
-        els.terminalScreen.innerHTML = "";
+        if (state.vt) {
+          state.vt.reset();
+        } else {
+          els.terminalScreen.innerHTML = "";
+        }
         state.ansiState = { bold: false, dim: false, color: "" };
       }
       if (cmd) sendShellInput(`${cmd}\r`);
+      els.terminalScreen.focus();
     });
   }
 

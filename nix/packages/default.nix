@@ -118,7 +118,7 @@
             else
               cp "$goroot/misc/wasm/wasm_exec.js" "$out/wasm_exec.js"
             fi
-            cp web/index.html web/app.js web/styles.css "$out/"
+            cp web/index.html web/app.js web/vt100.js web/styles.css "$out/"
             runHook postInstall
           '';
           meta = {
@@ -149,6 +149,22 @@
           meta = {
             description = "Oh My Pi (omp) extension for attaching to, steering, and switching between vakhta sessions";
           };
+        };
+
+        vakhta-omp = pkgs.writeShellApplication {
+          name = "omp";
+          runtimeInputs = [
+            config.packages.vakhta-cli
+            pkgs.bashInteractive
+            pkgs.coreutils
+            pkgs.nodejs
+          ];
+          text = ''
+            exec ${inputs.llm-agents.packages.${system}.omp}/bin/omp \
+              --allow-home \
+              --extension ${config.packages.vakhta-omp-extension}/lib/node_modules/vakhta-omp-extension \
+              "$@"
+          '';
         };
 
         vakhta = pkgs.rustPlatform.buildRustPackage {
@@ -183,6 +199,7 @@
           vakhtaCliPkg = config.packages.vakhta-cli;
           vakhtaRelayPkg = config.packages.vakhta-relay;
           vakhtaTabnetPkg = config.packages.vakhta-tabnet-wasm;
+          vakhtaOmpPkg = config.packages.vakhta-omp;
           vakhtaModule = import ../modules/vakhta.nix;
         };
       };
