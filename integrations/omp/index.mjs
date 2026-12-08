@@ -463,6 +463,8 @@ export default function vakhtaExtension(pi, testOptions = {}) {
             const immediate =
               isLiveDelta &&
               (evt.delta.kind === "steering_applied" ||
+                evt.delta.kind === "tool_call" ||
+                evt.delta.kind === "tool_result" ||
                 evt.delta.kind === "turn_digest");
             scheduleNativeRefresh(immediate);
           } else if (

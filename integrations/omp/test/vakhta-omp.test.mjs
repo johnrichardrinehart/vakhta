@@ -16,7 +16,10 @@ import vakhtaExtension, {
   WIDGET_KEY,
   tokenizeArgs,
 } from "../index.mjs";
-import { buildNativeOmpSessionLines } from "../session-mirror.mjs";
+import {
+  buildNativeOmpSessionLines,
+  parseLegacyPsiTurnTranscript,
+} from "../session-mirror.mjs";
 import {
   applyStreamEvent,
   createAttachedState,
@@ -595,9 +598,10 @@ describe("vakhta omp extension lifecycle", () => {
               seq: 2,
               kind: "tool_call",
               payload: {
-                tool_name: "bash",
+                request_id: "req-structured",
+                tool: "bash",
                 tool_call_id: "tc-1",
-                arguments: { command: "uptime" },
+                input: { command: "uptime" },
               },
               timestamp_ms: 1700000000100,
             },
@@ -608,7 +612,8 @@ describe("vakhta omp extension lifecycle", () => {
               seq: 3,
               kind: "tool_result",
               payload: {
-                tool_name: "bash",
+                request_id: "req-structured",
+                tool: "bash",
                 tool_call_id: "tc-1",
                 is_error: false,
               },
@@ -621,7 +626,11 @@ describe("vakhta omp extension lifecycle", () => {
               seq: 4,
               kind: "turn_digest",
               summary: "Short",
-              payload: { model: "claude-sonnet-5-5", exit_code: 0 },
+              payload: {
+                request_id: "req-structured",
+                model: "claude-sonnet-5-5",
+                exit_code: 0,
+              },
               timestamp_ms: 1700000000300,
             },
             casOutput: "System has been up 2 days.",
@@ -635,12 +644,45 @@ describe("vakhta omp extension lifecycle", () => {
       assert.equal(parsedEntries[1].message.role, "user");
       assert.equal(parsedEntries[2].message.role, "assistant");
       assert.equal(parsedEntries[2].message.content[0].type, "toolCall");
+      assert.equal(parsedEntries[2].message.content[0].name, "bash");
+      assert.deepEqual(parsedEntries[2].message.content[0].arguments, {
+        command: "uptime",
+      });
       assert.equal(parsedEntries[3].message.role, "toolResult");
       assert.equal(parsedEntries[4].message.role, "assistant");
       assert.equal(
         parsedEntries[4].message.content[0].text,
         "System has been up 2 days.",
       );
+
+      const legacySegments = parseLegacyPsiTurnTranscript(
+        [
+          "$ grep -o 'model' /run/vakhta/sessions/s1.jsonl |",
+          "tail -5",
+          "",
+          '  53 "model":"claude-sonnet-5-5"',
+          "Took 0.0s",
+          "",
+          "$ ls /nope",
+          "",
+          "ls: /nope: No such file",
+          "Command exited with code 1",
+          "Took 0.1s",
+          "",
+          "The switch did not take effect.",
+        ].join("\n"),
+      );
+      assert.equal(legacySegments.length, 3);
+      assert.equal(legacySegments[0].kind, "tool");
+      assert.equal(
+        legacySegments[0].command,
+        "grep -o 'model' /run/vakhta/sessions/s1.jsonl | tail -5",
+      );
+      assert.equal(legacySegments[0].isError, false);
+      assert.equal(legacySegments[1].kind, "tool");
+      assert.equal(legacySegments[1].isError, true);
+      assert.equal(legacySegments[2].kind, "text");
+      assert.equal(legacySegments[2].text, "The switch did not take effect.");
 
       vakhtaExtension(harness.pi, {
         bin: mockBin,
