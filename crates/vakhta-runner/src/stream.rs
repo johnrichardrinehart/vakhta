@@ -345,6 +345,9 @@ pub struct TurnStreamPublisher {
     host_id: String,
     pending: Option<PendingChunk>,
     pub streamed_any: bool,
+    pub emitted_tool_deltas: usize,
+    pub assistant_text: String,
+    pub thinking_text: String,
 }
 
 impl TurnStreamPublisher {
@@ -365,6 +368,9 @@ impl TurnStreamPublisher {
             host_id,
             pending: None,
             streamed_any: false,
+            emitted_tool_deltas: 0,
+            assistant_text: String::new(),
+            thinking_text: String::new(),
         }
     }
 
@@ -462,10 +468,12 @@ impl TurnStreamPublisher {
     pub async fn emit_psi_event(&mut self, event: ParsedPsiEvent) {
         match event {
             ParsedPsiEvent::ThinkingDelta(text) => {
+                self.thinking_text.push_str(&text);
                 self.push_text_chunk(StreamChunkKind::ThinkingDelta, None, &text)
                     .await;
             }
             ParsedPsiEvent::AssistantTextDelta(text) => {
+                self.assistant_text.push_str(&text);
                 self.push_text_chunk(StreamChunkKind::AssistantTextDelta, None, &text)
                     .await;
             }
@@ -477,6 +485,10 @@ impl TurnStreamPublisher {
             ParsedPsiEvent::ToolCall { id, tool, input } => {
                 self.flush().await;
                 self.streamed_any = true;
+                self.emitted_tool_deltas += 1;
+                if !self.assistant_text.is_empty() && !self.assistant_text.ends_with("\n\n") {
+                    self.assistant_text.push_str("\n\n");
+                }
                 let (summary, artifact) = format_tool_call_summary_and_artifact(&tool, &input);
                 let _ = send_json_request_with_headers(
                     &self.client,

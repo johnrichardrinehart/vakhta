@@ -687,8 +687,15 @@ async fn handle_steer(
 
     publisher.emit_turn_end(exit_code).await;
 
-    let summary = summarize_output(&stdout_str, &stderr_str, exit_code);
-    let artifact_text = combine_artifact_text(&stdout_str, &stderr_str);
+    let use_clean_streamed_text =
+        publisher.emitted_tool_deltas > 0 && !publisher.assistant_text.trim().is_empty();
+    let effective_stdout = if use_clean_streamed_text {
+        publisher.assistant_text.as_str()
+    } else {
+        stdout_str.as_str()
+    };
+    let summary = summarize_output(effective_stdout, &stderr_str, exit_code);
+    let artifact_text = combine_artifact_text(effective_stdout, &stderr_str);
     let checkpoint_text = match tokio::fs::read_to_string(&jsonl_path).await {
         Ok(text) if !text.is_empty() => Some(text),
         _ => None,
@@ -703,6 +710,18 @@ async fn handle_steer(
     );
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("streamed".to_string(), json!(publisher.streamed_any));
+        if publisher.emitted_tool_deltas > 0 {
+            obj.insert(
+                "tool_deltas".to_string(),
+                json!(publisher.emitted_tool_deltas),
+            );
+        }
+        if !publisher.thinking_text.trim().is_empty() {
+            obj.insert(
+                "thinking".to_string(),
+                json!(publisher.thinking_text.trim()),
+            );
+        }
     }
 
     let _ = send_json_request_with_headers(
