@@ -523,7 +523,22 @@ fn spawn_sandbox_pty(
         .map_err(|_| "invalid shell path".to_string())?;
     let c_cwd =
         CString::new(cwd.as_os_str().as_bytes()).map_err(|_| "invalid cwd path".to_string())?;
-    let c_argv = [c_shell.as_ptr(), std::ptr::null()];
+    let is_bash = shell_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "bash");
+    let c_norc = CString::new("--norc").expect("norc");
+    let c_noprofile = CString::new("--noprofile").expect("noprofile");
+    let c_argv: Vec<*const libc::c_char> = if is_bash {
+        vec![
+            c_shell.as_ptr(),
+            c_norc.as_ptr(),
+            c_noprofile.as_ptr(),
+            std::ptr::null(),
+        ]
+    } else {
+        vec![c_shell.as_ptr(), std::ptr::null()]
+    };
     let c_envs: Vec<CString> = env_pairs
         .iter()
         .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())

@@ -364,7 +364,8 @@ in
       cfg.relayPackage
       pkgs.openbao
       pgWithVector
-    ];
+    ]
+    ++ lib.optionals (cfg.relay.cliPackage != null) [ cfg.relay.cliPackage ];
 
     services.postgresql = lib.mkIf cfg.postgres.enable {
       enable = true;
