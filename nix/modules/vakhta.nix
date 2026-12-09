@@ -50,18 +50,20 @@ let
             key_type=rsa \
             key_bits=4096 \
             ttl=8760h > "$pki_dir/ca.pem"
-          bao write pki/roles/vakhta-workload \
-            allow_any_name=true \
-            enforce_hostnames=false \
-            allow_ip_sans=true \
-            allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
-            max_ttl=24h \
-            key_type=ec \
-            key_bits=384 \
-            signature_bits=384
         else
           curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
         fi
+        bao write pki/roles/vakhta-workload \
+          allow_any_name=true \
+          enforce_hostnames=false \
+          allow_ip_sans=true \
+          allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+          max_ttl=24h \
+          key_type=ec \
+          key_bits=384 \
+          signature_bits=384 \
+          use_csr_sans=false \
+          use_csr_common_name=false
 
         if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
           bao secrets enable -path=pki-pq pki

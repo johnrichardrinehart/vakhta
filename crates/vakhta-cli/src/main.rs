@@ -1352,13 +1352,24 @@ fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> 
         .join("vakhta-vm")
         .join("client-pki");
     let ca = pki_dir.join("ca.pem");
-    let cert = pki_dir.join("operator.pem");
-    let key = pki_dir.join("operator.key");
-    if ca.is_file() && cert.is_file() && key.is_file() {
-        Some(("https://127.0.0.1:8443".to_string(), ca, cert, key))
-    } else {
-        None
+    if !ca.is_file() {
+        return None;
     }
+    let user = std::env::var("USER").unwrap_or_default();
+    let mut candidates = Vec::new();
+    if !user.is_empty() {
+        candidates.push((
+            pki_dir.join(format!("human-{user}.pem")),
+            pki_dir.join(format!("human-{user}.key")),
+        ));
+    }
+    candidates.push((pki_dir.join("operator.pem"), pki_dir.join("operator.key")));
+    for (cert, key) in candidates {
+        if cert.is_file() && key.is_file() {
+            return Some(("https://127.0.0.1:8443".to_string(), ca, cert, key));
+        }
+    }
+    None
 }
 
 fn percent_encode_query(input: &str) -> String {
