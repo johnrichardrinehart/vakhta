@@ -75,12 +75,10 @@ class MainActivity : Activity(), SessionController.Listener {
     private lateinit var doorbellWrap: LinearLayout
     private lateinit var doorbellInput: EditText
     private val permCheckboxes = LinkedHashMap<String, CheckBox>()
-    private lateinit var hwStatusText: TextView
-    private lateinit var hwSignInBtn: Button
-    private lateinit var enrollDeviceCheckbox: CheckBox
-    private lateinit var submitBtn: Button
+    private lateinit var primaryActionBtn: Button
     private lateinit var errorBanner: TextView
     private var hardwareIdentity: HardwareKeyIdentity? = null
+    private var hardwareKeyError: String? = null
 
     // Waiting controls
     private lateinit var waitingCountdown: TextView
@@ -367,6 +365,7 @@ class MainActivity : Activity(), SessionController.Listener {
                     serverUrlInput.setText(norm)
                     store.setServerUrl(norm)
                     controller.refreshKnockConfig(norm)
+                    hardwareIdentity?.let { controller.refreshHardwareEnrollment(norm, it.fingerprint) }
                     Toast.makeText(this, "Server set to $norm", Toast.LENGTH_SHORT).show()
                 } catch (e: Throwable) {
                     Toast.makeText(this, "Invalid URL: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -499,91 +498,34 @@ class MainActivity : Activity(), SessionController.Listener {
             }
         card.addView(profileStatus, matchWrap())
 
-        // Hardware-backed Keystore identity (StrongBox / TEE) & primary actions above the fold
-        val hwBox =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_input)
-                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+        // Single primary action: Sign In (hardware key) when enrolled, else Request Approval.
+        primaryActionBtn =
+            Button(this).apply {
+                text = getString(R.string.request_approval)
+                isAllCaps = false
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 14f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn_primary)
+                setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
                 layoutParams =
                     LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                         )
                         .apply {
-                            topMargin = dp(6f)
+                            topMargin = dp(8f)
                             bottomMargin = dp(8f)
                         }
-            }
-        hwStatusText =
-            TextView(this).apply {
-                text = "Hardware key: initializing Android Keystore…"
-                typeface = Typeface.MONOSPACE
-                textSize = 11.5f
-                setTextColor(getColor(R.color.cyan))
                 setOnClickListener {
-                    val id = hardwareIdentity ?: return@setOnClickListener
-                    copyToClipboard("vakhta hardware public key", id.publicKeyPem)
-                    Toast.makeText(
-                            this@MainActivity,
-                            "Copied ${id.securityLabel} public key PEM",
-                            Toast.LENGTH_SHORT,
-                        )
-                        .show()
+                    if (controller.state.hardwareEnrolled && hardwareIdentity != null) {
+                        handleHardwareSignIn()
+                    } else {
+                        handleSubmitKnock()
+                    }
                 }
             }
-        hwBox.addView(hwStatusText, matchWrap())
-
-        enrollDeviceCheckbox =
-            CheckBox(this).apply {
-                text = getString(R.string.hw_enroll_checkbox)
-                isChecked = true
-                typeface = Typeface.MONOSPACE
-                textSize = 11.5f
-                setTextColor(getColor(R.color.text))
-                setPadding(dp(4f), dp(6f), dp(4f), dp(2f))
-            }
-        hwBox.addView(enrollDeviceCheckbox, matchWrap())
-
-        hwSignInBtn =
-            Button(this).apply {
-                text = getString(R.string.hw_signin_btn)
-                isAllCaps = false
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 13.5f
-                setTextColor(getColor(R.color.text))
-                setBackgroundResource(R.drawable.bg_btn_primary)
-                setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(8f) }
-                setOnClickListener { handleHardwareSignIn() }
-            }
-        hwBox.addView(hwSignInBtn)
-
-        // Submit button (manual SAS knock — used for initial enrollment or one-off access)
-        submitBtn =
-            Button(this).apply {
-                text = getString(R.string.request_approval)
-                isAllCaps = false
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 13.5f
-                setTextColor(getColor(R.color.text))
-                setBackgroundResource(R.drawable.bg_btn)
-                setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(8f) }
-                setOnClickListener { handleSubmitKnock() }
-            }
-        hwBox.addView(submitBtn)
-        card.addView(hwBox)
+        card.addView(primaryActionBtn)
 
         errorBanner =
             TextView(this).apply {
@@ -916,12 +858,15 @@ class MainActivity : Activity(), SessionController.Listener {
                 onboardScroll.visibility = View.VISIBLE
                 knockCard.visibility = View.VISIBLE
                 waitingCard.visibility = View.GONE
-                submitBtn.isEnabled = !state.submitting
-                hwSignInBtn.isEnabled = !state.submitting
-                submitBtn.text =
-                    if (state.submitting) "Submitting…" else getString(R.string.request_approval)
-                hwSignInBtn.text =
-                    if (state.submitting) "Authenticating…" else getString(R.string.hw_signin_btn)
+                primaryActionBtn.isEnabled = !state.submitting
+                primaryActionBtn.text =
+                    when {
+                        state.submitting && state.hardwareEnrolled -> "Signing in…"
+                        state.submitting -> "Submitting…"
+                        state.hardwareEnrolled && hardwareIdentity != null ->
+                            getString(R.string.hw_signin_btn)
+                        else -> getString(R.string.request_approval)
+                    }
                 if (!state.errorMessage.isNullOrBlank()) {
                     errorBanner.visibility = View.VISIBLE
                     errorBanner.text = state.errorMessage
@@ -1011,7 +956,7 @@ class MainActivity : Activity(), SessionController.Listener {
         requestNotificationPermissionIfNeeded()
 
         val enrollment =
-            if (enrollDeviceCheckbox.isChecked) {
+            if (store.isEnrollOnKnockEnabled()) {
                 try {
                     val id = hardwareIdentity ?: HardwareKeyAuth.ensureIdentity().also {
                         hardwareIdentity = it
@@ -1063,19 +1008,15 @@ class MainActivity : Activity(), SessionController.Listener {
                 {
                     try {
                         val id = HardwareKeyAuth.ensureIdentity()
-                        val shortFp = id.fingerprint.take(23)
                         mainHandler.post {
                             hardwareIdentity = id
+                            hardwareKeyError = null
                             infoBtn.tooltipText = currentBuildInfo().compactTooltipText()
-                            hwStatusText.text =
-                                "${id.securityLabel} key ready · $shortFp… (tap to copy PEM)"
+                            controller.refreshHardwareEnrollment(currentServerUrl(), id.fingerprint)
                         }
                     } catch (e: Throwable) {
                         mainHandler.post {
-                            hwStatusText.text = "Hardware key unavailable: ${e.message}"
-                            hwSignInBtn.isEnabled = false
-                            enrollDeviceCheckbox.isChecked = false
-                            enrollDeviceCheckbox.isEnabled = false
+                            hardwareKeyError = e.message ?: e.javaClass.simpleName
                         }
                     }
                 },
@@ -1097,7 +1038,10 @@ class MainActivity : Activity(), SessionController.Listener {
 
     private fun currentBuildInfo(): BuildInfoSnapshot {
         val hwSummary =
-            hardwareIdentity?.let { "${it.securityLabel} · ${it.fingerprint.take(19)}…" }
+            hardwareIdentity?.let {
+                val status = if (controller.state.hardwareEnrolled) "enrolled" else "not enrolled"
+                "${it.securityLabel} ($status) · ${it.fingerprint.take(19)}…"
+            } ?: hardwareKeyError?.let { "unavailable ($it)" }
         return BuildInfoSnapshot(
             versionName = BuildMetadata.VERSION_NAME,
             versionCode = BuildMetadata.VERSION_CODE,
@@ -1169,6 +1113,77 @@ class MainActivity : Activity(), SessionController.Listener {
             },
             matchWrap(),
         )
+
+        val hwId = hardwareIdentity
+        if (hwId != null) {
+            val divider =
+                View(this).apply {
+                    setBackgroundColor(getColor(R.color.border))
+                    layoutParams =
+                        LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                dp(1f),
+                            )
+                            .apply {
+                                topMargin = dp(8f)
+                                bottomMargin = dp(8f)
+                            }
+                }
+            card.addView(divider)
+
+            val hwActionRow =
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            hwActionRow.addView(
+                smallButton(
+                    getString(R.string.copy_public_key_btn),
+                    R.drawable.bg_btn,
+                    getColor(R.color.cyan),
+                ) {
+                    copyToClipboard("vakhta hardware public key", hwId.publicKeyPem)
+                    Toast.makeText(
+                            this,
+                            "Copied ${hwId.securityLabel} public key PEM",
+                            Toast.LENGTH_SHORT,
+                        )
+                        .show()
+                },
+                wrapWithEndMargin(dp(8f)),
+            )
+            if (controller.state.hardwareEnrolled) {
+                hwActionRow.addView(
+                    smallButton(
+                        getString(R.string.manual_approval_btn),
+                        R.drawable.bg_btn,
+                        getColor(R.color.text),
+                    ) {
+                        buildInfoPopup?.dismiss()
+                        buildInfoPopup = null
+                        handleSubmitKnock()
+                    }
+                )
+            }
+            card.addView(hwActionRow, matchWrap())
+
+            if (!controller.state.hardwareEnrolled) {
+                card.addView(
+                    CheckBox(this).apply {
+                        text = getString(R.string.hw_enroll_checkbox)
+                        isChecked = store.isEnrollOnKnockEnabled()
+                        typeface = Typeface.MONOSPACE
+                        textSize = 11.5f
+                        setTextColor(getColor(R.color.muted))
+                        setPadding(dp(2f), dp(6f), dp(2f), 0)
+                        setOnCheckedChangeListener { _, checked ->
+                            store.setEnrollOnKnockEnabled(checked)
+                        }
+                    },
+                    matchWrap(),
+                )
+            }
+        }
 
         val maxWidth = (resources.displayMetrics.widthPixels - dp(28f)).coerceAtLeast(dp(240f))
         val popup =

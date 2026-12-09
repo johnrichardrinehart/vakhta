@@ -35,6 +35,7 @@ data class SessionUiState(
     val phase: SessionPhase = SessionPhase.ONBOARDING,
     val serverUrl: String = TabnetUrls.DEFAULT_SERVER_URL,
     val doorbellRequired: Boolean = false,
+    val hardwareEnrolled: Boolean = false,
     val submitting: Boolean = false,
     val errorMessage: String? = null,
     // Waiting state
@@ -65,6 +66,7 @@ class SessionController(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io = Executors.newCachedThreadPool()
     private val listeners = CopyOnWriteArraySet<Listener>()
+    private val profileStore = ProfileStore(appContext)
 
     val terminal =
         Vt100Terminal(
@@ -121,6 +123,39 @@ class SessionController(private val appContext: Context) {
                 updateState { copy(serverUrl = norm, doorbellRequired = cfg.doorbellRequired) }
             } catch (_: Throwable) {
                 // Keep previous doorbell state if server is temporarily unreachable.
+            }
+        }
+    }
+
+    /**
+     * Determine whether this device's hardware key is already enrolled on `serverUrl`.
+     * Uses the local cache first; if not yet cached as enrolled, runs a single lightweight probe
+     * against the device challenge endpoint so already-enrolled devices switch to one-tap Sign In.
+     */
+    fun refreshHardwareEnrollment(serverUrl: String, fingerprint: String) {
+        val norm =
+            try {
+                TabnetUrls.normalizeBaseUrl(serverUrl)
+            } catch (_: Throwable) {
+                return
+            }
+        if (profileStore.isHardwareEnrolled(norm, fingerprint)) {
+            updateState { copy(hardwareEnrolled = true) }
+            return
+        }
+        updateState { copy(hardwareEnrolled = false) }
+        io.execute {
+            try {
+                TabnetClient.requestDeviceChallenge(norm, fingerprint)
+                profileStore.setHardwareEnrolled(norm, fingerprint, true)
+                updateState { copy(hardwareEnrolled = true) }
+            } catch (e: ApiException) {
+                if (e.statusCode == 404) {
+                    profileStore.setHardwareEnrolled(norm, fingerprint, false)
+                    updateState { copy(hardwareEnrolled = false) }
+                }
+            } catch (_: Throwable) {
+                // Keep current state when server is temporarily unreachable.
             }
         }
     }
@@ -196,20 +231,31 @@ class SessionController(private val appContext: Context) {
                                 reason = reason.ifBlank { "Android ${identity.securityLabel} auth" },
                             ),
                     )
+                profileStore.setHardwareEnrolled(norm, identity.fingerprint, true)
                 mainHandler.post {
                     activeServerUrl = norm
                     activeClaimSecret = null
-                    updateState { copy(submitting = false) }
+                    updateState { copy(submitting = false, hardwareEnrolled = true) }
                     enterApprovedSession(resp.request, resp.grantToken, resp.relayTicket)
                 }
             } catch (e: ApiException) {
                 val msg =
                     if (e.statusCode == 404) {
-                        "Hardware key is not enrolled yet. Submit a knock once with 'Enroll this device' checked and approve with `--enroll-device`."
+                        try {
+                            val id = HardwareKeyAuth.ensureIdentity()
+                            profileStore.setHardwareEnrolled(norm, id.fingerprint, false)
+                        } catch (_: Throwable) {}
+                        "Hardware key is not enrolled on this server. Request approval once to enroll this device."
                     } else {
                         "Hardware sign-in failed: ${e.message}"
                     }
-                updateState { copy(submitting = false, errorMessage = msg) }
+                updateState {
+                    copy(
+                        submitting = false,
+                        hardwareEnrolled = if (e.statusCode == 404) false else hardwareEnrolled,
+                        errorMessage = msg,
+                    )
+                }
             } catch (e: Throwable) {
                 updateState {
                     copy(
@@ -297,6 +343,15 @@ class SessionController(private val appContext: Context) {
         val view = ev.request
         when {
             view.status == "approved" && !ev.grantToken.isNullOrEmpty() -> {
+                if (state.enrollDeviceRequested) {
+                    io.execute {
+                        try {
+                            val id = HardwareKeyAuth.ensureIdentity()
+                            profileStore.setHardwareEnrolled(activeServerUrl, id.fingerprint, true)
+                            updateState { copy(hardwareEnrolled = true) }
+                        } catch (_: Throwable) {}
+                    }
+                }
                 enterApprovedSession(view, ev.grantToken, ev.relayTicket)
             }
             view.status == "denied" || view.status == "expired" || view.status == "revoked" -> {

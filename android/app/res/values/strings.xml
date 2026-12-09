@@ -23,8 +23,10 @@
   <string name="privileges_label">Requested Privileges</string>
   <string name="preset_read_only">Read-Only</string>
   <string name="preset_control_all">View + Control All</string>
-  <string name="hw_signin_btn">Sign In with Hardware Key</string>
-  <string name="hw_enroll_checkbox">Enroll this device hardware key on approval</string>
+  <string name="hw_signin_btn">Sign In</string>
+  <string name="hw_enroll_checkbox">Enroll hardware key on approval</string>
+  <string name="manual_approval_btn">Manual Approval…</string>
+  <string name="copy_public_key_btn">Copy Key PEM</string>
   <string name="request_approval">Request Approval</string>
   <string name="awaiting_approval">AWAITING APPROVAL</string>
   <string name="verify_sas_title">Verify SAS Code with Approver</string>

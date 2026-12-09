@@ -47,6 +47,22 @@ class ProfileStore(context: Context) {
         prefs.edit().putBoolean(KEY_EXTRA_KEYS_STACKED, stacked).apply()
     }
 
+    fun isHardwareEnrolled(serverUrl: String, fingerprint: String): Boolean =
+        prefs.getBoolean(hwEnrolledKey(serverUrl, fingerprint), false)
+
+    fun setHardwareEnrolled(serverUrl: String, fingerprint: String, enrolled: Boolean) {
+        prefs.edit().putBoolean(hwEnrolledKey(serverUrl, fingerprint), enrolled).apply()
+    }
+
+    fun isEnrollOnKnockEnabled(): Boolean = prefs.getBoolean(KEY_ENROLL_ON_KNOCK, true)
+
+    fun setEnrollOnKnockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ENROLL_ON_KNOCK, enabled).apply()
+    }
+
+    private fun hwEnrolledKey(serverUrl: String, fingerprint: String): String =
+        "$KEY_HW_ENROLLED_PREFIX${serverUrl.trim().trimEnd('/')}|$fingerprint"
+
     companion object {
         private const val PREFS_NAME = "vakhta_tabnet"
         private const val KEY_PROFILES = "vakhta.tabnet.profiles.v1"
@@ -54,6 +70,8 @@ class ProfileStore(context: Context) {
         private const val KEY_SERVER_URL = "vakhta.tabnet.serverUrl.v1"
         private const val KEY_FONT_SIZE_SP = "vakhta.tabnet.fontSizeSp.v1"
         private const val KEY_EXTRA_KEYS_STACKED = "vakhta.tabnet.extraKeysStacked.v1"
+        private const val KEY_ENROLL_ON_KNOCK = "vakhta.tabnet.enrollOnKnock.v1"
+        private const val KEY_HW_ENROLLED_PREFIX = "vakhta.tabnet.hwEnrolled.v1:"
         const val DEFAULT_FONT_SIZE_SP = 12.5f
     }
 }
