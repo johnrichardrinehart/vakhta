@@ -271,6 +271,8 @@ class MainActivity : Activity(), SessionController.Listener {
         val outer =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                isFocusable = true
+                isFocusableInTouchMode = true
                 setPadding(dp(14f), dp(14f), dp(14f), dp(20f))
             }
 
@@ -497,6 +499,109 @@ class MainActivity : Activity(), SessionController.Listener {
             }
         card.addView(profileStatus, matchWrap())
 
+        // Hardware-backed Keystore identity (StrongBox / TEE) & primary actions above the fold
+        val hwBox =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_input)
+                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply {
+                            topMargin = dp(6f)
+                            bottomMargin = dp(8f)
+                        }
+            }
+        hwStatusText =
+            TextView(this).apply {
+                text = "Hardware key: initializing Android Keystore…"
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.cyan))
+                setOnClickListener {
+                    val id = hardwareIdentity ?: return@setOnClickListener
+                    copyToClipboard("vakhta hardware public key", id.publicKeyPem)
+                    Toast.makeText(
+                            this@MainActivity,
+                            "Copied ${id.securityLabel} public key PEM",
+                            Toast.LENGTH_SHORT,
+                        )
+                        .show()
+                }
+            }
+        hwBox.addView(hwStatusText, matchWrap())
+
+        enrollDeviceCheckbox =
+            CheckBox(this).apply {
+                text = getString(R.string.hw_enroll_checkbox)
+                isChecked = true
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.text))
+                setPadding(dp(4f), dp(6f), dp(4f), dp(2f))
+            }
+        hwBox.addView(enrollDeviceCheckbox, matchWrap())
+
+        hwSignInBtn =
+            Button(this).apply {
+                text = getString(R.string.hw_signin_btn)
+                isAllCaps = false
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 13.5f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn_primary)
+                setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { topMargin = dp(8f) }
+                setOnClickListener { handleHardwareSignIn() }
+            }
+        hwBox.addView(hwSignInBtn)
+
+        // Submit button (manual SAS knock — used for initial enrollment or one-off access)
+        submitBtn =
+            Button(this).apply {
+                text = getString(R.string.request_approval)
+                isAllCaps = false
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 13.5f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn)
+                setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { topMargin = dp(8f) }
+                setOnClickListener { handleSubmitKnock() }
+            }
+        hwBox.addView(submitBtn)
+        card.addView(hwBox)
+
+        errorBanner =
+            TextView(this).apply {
+                visibility = View.GONE
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                setTextColor(getColor(R.color.error_text))
+                setBackgroundResource(R.drawable.bg_error)
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { bottomMargin = dp(6f) }
+            }
+        card.addView(errorBanner)
+
         // Your Name & Requested Lifetime
         card.addView(fieldLabel(getString(R.string.your_name_label)))
         nameInput = styledInput(getString(R.string.your_name_hint))
@@ -595,106 +700,6 @@ class MainActivity : Activity(), SessionController.Listener {
             permBox.addView(cb, matchWrap())
         }
         card.addView(permBox)
-
-        // Hardware-backed Keystore identity (StrongBox / TEE)
-        val hwBox =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_input)
-                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(12f) }
-            }
-        hwStatusText =
-            TextView(this).apply {
-                text = "Hardware key: initializing Android Keystore…"
-                typeface = Typeface.MONOSPACE
-                textSize = 11.5f
-                setTextColor(getColor(R.color.cyan))
-                setOnClickListener {
-                    val id = hardwareIdentity ?: return@setOnClickListener
-                    copyToClipboard("vakhta hardware public key", id.publicKeyPem)
-                    Toast.makeText(
-                            this@MainActivity,
-                            "Copied ${id.securityLabel} public key PEM",
-                            Toast.LENGTH_SHORT,
-                        )
-                        .show()
-                }
-            }
-        hwBox.addView(hwStatusText, matchWrap())
-
-        enrollDeviceCheckbox =
-            CheckBox(this).apply {
-                text = getString(R.string.hw_enroll_checkbox)
-                isChecked = true
-                typeface = Typeface.MONOSPACE
-                textSize = 11.5f
-                setTextColor(getColor(R.color.text))
-                setPadding(dp(4f), dp(6f), dp(4f), dp(2f))
-            }
-        hwBox.addView(enrollDeviceCheckbox, matchWrap())
-
-        hwSignInBtn =
-            Button(this).apply {
-                text = getString(R.string.hw_signin_btn)
-                isAllCaps = false
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 13.5f
-                setTextColor(getColor(R.color.text))
-                setBackgroundResource(R.drawable.bg_btn_primary)
-                setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(8f) }
-                setOnClickListener { handleHardwareSignIn() }
-            }
-        hwBox.addView(hwSignInBtn)
-        card.addView(hwBox)
-
-        // Submit button (manual SAS knock)
-        submitBtn =
-            Button(this).apply {
-                text = getString(R.string.request_approval)
-                isAllCaps = false
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 13.5f
-                setTextColor(getColor(R.color.text))
-                setBackgroundResource(R.drawable.bg_btn)
-                setPadding(dp(16f), dp(11f), dp(16f), dp(11f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(10f) }
-                setOnClickListener { handleSubmitKnock() }
-            }
-        card.addView(submitBtn)
-
-        errorBanner =
-            TextView(this).apply {
-                visibility = View.GONE
-                typeface = Typeface.MONOSPACE
-                textSize = 12f
-                setTextColor(getColor(R.color.error_text))
-                setBackgroundResource(R.drawable.bg_error)
-                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        )
-                        .apply { topMargin = dp(10f) }
-            }
-        card.addView(errorBanner)
 
         return card
     }
