@@ -17,6 +17,7 @@
     shellReconnectTimer: null,
     shellExplicitClose: false,
     vt: null,
+    isComposing: false,
   };
 
   const els = {
@@ -57,6 +58,7 @@
     partialGrantBanner: document.getElementById("partialGrantBanner"),
 
     shellView: document.getElementById("shellView"),
+    terminalInput: document.getElementById("terminalInput"),
     terminalScreen: document.getElementById("terminalScreen"),
   };
 
@@ -372,6 +374,26 @@
 
   // ---- Interactive VT100 Shell ----
 
+  function focusTerminal() {
+    if (els.shellView.hidden) return;
+    const target = els.terminalInput || els.terminalScreen;
+    try {
+      target.focus({ preventScroll: true });
+    } catch (_) {
+      target.focus();
+    }
+  }
+
+  function syncViewportHeight() {
+    if (window.visualViewport) {
+      document.documentElement.style.setProperty(
+        "--app-height",
+        `${Math.floor(window.visualViewport.height)}px`,
+      );
+    }
+    sendShellResize();
+  }
+
   function estimateTerminalDims() {
     const rect = els.terminalScreen.getBoundingClientRect();
     const cols = Math.max(
@@ -461,7 +483,7 @@
       els.connDot.className = "brand-dot live";
       els.connDot.title = "Shell live";
       sendShellResize();
-      els.terminalScreen.focus();
+      focusTerminal();
     });
 
     ws.addEventListener("message", (ev) => {
@@ -573,7 +595,7 @@
       grantToken,
       reqView.reconnect_grace_secs || 30,
     );
-    els.terminalScreen.focus();
+    focusTerminal();
   }
 
   function disconnectSession(reasonText) {
@@ -756,7 +778,16 @@
     if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
     if (ev.key === "Escape" && !els.permsPopover.hidden) {
       els.permsPopover.hidden = true;
-      els.terminalScreen.focus();
+      focusTerminal();
+      return;
+    }
+    if (
+      ev.isComposing ||
+      state.isComposing ||
+      ev.key === "Process" ||
+      ev.key === "Unidentified" ||
+      ev.keyCode === 229
+    ) {
       return;
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "v") return;
@@ -767,11 +798,12 @@
     ) {
       return;
     }
-    ev.preventDefault();
     if (ev.ctrlKey && ev.key.length === 1) {
       const code = ev.key.toUpperCase().charCodeAt(0) - 64;
       if (code >= 1 && code <= 26) {
+        ev.preventDefault();
         sendShellInput(String.fromCharCode(code));
+        if (els.terminalInput) els.terminalInput.value = "";
         return;
       }
     }
@@ -791,14 +823,65 @@
       Delete: "\x1b[3~",
     };
     if (special[ev.key]) {
+      ev.preventDefault();
       sendShellInput(special[ev.key]);
-    } else if (ev.key.length === 1) {
+      if (els.terminalInput) els.terminalInput.value = "";
+    } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
       sendShellInput(ev.key);
+      if (els.terminalInput) els.terminalInput.value = "";
     }
+  }
+
+  if (els.terminalInput) {
+    els.terminalInput.addEventListener("keydown", handleTerminalKeydown);
+
+    els.terminalInput.addEventListener("compositionstart", () => {
+      state.isComposing = true;
+    });
+
+    els.terminalInput.addEventListener("compositionend", () => {
+      state.isComposing = false;
+      const val = els.terminalInput.value;
+      els.terminalInput.value = "";
+      if (val) {
+        sendShellInput(val.replace(/\r?\n/g, "\r"));
+      }
+    });
+
+    els.terminalInput.addEventListener("beforeinput", (ev) => {
+      if (els.shellView.hidden) return;
+      if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+      if (
+        ev.inputType === "deleteContentBackward" &&
+        els.terminalInput.value === ""
+      ) {
+        ev.preventDefault();
+        sendShellInput("\x7f");
+      } else if (
+        ev.inputType === "insertLineBreak" ||
+        ev.inputType === "insertParagraph"
+      ) {
+        ev.preventDefault();
+        const pending = els.terminalInput.value;
+        els.terminalInput.value = "";
+        sendShellInput((pending ? pending.replace(/\r?\n/g, "\r") : "") + "\r");
+      }
+    });
+
+    els.terminalInput.addEventListener("input", (ev) => {
+      if (state.isComposing || ev.isComposing) return;
+      const val = els.terminalInput.value;
+      els.terminalInput.value = "";
+      if (val) {
+        sendShellInput(val.replace(/\r?\n/g, "\r"));
+      }
+    });
   }
 
   document.addEventListener("keydown", (ev) => {
     if (els.shellView.hidden) return;
+    if (ev.target === els.terminalInput) return;
     const tag = ev.target?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     handleTerminalKeydown(ev);
@@ -811,16 +894,48 @@
     if (text) {
       ev.preventDefault();
       sendShellInput(text);
+      if (els.terminalInput) els.terminalInput.value = "";
+    }
+  });
+
+  let touchStartPos = null;
+  els.shellView.addEventListener(
+    "touchstart",
+    (ev) => {
+      if (ev.touches.length === 1) {
+        touchStartPos = {
+          x: ev.touches[0].clientX,
+          y: ev.touches[0].clientY,
+        };
+      } else {
+        touchStartPos = null;
+      }
+    },
+    { passive: true },
+  );
+
+  els.shellView.addEventListener("touchend", (ev) => {
+    if (!touchStartPos || ev.changedTouches.length !== 1) return;
+    const dx = Math.abs(ev.changedTouches[0].clientX - touchStartPos.x);
+    const dy = Math.abs(ev.changedTouches[0].clientY - touchStartPos.y);
+    touchStartPos = null;
+    if (dx < 12 && dy < 12 && !window.getSelection().toString()) {
+      focusTerminal();
     }
   });
 
   els.shellView.addEventListener("click", () => {
     if (!window.getSelection().toString()) {
-      els.terminalScreen.focus();
+      focusTerminal();
     }
   });
 
-  window.addEventListener("resize", () => sendShellResize());
+  window.addEventListener("resize", () => syncViewportHeight());
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () =>
+      syncViewportHeight(),
+    );
+  }
 
   window.addEventListener("pagehide", () => {
     closeKnockWaiting();
