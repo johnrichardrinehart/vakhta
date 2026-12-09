@@ -64,7 +64,24 @@ export function resolveVakhtaEnv(baseEnv = process.env, options = {}) {
   const envFile = explicitEnvFile || join(homeDir, DEFAULT_ENV_REL_PATH);
   const env = { ...baseEnv };
 
-  const shouldLoadFile = Boolean(explicitEnvFile) || !baseEnv.VAKHTA_SERVER_URL;
+  const xdgConfig = baseEnv.XDG_CONFIG_HOME;
+  const configPath =
+    options.configPath ??
+    baseEnv.VAKHTA_CONFIG ??
+    join(xdgConfig || join(homeDir, ".config"), "vakhta", "config.toml");
+  const hasTpmConfig =
+    !explicitEnvFile &&
+    existsSync(configPath) &&
+    (() => {
+      try {
+        return readFileSync(configPath, "utf8").includes("[auth.tpm2]");
+      } catch {
+        return false;
+      }
+    })();
+
+  const shouldLoadFile =
+    Boolean(explicitEnvFile) || (!baseEnv.VAKHTA_SERVER_URL && !hasTpmConfig);
   let loadedFromFile = false;
 
   if (shouldLoadFile && existsSync(envFile)) {

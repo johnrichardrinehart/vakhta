@@ -35,6 +35,7 @@
           cargoPackage,
           binName,
           description,
+          runtimeDeps ? [ ],
         }:
         pkgs.rustPlatform.buildRustPackage {
           inherit pname;
@@ -49,10 +50,17 @@
           ];
           nativeBuildInputs = [
             pkgs.pkg-config
+          ]
+          ++ pkgs.lib.optionals (runtimeDeps != [ ]) [
+            pkgs.makeWrapper
           ];
           buildInputs = [
             pkgs.aws-lc
           ];
+          postFixup = pkgs.lib.optionalString (runtimeDeps != [ ]) ''
+            wrapProgram "$out/bin/${binName}" \
+              --prefix PATH : "${pkgs.lib.makeBinPath runtimeDeps}"
+          '';
           doCheck = false;
           meta = {
             inherit description;
@@ -67,6 +75,7 @@
           cargoPackage = "vakhta-cli";
           binName = "vakhta";
           description = "Local operator controller CLI for the vakhta control plane";
+          runtimeDeps = [ pkgs.tpm2-tools ];
         };
 
         vakhta-runner = mkSingleBinary {

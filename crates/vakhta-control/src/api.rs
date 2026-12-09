@@ -31,41 +31,48 @@ use vakhta_core::compute::{
     AttestationStatus, ComputeError, ComputeHost, PlacementDecision, WorkloadSpec,
 };
 use vakhta_core::escalation::{EscalationEvent, EscalationPolicy, EscalationTier};
-use vakhta_core::identity::{HardwareCsrMetadata, IdentityError, SpiffeIdentity, SpiffePrincipal};
+use vakhta_core::identity::{
+    DeviceKeyAlgorithm, HardwareCsrMetadata, HardwareKeyKind, IdentityError, SpiffeIdentity,
+    SpiffePrincipal,
+};
 use vakhta_core::memory::{
     AdminReviewAlert, FeedbackKind, MemoryError, MemoryNote, MemoryQuery, NoteId, Provenance,
     QuarantineStatus, RankedMemory, Scope, ScrubResult,
 };
 use vakhta_core::now_ms;
-use vakhta_core::pubsub::{validate_topic_name, PubSubError, TopicMessage, TopicSubscription};
+use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
 use vakhta_core::session::{
-    extract_blob_sha256_digests, generate_memorable_session_id, normalize_session_tag,
-    resolve_session_id_fuzzy, DeltaKind, DriverLease, Epoch, HostId, SemanticDelta, SessionError,
-    SessionId, SessionLookupError, SessionState, SessionStatus, SessionStreamChunk, SteeringIntent,
-    SteeringReceipt, StreamChunkKind, ToolLocality,
+    DeltaKind, DriverLease, Epoch, HostId, SemanticDelta, SessionError, SessionId,
+    SessionLookupError, SessionState, SessionStatus, SessionStreamChunk, SteeringIntent,
+    SteeringReceipt, StreamChunkKind, ToolLocality, extract_blob_sha256_digests,
+    generate_memorable_session_id, normalize_session_tag, resolve_session_id_fuzzy,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
 };
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
 use vakhta_storage::pg::{
-    CedarPolicyRecord, PermissionBundleRecord, PgProjectionStore, PrincipalGrantRecord,
-    RunnerRegistryRecord, SessionShareRecord, TagShareRuleRecord, TurnDigestSearchHit,
+    CedarPolicyRecord, HardwareDeviceRecord, PermissionBundleRecord, PgProjectionStore,
+    PrincipalGrantRecord, RunnerRegistryRecord, SessionShareRecord, TagShareRuleRecord,
+    TurnDigestSearchHit,
 };
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::authz::{
-    validate_cedar_policy, Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal,
-    AuthzRequest, AuthzResource, CedarAuthorizer, VakhtaAction,
+    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal, AuthzRequest,
+    AuthzResource, CedarAuthorizer, VakhtaAction, validate_cedar_policy,
 };
 use crate::classifier_worker::{
     ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
 };
 use crate::cloud::{
-    build_compute_host_for_instance, CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp,
-    CloudTeardownReq, CloudTeardownResp,
+    CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp, CloudTeardownReq,
+    CloudTeardownResp, build_compute_host_for_instance,
 };
 use crate::compute::ComputeFabric;
+use crate::device_auth::{
+    DeviceAuthError, DeviceAuthRegistry, DeviceChallengeView, EnrollDeviceInput,
+};
 use crate::llm_plugins::OAuthStartSpec;
 use crate::llm_proxy::{
     LlmBillingScope, LlmBudgetReport, LlmGateway, LlmProvidersCatalog, LlmProxyError,
@@ -85,8 +92,9 @@ use crate::openbao::{
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
 use crate::tab_access::{
-    ApproveTabRequestInput, CreateTabRequestInput, TabAccessRegistry, TabAccessRequestView,
-    TabShellCredentials, TabStatusEvent, DEFAULT_RECONNECT_GRACE_SECS,
+    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS,
+    DirectTabGrantInput, TabAccessRegistry, TabAccessRequestView, TabDeviceEnrollment,
+    TabShellCredentials, TabStatusEvent,
 };
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
@@ -174,6 +182,7 @@ pub struct ControlPlane {
     authorizer: Arc<dyn Authorizer>,
     authz_state: RwLock<AuthzPolicyState>,
     tab_access: Arc<TabAccessRegistry>,
+    device_auth: Arc<DeviceAuthRegistry>,
 }
 
 impl ControlPlane {
@@ -284,6 +293,7 @@ impl ControlPlane {
             authorizer,
             authz_state: RwLock::new(AuthzPolicyState::default()),
             tab_access,
+            device_auth: Arc::new(DeviceAuthRegistry::new()),
         }))
     }
 
@@ -299,6 +309,7 @@ impl ControlPlane {
         let policies = pg.list_cedar_policies().await?;
         let shares = pg.list_session_shares(None).await?;
         let tag_rules = pg.list_tag_share_rules(None).await?;
+        let hardware_devices = pg.list_hardware_devices(None).await?;
 
         let mut guard = self.authz_state.write().expect("authz lock poisoned");
         guard.principals = principals
@@ -322,6 +333,8 @@ impl ControlPlane {
             .into_iter()
             .map(|r| (r.rule_id.clone(), r))
             .collect();
+        drop(guard);
+        self.device_auth.load_records(hardware_devices);
         Ok(())
     }
 
@@ -1134,6 +1147,14 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/memory/alerts", get(list_memory_alerts))
         .route("/v1/certs/sign-csr", post(sign_csr))
         .route("/v1/certs/sign-ssh", post(sign_ssh))
+        .route(
+            "/v1/auth/devices",
+            get(list_hardware_devices).post(enroll_hardware_device),
+        )
+        .route(
+            "/v1/auth/devices/{device_id}",
+            delete(revoke_hardware_device),
+        )
         .route("/v1/search", get(search_digests))
         .route("/v1/stepup/challenge", post(create_stepup_challenge))
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
@@ -1193,6 +1214,8 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/device/challenge", post(create_device_challenge))
+        .route("/v1/auth/device/exchange", post(exchange_device_challenge))
         .merge(v1_routes)
         .with_state(state)
 }
@@ -4436,6 +4459,8 @@ struct CreateTabRequestHttp {
     requested_session_ids: Option<Vec<String>>,
     #[serde(default)]
     requested_ttl_secs: Option<u64>,
+    #[serde(default)]
+    device_enrollment: Option<TabDeviceEnrollment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4454,6 +4479,12 @@ struct ApproveTabRequestHttp {
     ttl_secs: Option<u64>,
     #[serde(default)]
     reconnect_grace_secs: Option<u64>,
+    #[serde(default)]
+    enroll_device: bool,
+    #[serde(default)]
+    enroll_label: Option<String>,
+    #[serde(default)]
+    enroll_max_cert_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4526,6 +4557,7 @@ async fn create_tab_request(
                 requested_permissions: req.requested_permissions,
                 requested_session_ids: req.requested_session_ids,
                 requested_ttl_secs: req.requested_ttl_secs,
+                device_enrollment: req.device_enrollment,
             },
             now_ms(),
         )
@@ -4536,8 +4568,18 @@ async fn create_tab_request(
         .as_ref()
         .map_or_else(|| "all approver sessions".to_string(), |ids| ids.join(", "));
     let ip_desc = view.client_ip.as_deref().unwrap_or("unknown-ip");
+    let enroll_hint = view
+        .device_enrollment
+        .as_ref()
+        .map(|e| {
+            format!(
+                " · device-key: {} ({}) [add --enroll-device]",
+                e.label, e.key_kind
+            )
+        })
+        .unwrap_or_default();
     let detail = format!(
-        "Tabnet access knock {} from '{}' ({ip_desc}) · SAS {} · perms [{}] · scope: {} · ttl: {}s · reason: {} · run: vakhta tab-requests approve {}",
+        "Tabnet access knock {} from '{}' ({ip_desc}) · SAS {} · perms [{}] · scope: {} · ttl: {}s · reason: {}{} · run: vakhta tab-requests approve {}",
         view.request_id,
         view.requester_name,
         view.sas_code,
@@ -4549,6 +4591,7 @@ async fn create_tab_request(
         } else {
             view.reason.as_str()
         },
+        enroll_hint,
         view.request_id
     );
     let _ = cp
@@ -4782,10 +4825,403 @@ async fn approve_tab_request(
         };
     cp.tab_access.finalize_approval(&id, cert_pem, key_pem);
 
+    let enrolled_device = if req.enroll_device {
+        if let Some(ref enroll) = view.device_enrollment {
+            let key_kind = HardwareKeyKind::parse(&enroll.key_kind).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported hardware key_kind '{}'", enroll.key_kind),
+                )
+            })?;
+            let algorithm = if enroll.algorithm.trim().is_empty() {
+                None
+            } else {
+                Some(DeviceKeyAlgorithm::parse(&enroll.algorithm).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("unsupported algorithm '{}'", enroll.algorithm),
+                    )
+                })?)
+            };
+            let label = req
+                .enroll_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&enroll.label)
+                .to_string();
+            let rec = cp
+                .device_auth
+                .enroll(
+                    EnrollDeviceInput {
+                        device_id: None,
+                        owner_spiffe_id: approver_uri.clone(),
+                        label,
+                        key_kind,
+                        algorithm,
+                        public_key_pem: enroll.public_key_pem.clone(),
+                        attestation: enroll.attestation.clone().unwrap_or(Value::Null),
+                        default_permissions: view.granted_permissions.clone(),
+                        max_cert_ttl_secs: req.enroll_max_cert_ttl_secs,
+                    },
+                    now_ms(),
+                )
+                .map_err(device_auth_error_to_api)?;
+            if let Some(ref pg) = cp.pg {
+                pg.upsert_hardware_device(&rec).await?;
+            }
+            Some(rec)
+        } else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cannot enroll device: tab access request did not include a device_enrollment key",
+            ));
+        }
+    } else {
+        None
+    };
+
     Ok(Json(serde_json::json!({
         "request": view,
         "partial_grant_warning": view.partial_grant_warning,
+        "enrolled_device": enrolled_device,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Hardware-Backed Device Authentication (TPM 2.0, Android StrongBox/TEE, PIV)
+// ---------------------------------------------------------------------------
+
+fn device_auth_error_to_api(err: DeviceAuthError) -> ApiError {
+    let status = match err {
+        DeviceAuthError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        DeviceAuthError::NotFound(_) => StatusCode::NOT_FOUND,
+        DeviceAuthError::Revoked(_) => StatusCode::FORBIDDEN,
+        DeviceAuthError::InvalidChallenge(_) | DeviceAuthError::SignatureFailed(_) => {
+            StatusCode::UNAUTHORIZED
+        }
+    };
+    ApiError::new(status, err.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct EnrollHardwareDeviceHttp {
+    #[serde(default)]
+    device_id: Option<String>,
+    label: String,
+    key_kind: String,
+    #[serde(default)]
+    algorithm: Option<String>,
+    public_key_pem: String,
+    #[serde(default)]
+    attestation: Option<Value>,
+    #[serde(default)]
+    default_permissions: Vec<String>,
+    #[serde(default)]
+    max_cert_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDeviceChallengeHttp {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    public_key_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeDeviceChallengeHttp {
+    challenge_id: String,
+    device_id: String,
+    signature_b64: String,
+    #[serde(default = "default_device_grant_mode")]
+    grant_mode: String,
+    #[serde(default)]
+    csr_pem: Option<String>,
+    #[serde(default)]
+    requested_ttl_secs: Option<u64>,
+    #[serde(default)]
+    requested_permissions: Vec<String>,
+    #[serde(default)]
+    requested_session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    client_ip: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    reconnect_grace_secs: Option<u64>,
+}
+
+fn default_device_grant_mode() -> String {
+    "mtls_cert".to_string()
+}
+
+async fn list_hardware_devices(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<HardwareDeviceRecord>>, ApiError> {
+    let caller = resolve_tab_approver_principal(&cp, peer.as_deref(), &headers, None)?;
+    if caller.kind == "guest" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "guest principals cannot list enrolled hardware devices",
+        ));
+    }
+    Ok(Json(cp.device_auth.list_for_owner(&caller.spiffe_id)))
+}
+
+async fn enroll_hardware_device(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<EnrollHardwareDeviceHttp>,
+) -> Result<(StatusCode, Json<HardwareDeviceRecord>), ApiError> {
+    let caller = resolve_tab_approver_principal(&cp, peer.as_deref(), &headers, None)?;
+    if caller.kind != "human" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only human principals can enroll hardware authentication devices",
+        ));
+    }
+    let key_kind = HardwareKeyKind::parse(&req.key_kind).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported hardware key_kind '{}'", req.key_kind),
+        )
+    })?;
+    let algorithm = match req
+        .algorithm
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(DeviceKeyAlgorithm::parse(raw).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported device key algorithm '{raw}'"),
+            )
+        })?),
+        None => None,
+    };
+
+    let rec = cp
+        .device_auth
+        .enroll(
+            EnrollDeviceInput {
+                device_id: req.device_id,
+                owner_spiffe_id: caller.spiffe_id,
+                label: req.label,
+                key_kind,
+                algorithm,
+                public_key_pem: req.public_key_pem,
+                attestation: req.attestation.unwrap_or(Value::Null),
+                default_permissions: req.default_permissions,
+                max_cert_ttl_secs: req.max_cert_ttl_secs,
+            },
+            now_ms(),
+        )
+        .map_err(device_auth_error_to_api)?;
+
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_hardware_device(&rec).await?;
+    }
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn revoke_hardware_device(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let caller = resolve_tab_approver_principal(&cp, peer.as_deref(), &headers, None)?;
+    if caller.kind != "human" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only human principals can revoke hardware devices",
+        ));
+    }
+    let removed = cp
+        .device_auth
+        .revoke_for_owner(&caller.spiffe_id, &device_id)
+        .map_err(device_auth_error_to_api)?;
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.delete_hardware_device(&removed.device_id).await?;
+    }
+    Ok(Json(serde_json::json!({
+        "revoked": true,
+        "device_id": removed.device_id,
+    })))
+}
+
+async fn create_device_challenge(
+    State(cp): State<Arc<ControlPlane>>,
+    Json(req): Json<CreateDeviceChallengeHttp>,
+) -> Result<Json<DeviceChallengeView>, ApiError> {
+    let challenge = cp
+        .device_auth
+        .create_challenge(
+            req.device_id.as_deref(),
+            req.public_key_fingerprint.as_deref(),
+            now_ms(),
+        )
+        .map_err(device_auth_error_to_api)?;
+    Ok(Json(challenge))
+}
+
+async fn exchange_device_challenge(
+    State(cp): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<ExchangeDeviceChallengeHttp>,
+) -> Result<Json<Value>, ApiError> {
+    let ts = now_ms();
+    let device = cp
+        .device_auth
+        .verify_and_consume_challenge(&req.challenge_id, &req.device_id, &req.signature_b64, ts)
+        .map_err(device_auth_error_to_api)?;
+
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.upsert_hardware_device(&device).await;
+    }
+
+    match req.grant_mode.trim() {
+        "mtls_cert" => {
+            let csr_pem = req
+                .csr_pem
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "csr_pem is required when grant_mode is 'mtls_cert'",
+                    )
+                })?;
+            let openbao = cp.openbao.as_ref().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "OpenBao PKI backend is not configured",
+                )
+            })?;
+            let token = resolve_openbao_token(&cp, openbao, &headers).await?;
+            let policy_max = openbao.ttl_policy().max_x509_ttl_secs;
+            let effective_ttl = req
+                .requested_ttl_secs
+                .unwrap_or(openbao.ttl_policy().default_x509_ttl_secs)
+                .min(device.max_cert_ttl_secs)
+                .min(policy_max)
+                .max(60);
+            let key_kind =
+                HardwareKeyKind::parse(&device.key_kind).unwrap_or(HardwareKeyKind::Tpm2);
+            let signed = openbao
+                .sign_pki_csr(
+                    &token,
+                    &SignCsrRequest {
+                        csr_pem: csr_pem.to_string(),
+                        metadata: HardwareCsrMetadata {
+                            key_kind,
+                            spiffe_id: device.owner_spiffe_id.clone(),
+                            requested_ttl_secs: effective_ttl,
+                            attestation_evidence: Some(format!(
+                                "device_id={} fp={}",
+                                device.device_id, device.public_key_fingerprint
+                            )),
+                        },
+                        common_name: None,
+                    },
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "device_id": device.device_id,
+                "spiffe_id": device.owner_spiffe_id,
+                "key_kind": device.key_kind,
+                "ttl_secs": effective_ttl,
+                "certificate_pem": signed.certificate_pem,
+                "issuing_ca_pem": signed.issuing_ca_pem,
+                "serial_number": signed.serial_number,
+                "not_after_unix": signed.not_after_unix,
+            })))
+        }
+        "tab_grant" => {
+            let owner_spiffe = SpiffeIdentity::parse(&device.owner_spiffe_id)?;
+            let owner_principal = AuthzPrincipal::from_spiffe(Some(&owner_spiffe));
+            let resolved_session_ids = match req.requested_session_ids {
+                Some(list) if !list.is_empty() => {
+                    let mut out = Vec::with_capacity(list.len());
+                    for raw in list {
+                        let sid = cp.resolve_session_id(&owner_principal, &raw)?;
+                        out.push(sid.as_str().to_string());
+                    }
+                    Some(out)
+                }
+                _ => None,
+            };
+            let ttl_secs = req
+                .requested_ttl_secs
+                .unwrap_or(device.max_cert_ttl_secs)
+                .min(device.max_cert_ttl_secs);
+            let owner_uri = device.owner_spiffe_id.clone();
+            let (view, grant_token, grant_spiffe_id, effective_ttl_secs) = cp
+                .tab_access
+                .issue_direct_grant(
+                    DirectTabGrantInput {
+                        requester_name: device.label.clone(),
+                        reason: req
+                            .reason
+                            .unwrap_or_else(|| format!("hardware auth ({})", device.key_kind)),
+                        approver_spiffe_id: owner_uri.clone(),
+                        client_ip: req.client_ip,
+                        user_agent: req.user_agent,
+                        requested_permissions: req.requested_permissions,
+                        allowed_device_permissions: device.default_permissions.clone(),
+                        session_ids: resolved_session_ids,
+                        ttl_secs,
+                        reconnect_grace_secs: req.reconnect_grace_secs,
+                    },
+                    |action| {
+                        let sample = sample_authz_resource_for_action(action, &owner_uri);
+                        cp.is_authorized(&owner_principal, action, sample)
+                    },
+                    ts,
+                )
+                .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+
+            let (cert_pem, key_pem) = if let (Some(openbao), Some(token)) =
+                (&cp.openbao, &cp.openbao_ephemeral_token)
+            {
+                match openbao
+                    .issue_ephemeral_client_cert(token, &grant_spiffe_id, effective_ttl_secs)
+                    .await
+                {
+                    Ok((c, k)) => (Some(c), Some(k)),
+                    Err(err) => {
+                        eprintln!(
+                            "vakhtad: warning: failed to mint OpenBao cert for {grant_spiffe_id}: {err}"
+                        );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            cp.tab_access
+                .finalize_approval(&view.request_id, cert_pem, key_pem);
+
+            Ok(Json(serde_json::json!({
+                "device_id": device.device_id,
+                "key_kind": device.key_kind,
+                "request": view,
+                "grant_token": grant_token,
+            })))
+        }
+        other => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported grant_mode '{other}' (expected 'mtls_cert' or 'tab_grant')"),
+        )),
+    }
 }
 
 async fn deny_tab_request(

@@ -225,14 +225,81 @@ fn sanitize_label(input: &str) -> String {
     }
 }
 
-/// Hardware or attestation backing for a short-lived certificate signing request.
+/// Hardware or attestation backing for a short-lived certificate signing request or device identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareKeyKind {
     Fido2Piv,
     Tpm2,
+    AndroidStrongbox,
+    AndroidTee,
     SevSnpTdx,
     SpireAttested,
+}
+
+impl HardwareKeyKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fido2Piv => "fido2_piv",
+            Self::Tpm2 => "tpm2",
+            Self::AndroidStrongbox => "android_strongbox",
+            Self::AndroidTee => "android_tee",
+            Self::SevSnpTdx => "sev_snp_tdx",
+            Self::SpireAttested => "spire_attested",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fido2_piv" | "fido2" | "piv" => Some(Self::Fido2Piv),
+            "tpm2" | "tpm" => Some(Self::Tpm2),
+            "android_strongbox" | "strongbox" => Some(Self::AndroidStrongbox),
+            "android_tee" | "tee" => Some(Self::AndroidTee),
+            "sev_snp_tdx" => Some(Self::SevSnpTdx),
+            "spire_attested" => Some(Self::SpireAttested),
+            _ => None,
+        }
+    }
+}
+
+/// Asymmetric signature algorithm supported for hardware-backed device authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKeyAlgorithm {
+    EcdsaP256Sha256,
+    EcdsaP384Sha384,
+}
+
+impl DeviceKeyAlgorithm {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
+            Self::EcdsaP384Sha384 => "ecdsa_p384_sha384",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ecdsa_p256_sha256" | "p256" | "es256" => Some(Self::EcdsaP256Sha256),
+            "ecdsa_p384_sha384" | "p384" | "es384" => Some(Self::EcdsaP384Sha384),
+            _ => None,
+        }
+    }
+}
+
+/// Construct the canonical domain-separated payload signed by a hardware key during challenge-response.
+#[must_use]
+pub fn build_device_challenge_payload(
+    challenge_id: &str,
+    device_id: &str,
+    nonce: &str,
+    expires_at_ms: u64,
+) -> String {
+    format!("vakhta-device-auth-v1\n{challenge_id}\n{device_id}\n{nonce}\n{expires_at_ms}")
 }
 
 /// Metadata accompanying a hardware-backed CSR or SSH public-key signing request.

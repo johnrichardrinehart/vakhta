@@ -12,9 +12,9 @@ use vakhta_core::broker::{
 };
 use vakhta_core::classifier::{CorrectionExample, HumanOverrides, SessionClassification};
 use vakhta_core::memory::{
-    cosine_similarity_unit, decay_evidence, EvidenceEntry, EvidenceKey, FeedbackDimension,
-    FeedbackKind, MemoryNote, MemoryQuery, NoteId, Opinion, Provenance, QuarantineStatus,
-    RankedMemory, ReputationEvent, ReputationEventKey, Scope, Tombstone, TombstoneReason,
+    EvidenceEntry, EvidenceKey, FeedbackDimension, FeedbackKind, MemoryNote, MemoryQuery, NoteId,
+    Opinion, Provenance, QuarantineStatus, RankedMemory, ReputationEvent, ReputationEventKey,
+    Scope, Tombstone, TombstoneReason, cosine_similarity_unit, decay_evidence,
 };
 use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SessionStatus, SteeringIntent,
@@ -26,6 +26,7 @@ use crate::{
     MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
     MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
     MIGRATION_008_SESSION_HOST_PIN, MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES,
+    MIGRATION_010_HARDWARE_DEVICES,
 };
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
@@ -357,6 +358,29 @@ pub struct TagShareRuleRecord {
     pub grantee_cost_pct: u8,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// Hardware-backed device identity (TPM 2.0, Android StrongBox/TEE, FIDO2/PIV) stored in `hardware_devices`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareDeviceRecord {
+    pub device_id: String,
+    pub owner_spiffe_id: String,
+    pub label: String,
+    pub key_kind: String,
+    pub algorithm: String,
+    pub public_key_pem: String,
+    pub public_key_fingerprint: String,
+    #[serde(default)]
+    pub attestation: Value,
+    #[serde(default)]
+    pub default_permissions: Vec<String>,
+    pub max_cert_ttl_secs: u64,
+    pub enabled: bool,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
 }
 
 /// Runner ownership and isolation tier metadata stored in PostgreSQL `runner_registry`.
@@ -949,6 +973,10 @@ impl PgProjectionStore {
             .map_err(pg_err)?;
         client
             .batch_execute(MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES)
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_010_HARDWARE_DEVICES)
             .await
             .map_err(pg_err)?;
         Ok(())
@@ -3553,6 +3581,122 @@ impl PgProjectionStore {
             .execute(
                 "DELETE FROM authz_cedar_policies WHERE policy_id = $1",
                 &[&policy_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Insert or update an enrolled hardware device identity in `hardware_devices`.
+    pub async fn upsert_hardware_device(
+        &self,
+        rec: &HardwareDeviceRecord,
+    ) -> Result<(), StorageError> {
+        let perms_json = serde_json::to_value(&rec.default_permissions)?;
+        let last_used = rec.last_used_at_ms.map(to_i64).transpose()?;
+        let revoked_at = rec.revoked_at_ms.map(to_i64).transpose()?;
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO hardware_devices (
+                    device_id, owner_spiffe_id, label, key_kind, algorithm,
+                    public_key_pem, public_key_fingerprint, attestation_json,
+                    default_permissions_json, max_cert_ttl_secs, enabled,
+                    created_at_ms, last_used_at_ms, revoked_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                ON CONFLICT (device_id) DO UPDATE SET
+                    label = EXCLUDED.label,
+                    key_kind = EXCLUDED.key_kind,
+                    algorithm = EXCLUDED.algorithm,
+                    public_key_pem = EXCLUDED.public_key_pem,
+                    public_key_fingerprint = EXCLUDED.public_key_fingerprint,
+                    attestation_json = EXCLUDED.attestation_json,
+                    default_permissions_json = EXCLUDED.default_permissions_json,
+                    max_cert_ttl_secs = EXCLUDED.max_cert_ttl_secs,
+                    enabled = EXCLUDED.enabled,
+                    last_used_at_ms = COALESCE(EXCLUDED.last_used_at_ms, hardware_devices.last_used_at_ms),
+                    revoked_at_ms = EXCLUDED.revoked_at_ms
+                "#,
+                &[
+                    &rec.device_id,
+                    &rec.owner_spiffe_id,
+                    &rec.label,
+                    &rec.key_kind,
+                    &rec.algorithm,
+                    &rec.public_key_pem,
+                    &rec.public_key_fingerprint,
+                    &rec.attestation,
+                    &perms_json,
+                    &to_i64(rec.max_cert_ttl_secs)?,
+                    &rec.enabled,
+                    &to_i64(rec.created_at_ms)?,
+                    &last_used,
+                    &revoked_at,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List enrolled hardware device identities (optionally filtered by owner SPIFFE ID).
+    pub async fn list_hardware_devices(
+        &self,
+        owner_spiffe_id: Option<&str>,
+    ) -> Result<Vec<HardwareDeviceRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT device_id, owner_spiffe_id, label, key_kind, algorithm,
+                       public_key_pem, public_key_fingerprint, attestation_json,
+                       default_permissions_json, max_cert_ttl_secs, enabled,
+                       created_at_ms, last_used_at_ms, revoked_at_ms
+                FROM hardware_devices
+                WHERE ($1::TEXT IS NULL OR owner_spiffe_id = $1)
+                ORDER BY created_at_ms ASC, device_id ASC
+                "#,
+                &[&owner_spiffe_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                let perms_val: Value = row.get(8);
+                Ok(HardwareDeviceRecord {
+                    device_id: row.get(0),
+                    owner_spiffe_id: row.get(1),
+                    label: row.get(2),
+                    key_kind: row.get(3),
+                    algorithm: row.get(4),
+                    public_key_pem: row.get(5),
+                    public_key_fingerprint: row.get(6),
+                    attestation: row.get(7),
+                    default_permissions: serde_json::from_value(perms_val).unwrap_or_default(),
+                    max_cert_ttl_secs: to_u64(row.get(9))?,
+                    enabled: row.get(10),
+                    created_at_ms: to_u64(row.get(11))?,
+                    last_used_at_ms: row.get::<_, Option<i64>>(12).map(to_u64).transpose()?,
+                    revoked_at_ms: row.get::<_, Option<i64>>(13).map(to_u64).transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete a hardware device row by `device_id`.
+    pub async fn delete_hardware_device(&self, device_id: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM hardware_devices WHERE device_id = $1",
+                &[&device_id],
             )
             .await
             .map_err(pg_err)?;

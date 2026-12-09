@@ -563,8 +563,12 @@ async fn handle_connection(
             write_http_response(&mut stream, 200, "OK", "application/json", &body).await
         }
         ("GET", "/portal") | ("GET", "/") | ("GET", "/request") => {
-            handle_tabnet_asset(&mut stream, "/tabnet/index.html", config.tabnet_dir.as_deref())
-                .await
+            handle_tabnet_asset(
+                &mut stream,
+                "/tabnet/index.html",
+                config.tabnet_dir.as_deref(),
+            )
+            .await
         }
         ("GET", p) if p.starts_with("/tabnet/") => {
             handle_tabnet_asset(&mut stream, p, config.tabnet_dir.as_deref()).await
@@ -584,6 +588,27 @@ async fn handle_connection(
         }
         ("POST", "/v1/tabnet/knock") => {
             handle_tabnet_knock(
+                &mut stream,
+                peer,
+                &req,
+                &config,
+                upstream.as_ref(),
+                &rate_limiter,
+            )
+            .await
+        }
+        ("POST", "/v1/tabnet/device/challenge") => {
+            handle_tabnet_device_challenge(
+                &mut stream,
+                peer,
+                &req,
+                upstream.as_ref(),
+                &rate_limiter,
+            )
+            .await
+        }
+        ("POST", "/v1/tabnet/device/exchange") => {
+            handle_tabnet_device_exchange(
                 &mut stream,
                 peer,
                 &req,
@@ -733,6 +758,159 @@ async fn handle_tabnet_knock(
     let reason = resp.status().canonical_reason().unwrap_or("OK");
     let bytes = resp.bytes().await.unwrap_or_default();
     write_http_response(stream, status, reason, "application/json", &bytes).await
+}
+
+async fn handle_tabnet_device_challenge(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    req: &ParsedHttpRequest,
+    upstream: Option<&VakhtaClient>,
+    rate_limiter: &KnockRateLimiter,
+) -> Result<(), RelayError> {
+    let client_ip = client_ip_from_request(req, peer);
+    if !rate_limiter.allow(&client_ip) {
+        return write_json_error(
+            stream,
+            429,
+            "Too Many Requests",
+            "rate limit exceeded for device auth challenges; wait a minute before retrying",
+        )
+        .await;
+    }
+    let Some(client) = upstream else {
+        return write_json_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+    let payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &format!("invalid device challenge JSON: {err}"),
+            )
+            .await;
+        }
+    };
+    let resp = match client
+        .http()
+        .post(client.url("/v1/auth/device/challenge"))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to request device challenge from control plane: {err}"),
+            )
+            .await;
+        }
+    };
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let bytes = resp.bytes().await.unwrap_or_default();
+    write_http_response(stream, status, reason, "application/json", &bytes).await
+}
+
+async fn handle_tabnet_device_exchange(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    req: &ParsedHttpRequest,
+    config: &RelayConfig,
+    upstream: Option<&VakhtaClient>,
+    rate_limiter: &KnockRateLimiter,
+) -> Result<(), RelayError> {
+    let client_ip = client_ip_from_request(req, peer);
+    if !rate_limiter.allow(&client_ip) {
+        return write_json_error(
+            stream,
+            429,
+            "Too Many Requests",
+            "rate limit exceeded for device auth exchange; wait a minute before retrying",
+        )
+        .await;
+    }
+    let Some(client) = upstream else {
+        return write_json_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "control-plane bridge is not configured on vakhta-relay",
+        )
+        .await;
+    };
+    let mut payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &format!("invalid device exchange JSON: {err}"),
+            )
+            .await;
+        }
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "grant_mode".to_string(),
+            serde_json::Value::String("tab_grant".to_string()),
+        );
+        obj.insert("client_ip".to_string(), serde_json::json!(client_ip));
+        if let Some(ua) = req.headers.get("user-agent") {
+            obj.insert("user_agent".to_string(), serde_json::json!(ua));
+        }
+    }
+    let resp = match client
+        .http()
+        .post(client.url("/v1/auth/device/exchange"))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json_error(
+                stream,
+                502,
+                "Bad Gateway",
+                &format!("failed to verify device signature with control plane: {err}"),
+            )
+            .await;
+        }
+    };
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let bytes = resp.bytes().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return write_http_response(stream, status, reason, "application/json", &bytes).await;
+    }
+    let mut val: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return write_http_response(stream, status, reason, "application/json", &bytes).await;
+        }
+    };
+    if let Some(relay_ticket) = mint_relay_ticket_for_tab_grant(config, &val["request"]) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "relay_ticket".to_string(),
+                serde_json::Value::String(relay_ticket),
+            );
+        }
+    }
+    let body = serde_json::to_vec(&val)?;
+    write_http_response(stream, status, reason, "application/json", &body).await
 }
 
 fn mint_relay_ticket_for_tab_grant(

@@ -1,18 +1,18 @@
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
+use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::post;
-use axum::Json;
-use axum::Router;
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use vakhta_control::{
-    build_router, Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzRequest,
-    ControlPlane, ControlPlaneOptions, RecordingNotifier,
+    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzRequest, ControlPlane,
+    ControlPlaneOptions, RecordingNotifier, build_router,
 };
 use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
 use vakhta_storage::snapshot::MemorySnapshotStore;
@@ -1216,7 +1216,15 @@ async fn memorable_session_ids_and_server_side_fuzzy_resolution_fail_on_ambiguit
     }
 
     // 3. Unambiguous fuzzy selectors resolve on GET, tags, steer, driver acquire, and DELETE.
-    let (st, view) = send_json(&app, Method::GET, "/v1/sessions/beacon-42", ALICE, &[], None).await;
+    let (st, view) = send_json(
+        &app,
+        Method::GET,
+        "/v1/sessions/beacon-42",
+        ALICE,
+        &[],
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(view["session"]["session_id"], "otter-amber-beacon-42");
 
@@ -1312,4 +1320,183 @@ async fn memorable_session_ids_and_server_side_fuzzy_resolution_fail_on_ambiguit
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del["session_id"], "otter-brisk-canyon-19");
+}
+
+#[tokio::test]
+async fn hardware_device_challenge_response_and_knock_enrollment_e2e() {
+    use base64::Engine as _;
+    use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+    use rustls::SignatureScheme;
+    use rustls::crypto::aws_lc_rs;
+    use rustls::pki_types::PrivateKeyDer;
+
+    let (_cp, app) = build_test_app(ControlPlaneOptions::default());
+
+    let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("p256 keypair");
+    let pub_pem = kp.public_key_pem();
+    let sign_p256 = |payload: &str| -> String {
+        let priv_der = PrivateKeyDer::try_from(kp.serialize_der()).expect("priv der");
+        let sk = aws_lc_rs::sign::any_supported_type(&priv_der).expect("signing key");
+        let signer = sk
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .expect("ecdsa p256");
+        let sig = signer.sign(payload.as_bytes()).expect("sign");
+        base64::engine::general_purpose::STANDARD.encode(sig)
+    };
+
+    // 1. Direct enrollment by Alice (TPM 2.0 device) with scoped default permissions.
+    let (st, enrolled) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/devices",
+        ALICE,
+        &[],
+        Some(json!({
+            "label": "framie-tpm2",
+            "key_kind": "tpm2",
+            "public_key_pem": pub_pem,
+            "default_permissions": ["session:list", "session:read_metadata", "session:steer"],
+            "max_cert_ttl_secs": 900
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "enroll resp: {enrolled}");
+    let device_id = enrolled["device_id"]
+        .as_str()
+        .expect("device_id")
+        .to_string();
+    let fingerprint = enrolled["public_key_fingerprint"]
+        .as_str()
+        .expect("fp")
+        .to_string();
+
+    // Bob cannot see Alice's enrolled devices.
+    let (st, bob_devs) = send_json(&app, Method::GET, "/v1/auth/devices", BOB, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bob_devs.as_array().map(Vec::len), Some(0));
+
+    // 2. Unauthenticated challenge + valid ECDSA exchange issues a tab_grant bounded by device perms.
+    let (st, ch) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/challenge",
+        "",
+        &[],
+        Some(json!({ "public_key_fingerprint": fingerprint })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "challenge: {ch}");
+    let cid = ch["challenge_id"].as_str().expect("cid");
+    let payload = ch["signing_payload"].as_str().expect("payload");
+    let sig_b64 = sign_p256(payload);
+
+    let (st, exchanged) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/exchange",
+        "",
+        &[],
+        Some(json!({
+            "challenge_id": cid,
+            "device_id": device_id,
+            "signature_b64": sig_b64,
+            "grant_mode": "tab_grant",
+            "requested_permissions": ["session:list", "session:steer", "session:terminate"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "exchange: {exchanged}");
+    assert_eq!(exchanged["request"]["status"], "approved");
+    assert!(exchanged["grant_token"].as_str().is_some());
+    // `session:terminate` was NOT in device.default_permissions, so it must be withheld!
+    let granted: Vec<&str> = exchanged["request"]["granted_permissions"]
+        .as_array()
+        .expect("granted")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(granted.contains(&"session:list"));
+    assert!(granted.contains(&"session:steer"));
+    assert!(!granted.contains(&"session:terminate"));
+
+    // 3. Replaying the same challenge must fail with 401.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/exchange",
+        "",
+        &[],
+        Some(json!({
+            "challenge_id": cid,
+            "device_id": device_id,
+            "signature_b64": sig_b64,
+            "grant_mode": "tab_grant"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Knock-to-enroll flow (Android StrongBox key bundled on tab knock, enrolled on approve).
+    let android_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("android key");
+    let (st, knock) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tab-requests",
+        ALICE,
+        &[],
+        Some(json!({
+            "requester_name": "Pixel 9",
+            "reason": "enroll strongbox key",
+            "requested_permissions": ["session:list", "session:steer"],
+            "device_enrollment": {
+                "label": "Pixel 9 StrongBox",
+                "key_kind": "android_strongbox",
+                "algorithm": "ecdsa_p256_sha256",
+                "public_key_pem": android_kp.public_key_pem(),
+                "attestation": { "hardware_backed": true }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let knock_id = knock["request"]["request_id"].as_str().expect("knock_id");
+    let (st, approved) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/tab-requests/{knock_id}/approve"),
+        ALICE,
+        &[],
+        Some(json!({
+            "approver_spiffe_id": ALICE,
+            "enroll_device": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve: {approved}");
+    assert_eq!(approved["enrolled_device"]["key_kind"], "android_strongbox");
+    let android_dev_id = approved["enrolled_device"]["device_id"]
+        .as_str()
+        .expect("android_dev_id");
+
+    // 5. Revoke both devices cleanly; challenge after revoke returns 404.
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/auth/devices/{android_dev_id}"),
+        ALICE,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/challenge",
+        "",
+        &[],
+        Some(json!({ "device_id": android_dev_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }

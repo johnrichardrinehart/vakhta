@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -80,6 +80,22 @@ pub struct TabAuditEntry {
     pub allowed: bool,
 }
 
+/// Optional hardware key enrollment proposal attached to a tabnet knock request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDeviceEnrollment {
+    pub label: String,
+    pub key_kind: String,
+    #[serde(default = "default_enrollment_algorithm")]
+    pub algorithm: String,
+    pub public_key_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<serde_json::Value>,
+}
+
+fn default_enrollment_algorithm() -> String {
+    "ecdsa_p256_sha256".to_string()
+}
+
 /// Public/operator view of a tabnet knock request and its grant state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabAccessRequestView {
@@ -115,6 +131,8 @@ pub struct TabAccessRequestView {
     pub grant_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_spiffe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_enrollment: Option<TabDeviceEnrollment>,
 }
 
 /// Secret credentials returned only to the authenticated relay sandbox spawner.
@@ -147,6 +165,21 @@ pub struct CreateTabRequestInput {
     pub requested_permissions: Vec<String>,
     pub requested_session_ids: Option<Vec<String>>,
     pub requested_ttl_secs: Option<u64>,
+    pub device_enrollment: Option<TabDeviceEnrollment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectTabGrantInput {
+    pub requester_name: String,
+    pub reason: String,
+    pub approver_spiffe_id: String,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub requested_permissions: Vec<String>,
+    pub allowed_device_permissions: Vec<String>,
+    pub session_ids: Option<Vec<String>>,
+    pub ttl_secs: u64,
+    pub reconnect_grace_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +296,7 @@ impl TabAccessRegistry {
             granted_session_ids: None,
             grant_expires_at_ms: None,
             grant_spiffe_id: None,
+            device_enrollment: input.device_enrollment,
         };
 
         let record = TabAccessRecord {
@@ -466,11 +500,7 @@ impl TabAccessRegistry {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                if clean.is_empty() {
-                    None
-                } else {
-                    Some(clean)
-                }
+                if clean.is_empty() { None } else { Some(clean) }
             }
             (None, req_ids) => req_ids,
         };
@@ -505,6 +535,171 @@ impl TabAccessRegistry {
             .insert(grant_spiffe_id.clone(), request_id.to_string());
 
         Ok((view, grant_spiffe_id, effective_ttl_secs))
+    }
+
+    /// Issue an immediately approved tab grant for a hardware-authenticated enrolled device.
+    ///
+    /// Returns `(view, grant_token, grant_spiffe_id, effective_ttl_secs)`.
+    pub fn issue_direct_grant<F>(
+        &self,
+        input: DirectTabGrantInput,
+        approver_allows: F,
+        current_ms: u64,
+    ) -> Result<(TabAccessRequestView, String, String, u64), String>
+    where
+        F: Fn(VakhtaAction) -> bool,
+    {
+        let requester_name = input.requester_name.trim().to_string();
+        if requester_name.is_empty() {
+            return Err("requester_name must not be empty".to_string());
+        }
+
+        let effective_requested = if input.requested_permissions.is_empty() {
+            if input.allowed_device_permissions.is_empty() {
+                DEFAULT_READ_ONLY_PERMISSIONS
+                    .iter()
+                    .map(|p| (*p).to_string())
+                    .collect()
+            } else {
+                input.allowed_device_permissions.clone()
+            }
+        } else {
+            input.requested_permissions
+        };
+        let requested_permissions = normalize_requested_permissions(effective_requested)?;
+        let allowed_device_set: Option<BTreeSet<String>> =
+            if input.allowed_device_permissions.is_empty() {
+                None
+            } else {
+                Some(
+                    input
+                        .allowed_device_permissions
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                )
+            };
+
+        let mut granted = Vec::new();
+        let mut withheld = Vec::new();
+        for perm in &requested_permissions {
+            if let Some(ref allowed_set) = allowed_device_set {
+                if !allowed_set.contains(perm) {
+                    withheld.push(WithheldPermission {
+                        permission: perm.clone(),
+                        reason: "not in enrolled device default permissions".to_string(),
+                    });
+                    continue;
+                }
+            }
+            if NON_DELEGATABLE_PERMISSIONS.contains(&perm.as_str()) {
+                withheld.push(WithheldPermission {
+                    permission: perm.clone(),
+                    reason: "permission is never delegatable to ephemeral tabs".to_string(),
+                });
+                continue;
+            }
+            let Some(action) = VakhtaAction::parse(perm) else {
+                withheld.push(WithheldPermission {
+                    permission: perm.clone(),
+                    reason: "unknown permission action".to_string(),
+                });
+                continue;
+            };
+            if !approver_allows(action) {
+                withheld.push(WithheldPermission {
+                    permission: perm.clone(),
+                    reason: "device owner does not hold this privilege (no escalation)".to_string(),
+                });
+                continue;
+            }
+            granted.push(perm.clone());
+        }
+
+        if granted.is_empty() {
+            return Err(
+                "cannot issue hardware tab grant with zero effective permissions".to_string(),
+            );
+        }
+
+        let effective_ttl_secs = input
+            .ttl_secs
+            .clamp(MIN_TAB_GRANT_TTL_SECS, MAX_TAB_GRANT_TTL_SECS);
+        let reconnect_grace_secs = input
+            .reconnect_grace_secs
+            .unwrap_or(self.default_reconnect_grace_secs)
+            .min(MAX_RECONNECT_GRACE_SECS);
+
+        let granted_session_ids = input
+            .session_ids
+            .map(|ids| {
+                ids.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|ids| !ids.is_empty());
+
+        let partial_grant_warning =
+            build_partial_grant_warning(&granted, &withheld, false, &granted_session_ids);
+
+        let seq = TAB_REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("tab-{seq:06}");
+        let sas_code = generate_sas_code();
+        let claim_secret = random_hex(24);
+        let grant_token = random_hex(24);
+        let grant_spiffe_id = format!("spiffe://{}/guest/{}", self.trust_domain, request_id);
+        let grant_expires_at_ms =
+            current_ms.saturating_add(effective_ttl_secs.saturating_mul(1_000));
+
+        let view = TabAccessRequestView {
+            request_id: request_id.clone(),
+            sas_code,
+            requester_name,
+            reason: input.reason.trim().chars().take(400).collect(),
+            client_ip: input.client_ip.filter(|s| !s.trim().is_empty()),
+            user_agent: input
+                .user_agent
+                .map(|s| s.trim().chars().take(200).collect())
+                .filter(|s: &String| !s.is_empty()),
+            requested_permissions,
+            requested_session_ids: granted_session_ids.clone(),
+            requested_ttl_secs: effective_ttl_secs,
+            reconnect_grace_secs,
+            status: TabAccessStatus::Approved,
+            created_at_ms: current_ms,
+            expires_at_ms: grant_expires_at_ms,
+            approved_by: Some(input.approver_spiffe_id),
+            denied_reason: None,
+            granted_permissions: granted,
+            withheld_permissions: withheld,
+            partial_grant_warning,
+            granted_session_ids,
+            grant_expires_at_ms: Some(grant_expires_at_ms),
+            grant_spiffe_id: Some(grant_spiffe_id.clone()),
+            device_enrollment: None,
+        };
+
+        let record = TabAccessRecord {
+            view: view.clone(),
+            claim_secret,
+            grant_token: Some(grant_token.clone()),
+            client_cert_pem: None,
+            client_key_pem: None,
+            audit_log: Vec::new(),
+        };
+
+        self.records
+            .write()
+            .expect("tab_access lock poisoned")
+            .insert(request_id.clone(), record);
+        self.by_spiffe
+            .write()
+            .expect("tab_access by_spiffe poisoned")
+            .insert(grant_spiffe_id.clone(), request_id);
+
+        Ok((view, grant_token, grant_spiffe_id, effective_ttl_secs))
     }
 
     /// Attach optional OpenBao ephemeral mTLS cert/key and notify waiting SSE subscribers.
@@ -875,17 +1070,22 @@ mod tests {
                     requested_permissions: vec![],
                     requested_session_ids: None,
                     requested_ttl_secs: None,
+                    device_enrollment: None,
                 },
                 1_000,
             )
             .expect("create ro");
         assert_eq!(ro_req.sas_code.len(), 7);
-        assert!(ro_req
-            .requested_permissions
-            .contains(&"session:list".to_string()));
-        assert!(!ro_req
-            .requested_permissions
-            .contains(&"session:steer".to_string()));
+        assert!(
+            ro_req
+                .requested_permissions
+                .contains(&"session:list".to_string())
+        );
+        assert!(
+            !ro_req
+                .requested_permissions
+                .contains(&"session:steer".to_string())
+        );
 
         // Request with non-delegatable + unheld privilege produces a partial-grant warning.
         let (req, secret) = reg
@@ -903,6 +1103,7 @@ mod tests {
                     ],
                     requested_session_ids: None,
                     requested_ttl_secs: Some(600),
+                    device_enrollment: None,
                 },
                 2_000,
             )
@@ -952,16 +1153,18 @@ mod tests {
             .get_request(&req.request_id, Some(&secret), 3_100)
             .unwrap();
         let tok = tok.expect("grant token");
-        assert!(reg
-            .fetch_shell_credentials(&req.request_id, &tok, 3_200)
-            .is_ok());
+        assert!(
+            reg.fetch_shell_credentials(&req.request_id, &tok, 3_200)
+                .is_ok()
+        );
 
         // Revoking immediately invalidates active grant and wipes credentials.
         reg.revoke_request(&req.request_id, Some("done".into()), 3_300)
             .expect("revoke");
         assert!(reg.resolve_active_grant(&spiffe, 3_400).is_err());
-        assert!(reg
-            .fetch_shell_credentials(&req.request_id, &tok, 3_400)
-            .is_err());
+        assert!(
+            reg.fetch_shell_credentials(&req.request_id, &tok, 3_400)
+                .is_err()
+        );
     }
 }

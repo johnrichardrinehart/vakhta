@@ -1,5 +1,6 @@
 mod llm_cli;
 mod raw_tty;
+mod tpm_auth;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -7,16 +8,16 @@ use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rcgen::{CertificateParams, DnType, KeyPair, SanType, PKCS_ECDSA_P384_SHA384};
+use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
 use reqwest::Method;
 use rustls::crypto::aws_lc_rs;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
-    build_auth_headers, fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
+    CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient, build_auth_headers,
+    fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
     get_raw_bytes_with_headers, parse_budget_report_value, parse_public_routes_value,
-    post_raw_bytes_with_headers, send_json_request_with_headers, CliError, ClientConnectionConfig,
-    LlmLoopbackShim, VakhtaClient,
+    post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -35,13 +36,9 @@ use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 #[derive(Debug, Parser)]
 #[command(name = "vakhta", about = "Controller CLI for the vakhta control plane")]
 struct Cli {
-    /// Base HTTP or HTTPS URL of the vakhta control plane.
-    #[arg(
-        long,
-        env = "VAKHTA_SERVER_URL",
-        default_value = "http://127.0.0.1:8080"
-    )]
-    server: String,
+    /// Base HTTP or HTTPS URL of the vakhta control plane (falls back to `~/.config/vakhta/config.toml`).
+    #[arg(long, global = true, env = "VAKHTA_SERVER_URL")]
+    server: Option<String>,
 
     /// Path to a PEM CA certificate bundle trusted for HTTPS connections.
     #[arg(long, global = true, env = "VAKHTA_TLS_CA")]
@@ -54,6 +51,10 @@ struct Cli {
     /// Path to a PEM client private key paired with `--tls-cert`.
     #[arg(long, global = true, env = "VAKHTA_TLS_KEY")]
     tls_key: Option<PathBuf>,
+
+    /// Force a fresh TPM 2.0 challenge-response signature instead of reusing a RAM-cached cert.
+    #[arg(long, global = true, env = "VAKHTA_FRESH_TPM")]
+    fresh_tpm: bool,
 
     /// Optional SPIFFE identity URI attached via `X-SPIFFE-ID`.
     #[arg(long, global = true, env = "VAKHTA_SPIFFE_ID")]
@@ -237,6 +238,18 @@ enum Commands {
     TabRequests {
         #[command(subcommand)]
         action: TabRequestCommands,
+    },
+
+    /// Configure and inspect local TPM 2.0 hardware-backed CLI authentication.
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommands,
+    },
+
+    /// List, enroll, and revoke hardware-backed authentication devices (TPM 2.0, Android StrongBox/TEE, PIV).
+    Devices {
+        #[command(subcommand)]
+        action: DeviceCommands,
     },
 
     /// Send an idempotent steering prompt to a session.
@@ -658,6 +671,15 @@ enum TabRequestCommands {
         /// Override WebSocket reconnect grace period in seconds (0..=300).
         #[arg(long)]
         grace: Option<u64>,
+        /// Also enroll the requester's attached hardware key (for example Android StrongBox/TEE).
+        #[arg(long)]
+        enroll_device: bool,
+        /// Optional custom label for the enrolled hardware device.
+        #[arg(long)]
+        enroll_label: Option<String>,
+        /// Optional max certificate/grant TTL in seconds for the enrolled hardware device.
+        #[arg(long)]
+        enroll_max_cert_ttl_secs: Option<u64>,
         /// Output raw JSON response.
         #[arg(long)]
         json: bool,
@@ -680,6 +702,82 @@ enum TabRequestCommands {
         /// Optional audit reason.
         #[arg(long)]
         reason: Option<String>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommands {
+    /// Generate a non-exportable TPM 2.0 ECDSA key, enroll it with vakhtad, and write `~/.config/vakhta/config.toml`.
+    InitTpm {
+        /// Human-readable device label (defaults to `<hostname>-tpm2`).
+        #[arg(long)]
+        label: Option<String>,
+        /// Lifetime in seconds for ephemeral mTLS certs minted via TPM challenge (default 900).
+        #[arg(long, default_value_t = tpm_auth::DEFAULT_TPM_CERT_TTL_SECS)]
+        cert_ttl_secs: u64,
+        /// RAM cache duration in seconds (`0` forces a live TPM 2.0 signature on every command).
+        #[arg(long, default_value_t = tpm_auth::DEFAULT_TPM_CACHE_TTL_SECS)]
+        cache_ttl_secs: u64,
+        /// Optional explicit TCTI string (defaults to `device:/dev/tpmrm0`).
+        #[arg(long)]
+        tcti: Option<String>,
+        /// Regenerate the local TPM 2.0 sealed key even if one already exists.
+        #[arg(long)]
+        force: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Force a fresh TPM 2.0 challenge-response and mint a new ephemeral mTLS certificate into RAM.
+    Refresh {
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show active CLI config, TPM 2.0 device status, and RAM certificate cache TTL.
+    Status {
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceCommands {
+    /// List enrolled hardware authentication devices owned by the caller.
+    List {
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enroll a hardware device public key (PEM SubjectPublicKeyInfo) for challenge-response auth.
+    Enroll {
+        /// Human-readable device label (for example `framie-tpm2` or `pixel-9`).
+        #[arg(long)]
+        label: String,
+        /// Hardware key backing (`tpm2`, `android_strongbox`, `android_tee`, `fido2_piv`).
+        #[arg(long)]
+        key_kind: String,
+        /// Path to a PEM-encoded ECDSA public key (`-----BEGIN PUBLIC KEY-----`).
+        #[arg(long)]
+        public_key_file: PathBuf,
+        /// Default tabnet permissions granted to this device (repeatable).
+        #[arg(long = "perm")]
+        permissions: Vec<String>,
+        /// Maximum short-lived cert/grant TTL in seconds (60..=86400).
+        #[arg(long)]
+        max_cert_ttl_secs: Option<u64>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an enrolled hardware authentication device by its `device_id`.
+    Revoke {
+        /// Enrolled device identifier (for example `dev-tpm2-...`).
+        device_id: String,
         /// Output raw JSON response.
         #[arg(long)]
         json: bool,
@@ -1208,13 +1306,59 @@ fn parse_scope(raw: &str) -> Result<Scope, CliError> {
     )))
 }
 
-fn client_from_cli(cli: &Cli) -> Result<VakhtaClient, CliError> {
+async fn client_from_cli(cli: &Cli) -> Result<VakhtaClient, CliError> {
+    let (_cfg_path, cfg) = tpm_auth::load_cli_config();
+    let server = cli
+        .server
+        .clone()
+        .or(cfg.server)
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let tls_ca = cli.tls_ca.clone().or(cfg.tls_ca);
+
+    let (tls_cert, tls_key) = if cli.tls_cert.is_some() || cli.tls_key.is_some() {
+        (cli.tls_cert.clone(), cli.tls_key.clone())
+    } else if let Some(ref tpm) = cfg.tpm2 {
+        let session_cert =
+            tpm_auth::authenticate_with_tpm2(&server, tls_ca.as_deref(), tpm, cli.fresh_tpm)
+                .await?;
+        (Some(session_cert.cert_path), Some(session_cert.key_path))
+    } else {
+        (None, None)
+    };
+
     VakhtaClient::connect(&ClientConnectionConfig {
-        server: cli.server.clone(),
-        tls_ca: cli.tls_ca.clone(),
-        tls_cert: cli.tls_cert.clone(),
-        tls_key: cli.tls_key.clone(),
+        server,
+        tls_ca,
+        tls_cert,
+        tls_key,
     })
+}
+
+fn default_host_label() -> String {
+    let host = fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "workstation".to_string());
+    format!("{host}-tpm2")
+}
+
+fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> {
+    let home = std::env::var("HOME").ok()?;
+    let pki_dir = PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("vakhta-vm")
+        .join("client-pki");
+    let ca = pki_dir.join("ca.pem");
+    let cert = pki_dir.join("operator.pem");
+    let key = pki_dir.join("operator.key");
+    if ca.is_file() && cert.is_file() && key.is_file() {
+        Some(("https://127.0.0.1:8443".to_string(), ca, cert, key))
+    } else {
+        None
+    }
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -2369,8 +2513,276 @@ async fn run_pubsub_stream(
     .await
 }
 
+async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliError> {
+    let (cfg_path, cfg) = tpm_auth::load_cli_config();
+    match action {
+        AuthCommands::Status { json: as_json } => {
+            let server = cli
+                .server
+                .clone()
+                .or(cfg.server.clone())
+                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+            let tls_ca = cli.tls_ca.clone().or(cfg.tls_ca.clone());
+            let tcti = tpm_auth::resolve_tcti(cfg.tpm2.as_ref().and_then(|t| t.tcti.as_deref()));
+            let tpm_access = tpm_auth::check_tpm2_device_access(&tcti);
+            let cached = cfg
+                .tpm2
+                .as_ref()
+                .and_then(|t| tpm_auth::read_cached_tpm_status(&server, &t.device_id));
+            let val = json!({
+                "config_path": cfg_path.display().to_string(),
+                "config_exists": cfg_path.is_file(),
+                "server": server,
+                "tls_ca": tls_ca.as_ref().map(|p| p.display().to_string()),
+                "tcti": tcti,
+                "tpm2_device_accessible": tpm_access.is_ok(),
+                "tpm2_device_error": tpm_access.as_ref().err().map(ToString::to_string),
+                "tpm2": cfg.tpm2.as_ref().map(|t| json!({
+                    "device_id": t.device_id,
+                    "label": t.label,
+                    "algorithm": t.algorithm,
+                    "key_pub": t.key_pub.display().to_string(),
+                    "key_priv": t.key_priv.display().to_string(),
+                    "cert_ttl_secs": t.cert_ttl_secs,
+                    "cache_ttl_secs": t.cache_ttl_secs,
+                })),
+                "cached_cert": cached.as_ref().map(|(c, rem)| json!({
+                    "spiffe_id": c.spiffe_id,
+                    "not_after_unix": c.not_after_unix,
+                    "cache_remaining_secs": rem,
+                })),
+            });
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("Config:     {}", cfg_path.display());
+                println!("Server:     {server}");
+                if let Some(ref ca) = tls_ca {
+                    println!("TLS CA:     {}", ca.display());
+                }
+                match tpm_access {
+                    Ok(()) => println!("TPM 2.0:    accessible ({tcti})"),
+                    Err(ref err) => println!("TPM 2.0:    UNAVAILABLE ({err})"),
+                }
+                if let Some(ref t) = cfg.tpm2 {
+                    println!(
+                        "Device:     {} (label={}, alg={}, cert_ttl={}s, cache_ttl={}s)",
+                        t.device_id,
+                        t.label.as_deref().unwrap_or("-"),
+                        t.algorithm,
+                        t.cert_ttl_secs,
+                        t.cache_ttl_secs
+                    );
+                    if let Some((c, rem)) = cached {
+                        println!("RAM cert:   {} (valid for {}s remaining)", c.spiffe_id, rem);
+                    } else {
+                        println!(
+                            "RAM cert:   not cached (next command will sign TPM 2.0 challenge)"
+                        );
+                    }
+                } else {
+                    println!("Device:     not enrolled (run `vakhta auth init-tpm`)");
+                }
+            }
+            Ok(())
+        }
+        AuthCommands::Refresh { json: as_json } => {
+            let tpm = cfg.tpm2.as_ref().ok_or_else(|| {
+                CliError::InvalidArg(
+                    "TPM 2.0 auth is not configured in `~/.config/vakhta/config.toml`; run `vakhta auth init-tpm` first".into(),
+                )
+            })?;
+            let server = cli
+                .server
+                .clone()
+                .or(cfg.server.clone())
+                .unwrap_or_else(|| "https://127.0.0.1:8443".to_string());
+            let tls_ca = cli.tls_ca.clone().or(cfg.tls_ca.clone());
+            let cert =
+                tpm_auth::authenticate_with_tpm2(&server, tls_ca.as_deref(), tpm, true).await?;
+            if *as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "device_id": cert.device_id,
+                        "spiffe_id": cert.spiffe_id,
+                        "not_after_unix": cert.not_after_unix,
+                        "cert_path": cert.cert_path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "TPM 2.0 challenge verified for {} -> minted {} (expires unix {})",
+                    cert.device_id, cert.spiffe_id, cert.not_after_unix
+                );
+            }
+            Ok(())
+        }
+        AuthCommands::InitTpm {
+            label,
+            cert_ttl_secs,
+            cache_ttl_secs,
+            tcti,
+            force,
+            json: as_json,
+        } => {
+            let fallback = fallback_local_vm_pki_paths();
+            let server = cli
+                .server
+                .clone()
+                .or(cfg.server.clone())
+                .or_else(|| fallback.as_ref().map(|(s, _, _, _)| s.clone()))
+                .unwrap_or_else(|| "https://127.0.0.1:8443".to_string());
+            let source_ca = cli
+                .tls_ca
+                .clone()
+                .or(cfg.tls_ca.clone())
+                .or_else(|| fallback.as_ref().map(|(_, ca, _, _)| ca.clone()));
+
+            // Build an authenticated bootstrap client using explicit flags/env, existing TPM auth,
+            // or the local vakhta-vm bootstrap operator cert so enrollment works in one command.
+            let (boot_cert, boot_key) = if cli.tls_cert.is_some() || cli.tls_key.is_some() {
+                (cli.tls_cert.clone(), cli.tls_key.clone())
+            } else if let Some(ref existing_tpm) = cfg.tpm2 {
+                let c = tpm_auth::authenticate_with_tpm2(
+                    &server,
+                    source_ca.as_deref(),
+                    existing_tpm,
+                    false,
+                )
+                .await?;
+                (Some(c.cert_path), Some(c.key_path))
+            } else if let Some((_, _, cert, key)) = fallback {
+                (Some(cert), Some(key))
+            } else {
+                (None, None)
+            };
+
+            let bootstrap_client = VakhtaClient::connect(&ClientConnectionConfig {
+                server: server.clone(),
+                tls_ca: source_ca.clone(),
+                tls_cert: boot_cert,
+                tls_key: boot_key,
+            })?;
+            let auth_headers =
+                build_auth_headers(cli.spiffe_id.as_deref(), cli.step_up_token.as_deref());
+
+            let cfg_dir = cfg_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let key_dir = cfg_dir.join("tpm2");
+            let existing_pub = key_dir.join("device.pub");
+            let existing_priv = key_dir.join("device.priv");
+            let existing_pem = key_dir.join("device.pub.pem");
+
+            let generated = if !*force
+                && existing_pub.is_file()
+                && existing_priv.is_file()
+                && existing_pem.is_file()
+            {
+                let public_key_pem = fs::read_to_string(&existing_pem)?;
+                tpm_auth::GeneratedTpmKey {
+                    key_pub: existing_pub,
+                    key_priv: existing_priv,
+                    public_key_pem_path: existing_pem,
+                    public_key_pem,
+                }
+            } else {
+                tpm_auth::generate_tpm2_signing_key(&key_dir, tcti.as_deref())?
+            };
+
+            let dev_label = label.clone().unwrap_or_else(default_host_label);
+            let enrolled = send_json_request_with_headers(
+                &bootstrap_client,
+                Method::POST,
+                "/v1/auth/devices",
+                Some(json!({
+                    "label": dev_label,
+                    "key_kind": "tpm2",
+                    "algorithm": "ecdsa_p256_sha256",
+                    "public_key_pem": generated.public_key_pem,
+                    "attestation": {
+                        "source": "tpm2_createprimary_owner_ecc256",
+                        "tcti": tpm_auth::resolve_tcti(tcti.as_deref()),
+                    },
+                    "max_cert_ttl_secs": (*cert_ttl_secs).max(3600),
+                })),
+                &auth_headers,
+            )
+            .await?;
+
+            let device_id = enrolled["device_id"]
+                .as_str()
+                .ok_or_else(|| CliError::Http("enroll response missing device_id".into()))?
+                .to_string();
+
+            // Copy the server CA bundle into `~/.config/vakhta/ca.pem` so config is self-contained.
+            let final_ca = if let Some(ref src_ca) = source_ca {
+                fs::create_dir_all(&cfg_dir)?;
+                let dst_ca = cfg_dir.join("ca.pem");
+                if src_ca != &dst_ca {
+                    fs::copy(src_ca, &dst_ca)?;
+                }
+                Some(dst_ca)
+            } else {
+                None
+            };
+
+            let tpm_cfg = tpm_auth::Tpm2AuthConfig {
+                device_id: device_id.clone(),
+                label: Some(dev_label.clone()),
+                key_pub: generated.key_pub,
+                key_priv: generated.key_priv,
+                public_key_pem: Some(generated.public_key_pem_path),
+                algorithm: "ecdsa_p256_sha256".to_string(),
+                cert_ttl_secs: *cert_ttl_secs,
+                cache_ttl_secs: *cache_ttl_secs,
+                tcti: tcti.clone(),
+            };
+            tpm_auth::write_cli_config_with_tpm2(
+                &cfg_path,
+                &server,
+                final_ca.as_deref(),
+                &tpm_cfg,
+            )?;
+
+            // Immediately run a live TPM 2.0 challenge-response to verify hardware signing + mTLS!
+            let verified =
+                tpm_auth::authenticate_with_tpm2(&server, final_ca.as_deref(), &tpm_cfg, true)
+                    .await?;
+
+            if *as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "enrolled": enrolled,
+                        "config_path": cfg_path.display().to_string(),
+                        "verified_spiffe_id": verified.spiffe_id,
+                        "not_after_unix": verified.not_after_unix,
+                    }))?
+                );
+            } else {
+                println!("Enrolled TPM 2.0 device: {device_id} (label={dev_label})");
+                println!("Wrote CLI config:        {}", cfg_path.display());
+                println!(
+                    "Verified TPM challenge:  {} (ephemeral P-384 cert cached in RAM)",
+                    verified.spiffe_id
+                );
+                println!("You no longer need to source env.sh to run `vakhta` commands.");
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), CliError> {
-    let client = client_from_cli(&cli)?;
+    // Handle local-first `auth` commands before opening an authenticated control-plane client.
+    if let Commands::Auth { action } = &cli.command {
+        return run_auth_command(&cli, action).await;
+    }
+
+    let client = client_from_cli(&cli).await?;
     let auth_headers = build_auth_headers(cli.spiffe_id.as_deref(), cli.step_up_token.as_deref());
     match cli.command {
         Commands::New(args) => {
@@ -2851,6 +3263,96 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .await?;
         }
+        Commands::Auth { .. } => unreachable!("handled before client setup"),
+        Commands::Devices { action } => match action {
+            DeviceCommands::List { json: as_json } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    "/v1/auth/devices",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let list = val.as_array().cloned().unwrap_or_default();
+                    if list.is_empty() {
+                        println!("No hardware devices enrolled.");
+                    } else {
+                        for dev in list {
+                            let id = dev["device_id"].as_str().unwrap_or("?");
+                            let label = dev["label"].as_str().unwrap_or("?");
+                            let kind = dev["key_kind"].as_str().unwrap_or("?");
+                            let alg = dev["algorithm"].as_str().unwrap_or("?");
+                            let fp = dev["public_key_fingerprint"].as_str().unwrap_or("?");
+                            let short_fp: String = fp.chars().take(24).collect();
+                            let ttl = dev["max_cert_ttl_secs"].as_u64().unwrap_or(0);
+                            println!(
+                                "{id}  [{kind} · {alg}]  label={label}  max_ttl={ttl}s  fp={short_fp}..."
+                            );
+                        }
+                    }
+                }
+            }
+            DeviceCommands::Enroll {
+                label,
+                key_kind,
+                public_key_file,
+                permissions,
+                max_cert_ttl_secs,
+                json: as_json,
+            } => {
+                let public_key_pem = fs::read_to_string(&public_key_file)?;
+                let mut body = serde_json::Map::new();
+                body.insert("label".to_string(), json!(label));
+                body.insert("key_kind".to_string(), json!(key_kind));
+                body.insert("public_key_pem".to_string(), json!(public_key_pem));
+                if !permissions.is_empty() {
+                    body.insert("default_permissions".to_string(), json!(permissions));
+                }
+                if let Some(ttl) = max_cert_ttl_secs {
+                    body.insert("max_cert_ttl_secs".to_string(), json!(ttl));
+                }
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    "/v1/auth/devices",
+                    Some(Value::Object(body)),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!(
+                        "Enrolled {} ({}) fp={}",
+                        val["device_id"].as_str().unwrap_or("?"),
+                        val["key_kind"].as_str().unwrap_or("?"),
+                        val["public_key_fingerprint"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            DeviceCommands::Revoke {
+                device_id,
+                json: as_json,
+            } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::DELETE,
+                    &format!("/v1/auth/devices/{}", percent_encode_query(&device_id)),
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("Revoked hardware device {device_id}");
+                }
+            }
+        },
         Commands::Steer {
             id,
             prompt,
@@ -3253,6 +3755,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 session_ids,
                 ttl,
                 grace,
+                enroll_device,
+                enroll_label,
+                enroll_max_cert_ttl_secs,
                 json: as_json,
             } => {
                 let mut body = serde_json::Map::new();
@@ -3271,6 +3776,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
                 if let Some(g) = grace {
                     body.insert("reconnect_grace_secs".to_string(), json!(g));
+                }
+                if enroll_device {
+                    body.insert("enroll_device".to_string(), json!(true));
+                }
+                if let Some(lbl) = enroll_label {
+                    body.insert("enroll_label".to_string(), json!(lbl));
+                }
+                if let Some(max_ttl) = enroll_max_cert_ttl_secs {
+                    body.insert("enroll_max_cert_ttl_secs".to_string(), json!(max_ttl));
                 }
                 let val = send_json_request_with_headers(
                     &client,
@@ -3298,6 +3812,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     let grace_s = req["reconnect_grace_secs"].as_u64().unwrap_or(30);
                     println!("Approved {id} for {who} (SAS {sas}, grace {grace_s}s)");
                     println!("  granted: {granted}");
+                    if let Some(dev) = val["enrolled_device"].as_object() {
+                        let dev_id = dev.get("device_id").and_then(Value::as_str).unwrap_or("?");
+                        let kind = dev.get("key_kind").and_then(Value::as_str).unwrap_or("?");
+                        println!("  enrolled hardware device: {dev_id} ({kind})");
+                    }
                     if let Some(warn) = val["partial_grant_warning"].as_str() {
                         let (yellow, reset) = if use_color() {
                             ("\x1b[1;33m", "\x1b[0m")
@@ -3970,7 +4489,7 @@ mod tests {
             "--json",
         ])
         .expect("sessions https mtls json");
-        assert_eq!(cli.server, "https://127.0.0.1:8443");
+        assert_eq!(cli.server.as_deref(), Some("https://127.0.0.1:8443"));
         assert!(cli.tls_ca.is_some());
         assert!(cli.tls_cert.is_some());
         assert!(cli.tls_key.is_some());
@@ -4703,9 +5222,11 @@ mod tests {
             tool_name: None,
             payload: json!({ "host_id": "uz801-0", "model": "claude-sonnet-5-5" }),
         };
-        assert!(render
-            .render_chunk(&start)
-            .contains("running turn on uz801-0"));
+        assert!(
+            render
+                .render_chunk(&start)
+                .contains("running turn on uz801-0")
+        );
 
         let think = SessionStreamChunk {
             kind: StreamChunkKind::ThinkingDelta,

@@ -3,6 +3,7 @@ pub mod authz;
 pub mod classifier_worker;
 pub mod cloud;
 pub mod compute;
+pub mod device_auth;
 pub mod llm_plugins;
 pub mod llm_proxy;
 pub mod mtls;
@@ -29,6 +30,10 @@ pub use cloud::{
     CloudTeardownResp, build_compute_host_for_instance,
 };
 pub use compute::ComputeFabric;
+pub use device_auth::{
+    DEFAULT_DEVICE_MAX_CERT_TTL_SECS, DEVICE_CHALLENGE_TTL_MS, DeviceAuthError, DeviceAuthRegistry,
+    DeviceChallengeView, EnrollDeviceInput, parse_ec_spki_pem, verify_ecdsa_spki_signature,
+};
 pub use llm_plugins::{
     AnthropicPlugin, ClaudeProMaxPlugin, GeminiPlugin, LlmPluginRegistry, LlmProviderPlugin,
     OAuthStartSpec, OAuthTokenBundle, OpenAiCodexPlugin, OpenAiPlugin, ProviderAuthMethodSpec,
@@ -65,6 +70,7 @@ pub use runner_pool::{
     ClaimedWork, PendingPtyOp, PendingSteer, RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem,
 };
 pub use tab_access::{
-    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS, TabAccessRegistry,
-    TabAccessRequestView, TabAccessStatus, TabShellCredentials, WithheldPermission,
+    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS,
+    DirectTabGrantInput, TabAccessRegistry, TabAccessRequestView, TabAccessStatus,
+    TabDeviceEnrollment, TabShellCredentials, WithheldPermission,
 };

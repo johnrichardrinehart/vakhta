@@ -37,6 +37,10 @@ pub const MIGRATION_008_SESSION_HOST_PIN: &str =
 pub const MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES: &str =
     include_str!("../migrations/009_session_tags_and_default_shares.sql");
 
+/// Hardware-backed device identities (TPM 2.0, Android StrongBox/TEE, FIDO2/PIV).
+pub const MIGRATION_010_HARDWARE_DEVICES: &str =
+    include_str!("../migrations/010_hardware_devices.sql");
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -44,6 +48,7 @@ mod tests {
         MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
         MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
         MIGRATION_008_SESSION_HOST_PIN, MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES,
+        MIGRATION_010_HARDWARE_DEVICES,
     };
 
     #[test]
@@ -81,22 +86,31 @@ mod tests {
         assert!(
             MIGRATION_004_LLM_DYNAMIC_CONFIG.contains("CREATE TABLE IF NOT EXISTS llm_providers")
         );
-        assert!(MIGRATION_004_LLM_DYNAMIC_CONFIG
-            .contains("CREATE TABLE IF NOT EXISTS llm_provider_credentials"));
-        assert!(MIGRATION_004_LLM_DYNAMIC_CONFIG
-            .contains("CREATE TABLE IF NOT EXISTS llm_provider_models"));
+        assert!(
+            MIGRATION_004_LLM_DYNAMIC_CONFIG
+                .contains("CREATE TABLE IF NOT EXISTS llm_provider_credentials")
+        );
+        assert!(
+            MIGRATION_004_LLM_DYNAMIC_CONFIG
+                .contains("CREATE TABLE IF NOT EXISTS llm_provider_models")
+        );
         assert!(MIGRATION_005_LLM_OAUTH_TOKENS.contains("refresh_token"));
         assert!(MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT.contains("account_fingerprint"));
         assert!(MIGRATION_007_MULTI_USER_AUTHZ.contains("owner_spiffe_id"));
         assert!(
             MIGRATION_007_MULTI_USER_AUTHZ.contains("CREATE TABLE IF NOT EXISTS session_shares")
         );
-        assert!(MIGRATION_007_MULTI_USER_AUTHZ
-            .contains("CREATE TABLE IF NOT EXISTS authz_cedar_policies"));
+        assert!(
+            MIGRATION_007_MULTI_USER_AUTHZ
+                .contains("CREATE TABLE IF NOT EXISTS authz_cedar_policies")
+        );
         assert!(
             MIGRATION_007_MULTI_USER_AUTHZ.contains("CREATE TABLE IF NOT EXISTS runner_registry")
         );
         assert!(MIGRATION_008_SESSION_HOST_PIN.contains("pinned_host_id"));
         assert!(MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES.contains("session_tag_share_rules"));
+        assert!(
+            MIGRATION_010_HARDWARE_DEVICES.contains("CREATE TABLE IF NOT EXISTS hardware_devices")
+        );
     }
 }
