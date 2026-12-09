@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const PROFILES_STORAGE_KEY = "vakhta.tabnet.profiles.v1";
+  const LAST_PROFILE_KEY = "vakhta.tabnet.lastProfile.v1";
+
   const state = {
     ticket: null,
     ticketInfo: null,
@@ -14,21 +17,24 @@
     shellReconnectTimer: null,
     shellExplicitClose: false,
     vt: null,
-    ansiState: { bold: false, dim: false, color: "" },
   };
 
   const els = {
+    topbar: document.getElementById("topbar"),
     connDot: document.getElementById("connDot"),
-    modeBadge: document.getElementById("modeBadge"),
-    wasmBadge: document.getElementById("wasmBadge"),
-    hudBar: document.getElementById("hudBar"),
-    hudPrincipal: document.getElementById("hudPrincipal"),
-    hudRelay: document.getElementById("hudRelay"),
     hudTtl: document.getElementById("hudTtl"),
+    permsBtn: document.getElementById("permsBtn"),
+    permsPopover: document.getElementById("permsPopover"),
     disconnectBtn: document.getElementById("disconnectBtn"),
 
     onboardView: document.getElementById("onboardView"),
     knockCard: document.getElementById("knockCard"),
+    profileSelect: document.getElementById("profileSelect"),
+    profileNameInput: document.getElementById("profileNameInput"),
+    saveProfileBtn: document.getElementById("saveProfileBtn"),
+    deleteProfileBtn: document.getElementById("deleteProfileBtn"),
+    profileStatus: document.getElementById("profileStatus"),
+
     knockForm: document.getElementById("knockForm"),
     knockNameInput: document.getElementById("knockNameInput"),
     knockTtlSelect: document.getElementById("knockTtlSelect"),
@@ -51,12 +57,7 @@
     partialGrantBanner: document.getElementById("partialGrantBanner"),
 
     shellView: document.getElementById("shellView"),
-    shellPane: document.getElementById("shellPane"),
-    shellConnBadge: document.getElementById("shellConnBadge"),
     terminalScreen: document.getElementById("terminalScreen"),
-    terminalInputBar: document.getElementById("terminalInputBar"),
-    terminalCmdInput: document.getElementById("terminalCmdInput"),
-    terminalCtrlCBtn: document.getElementById("terminalCtrlCBtn"),
   };
 
   function parseTicketPayload(rawTicket) {
@@ -66,36 +67,169 @@
       const padded =
         b64.replace(/-/g, "+").replace(/_/g, "/") +
         "===".slice((b64.length + 3) % 4);
-      const json = atob(padded);
-      return JSON.parse(json);
+      return JSON.parse(atob(padded));
     } catch (_) {
       return null;
     }
   }
 
-  function formatSpiffe(idObj) {
-    if (!idObj) return "guest";
-    if (typeof idObj === "string") return idObj;
-    const p = idObj.principal || {};
-    if (p.kind === "guest")
-      return `spiffe://${idObj.trust_domain}/guest/${p.guest_id}`;
-    if (p.kind === "human")
-      return `spiffe://${idObj.trust_domain}/human/${p.user}`;
-    return `spiffe://${idObj.trust_domain}/workload`;
+  function formatCompactTtl(ms) {
+    const secs = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+    return `${m}:${String(s).padStart(2, "0")}`;
   }
 
-  function formatDuration(ms) {
-    const secs = Math.max(0, Math.floor(ms / 1000));
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return `${m}m ${String(s).padStart(2, "0")}s`;
+  // ---- Browser-local Profiles (localStorage) ----
+
+  function loadProfiles() {
+    try {
+      const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
+    } catch (_) {
+      return {};
+    }
   }
+
+  function saveProfiles(map) {
+    try {
+      localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  function flashProfileStatus(text) {
+    els.profileStatus.textContent = text;
+    els.profileStatus.hidden = false;
+    clearTimeout(flashProfileStatus._t);
+    flashProfileStatus._t = setTimeout(() => {
+      els.profileStatus.hidden = true;
+    }, 2200);
+  }
+
+  function getSelectedPermissions() {
+    return Array.from(
+      els.permCheckboxes.querySelectorAll('input[type="checkbox"]:checked'),
+    ).map((cb) => cb.value);
+  }
+
+  function setSelectedPermissions(perms) {
+    const allowed = new Set(Array.isArray(perms) ? perms : []);
+    for (const cb of els.permCheckboxes.querySelectorAll(
+      'input[type="checkbox"]',
+    )) {
+      cb.checked = allowed.has(cb.value);
+    }
+  }
+
+  function readFormIntoProfile() {
+    return {
+      name: els.knockNameInput.value,
+      ttl: els.knockTtlSelect.value,
+      reason: els.knockReasonInput.value,
+      sessions: els.knockSessionsInput.value,
+      doorbell: els.knockDoorbellInput.value,
+      permissions: getSelectedPermissions(),
+    };
+  }
+
+  function applyProfileToForm(profile) {
+    if (!profile || typeof profile !== "object") return;
+    if (typeof profile.name === "string") els.knockNameInput.value = profile.name;
+    if (typeof profile.ttl === "string") els.knockTtlSelect.value = profile.ttl;
+    if (typeof profile.reason === "string")
+      els.knockReasonInput.value = profile.reason;
+    if (typeof profile.sessions === "string")
+      els.knockSessionsInput.value = profile.sessions;
+    if (typeof profile.doorbell === "string")
+      els.knockDoorbellInput.value = profile.doorbell;
+    if (Array.isArray(profile.permissions)) {
+      setSelectedPermissions(profile.permissions);
+    }
+  }
+
+  function renderProfileOptions(selectedName = "") {
+    const profiles = loadProfiles();
+    const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b));
+    els.profileSelect.innerHTML = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent =
+      names.length > 0 ? "Saved profiles…" : "No saved profiles";
+    els.profileSelect.appendChild(placeholder);
+
+    for (const name of names) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      if (name === selectedName) opt.selected = true;
+      els.profileSelect.appendChild(opt);
+    }
+    els.deleteProfileBtn.disabled = !selectedName || !profiles[selectedName];
+  }
+
+  els.profileSelect.addEventListener("change", () => {
+    const name = els.profileSelect.value;
+    const profiles = loadProfiles();
+    els.deleteProfileBtn.disabled = !name || !profiles[name];
+    if (!name || !profiles[name]) return;
+    els.profileNameInput.value = name;
+    applyProfileToForm(profiles[name]);
+    try {
+      localStorage.setItem(LAST_PROFILE_KEY, name);
+    } catch (_) {}
+    flashProfileStatus(`Loaded profile "${name}"`);
+  });
+
+  els.saveProfileBtn.addEventListener("click", () => {
+    const profileName =
+      els.profileNameInput.value.trim() ||
+      els.profileSelect.value.trim() ||
+      els.knockNameInput.value.trim();
+    if (!profileName) {
+      flashProfileStatus("Enter a profile name first.");
+      els.profileNameInput.focus();
+      return;
+    }
+    const profiles = loadProfiles();
+    profiles[profileName] = readFormIntoProfile();
+    saveProfiles(profiles);
+    els.profileNameInput.value = profileName;
+    renderProfileOptions(profileName);
+    try {
+      localStorage.setItem(LAST_PROFILE_KEY, profileName);
+    } catch (_) {}
+    flashProfileStatus(`Saved profile "${profileName}"`);
+  });
+
+  els.deleteProfileBtn.addEventListener("click", () => {
+    const name = els.profileSelect.value;
+    if (!name) return;
+    const profiles = loadProfiles();
+    delete profiles[name];
+    saveProfiles(profiles);
+    if (els.profileNameInput.value.trim() === name) {
+      els.profileNameInput.value = "";
+    }
+    try {
+      if (localStorage.getItem(LAST_PROFILE_KEY) === name) {
+        localStorage.removeItem(LAST_PROFILE_KEY);
+      }
+    } catch (_) {}
+    renderProfileOptions("");
+    flashProfileStatus(`Deleted profile "${name}"`);
+  });
+
+  // ---- WASM Blind Relay ----
 
   async function initWasm() {
-    if (typeof Go === "undefined") {
-      els.wasmBadge.textContent = "WASM fallback (JS)";
-      return null;
-    }
+    if (typeof Go === "undefined") return null;
     try {
       const go = new Go();
       const readyPromise = new Promise((resolve) => {
@@ -126,11 +260,8 @@
         ),
       ]);
       state.wasmApi = api;
-      els.wasmBadge.textContent = `WASM ${api.version}`;
-      els.wasmBadge.className = "pill pill-green";
       return api;
     } catch (_) {
-      els.wasmBadge.textContent = "WASM fallback";
       return null;
     }
   }
@@ -153,53 +284,103 @@
       typeof state.wasmApi.connectBlindRelay === "function"
     ) {
       state.relayHandle = state.wasmApi.connectBlindRelay(wsUrl, maxBytes, {
-        onStatus: (st) => {
-          els.hudRelay.textContent = `relay: ${st}`;
-          if (st === "connected") els.connDot.className = "brand-dot live";
-          else if (st === "error") els.connDot.className = "brand-dot err";
-        },
+        onStatus: () => {},
         onMetrics: () => {},
         onFrame: () => {},
       });
     } else {
       const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
-      ws.addEventListener("open", () => {
-        els.hudRelay.textContent = "relay: connected";
-        els.connDot.className = "brand-dot live";
-      });
-      ws.addEventListener("close", (ev) => {
-        els.hudRelay.textContent = `relay: closed (${ev.code})`;
-      });
       state.relayHandle = { close: () => ws.close(1000, "tab closed") };
     }
   }
 
   function startTtlCountdown(expiresAtMs) {
     if (state.ttlTimer) clearInterval(state.ttlTimer);
-    if (!expiresAtMs) return;
+    if (!expiresAtMs) {
+      els.hudTtl.textContent = "";
+      return;
+    }
     const update = () => {
       const rem = expiresAtMs - Date.now();
       if (rem <= 0) {
-        els.hudTtl.textContent = "expired";
+        els.hudTtl.textContent = "0:00";
         disconnectSession("Ephemeral shell grant expired.");
         return;
       }
-      els.hudTtl.textContent = `TTL ${formatDuration(rem)}`;
+      els.hudTtl.textContent = formatCompactTtl(rem);
     };
     update();
     state.ttlTimer = setInterval(update, 1000);
   }
 
+  // ---- Permissions Popover ----
+
+  function renderPermissionsPopover() {
+    const perms = state.knock?.grantedPermissions || [];
+    const scope = state.knock?.grantedSessionIds;
+    els.permsPopover.innerHTML = "";
+
+    const title = document.createElement("div");
+    title.className = "perms-popover-title";
+    title.textContent = `Granted Permissions (${perms.length})`;
+    els.permsPopover.appendChild(title);
+
+    if (perms.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted small";
+      empty.textContent = "None";
+      els.permsPopover.appendChild(empty);
+    } else {
+      const list = document.createElement("ul");
+      list.className = "perms-popover-list";
+      for (const perm of perms) {
+        const li = document.createElement("li");
+        const code = document.createElement("code");
+        code.textContent = perm;
+        li.appendChild(code);
+        list.appendChild(li);
+      }
+      els.permsPopover.appendChild(list);
+    }
+
+    const scopeEl = document.createElement("div");
+    scopeEl.className = "perms-popover-meta muted small";
+    scopeEl.textContent =
+      Array.isArray(scope) && scope.length > 0
+        ? `Scope: ${scope.join(", ")}`
+        : "Scope: all approver sessions";
+    els.permsPopover.appendChild(scopeEl);
+  }
+
+  els.permsBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const nextHidden = !els.permsPopover.hidden;
+    if (!nextHidden) renderPermissionsPopover();
+    els.permsPopover.hidden = nextHidden;
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (
+      !els.permsPopover.hidden &&
+      !els.permsPopover.contains(ev.target) &&
+      ev.target !== els.permsBtn
+    ) {
+      els.permsPopover.hidden = true;
+    }
+  });
+
+  // ---- Interactive VT100 Shell ----
+
   function estimateTerminalDims() {
     const rect = els.terminalScreen.getBoundingClientRect();
     const cols = Math.max(
       40,
-      Math.min(240, Math.floor((rect.width - 24) / 7.6) || 100),
+      Math.min(240, Math.floor((rect.width - 20) / 7.6) || 100),
     );
     const rows = Math.max(
       12,
-      Math.min(80, Math.floor((rect.height - 20) / 18) || 30),
+      Math.min(90, Math.floor((rect.height - 16) / 18) || 30),
     );
     return { cols, rows };
   }
@@ -270,17 +451,17 @@
       `&grant_token=${encodeURIComponent(grantToken)}` +
       `&cols=${cols}&rows=${rows}`;
 
-    els.shellConnBadge.className = "pill pill-live";
-    els.shellConnBadge.textContent = "connecting…";
+    els.connDot.className = "brand-dot";
+    els.connDot.title = "Connecting…";
 
     const ws = new WebSocket(url);
     state.shellWs = ws;
 
     ws.addEventListener("open", () => {
-      els.shellConnBadge.className = "pill pill-green";
-      els.shellConnBadge.textContent = "shell live";
       els.connDot.className = "brand-dot live";
+      els.connDot.title = "Shell live";
       sendShellResize();
+      els.terminalScreen.focus();
     });
 
     ws.addEventListener("message", (ev) => {
@@ -293,17 +474,17 @@
       if (state.shellWs !== ws) return;
       state.shellWs = null;
       if (state.shellExplicitClose || !state.knock || !state.knock.grantToken) {
-        els.shellConnBadge.className = "pill pill-muted";
-        els.shellConnBadge.textContent = "closed";
+        els.connDot.className = "brand-dot err";
+        els.connDot.title = "Closed";
         return;
       }
       if (state.knock.expiresAtMs && Date.now() >= state.knock.expiresAtMs) {
-        els.shellConnBadge.className = "pill pill-danger";
-        els.shellConnBadge.textContent = "expired";
+        els.connDot.className = "brand-dot err";
+        els.connDot.title = "Expired";
         return;
       }
-      els.shellConnBadge.className = "pill pill-amber";
-      els.shellConnBadge.textContent = `reconnecting (${graceSecs || 30}s grace)…`;
+      els.connDot.className = "brand-dot";
+      els.connDot.title = `Reconnecting (${graceSecs || 30}s grace)…`;
       state.shellReconnectTimer = setTimeout(() => {
         if (
           state.knock &&
@@ -352,21 +533,12 @@
       grantedPermissions: Array.isArray(reqView.granted_permissions)
         ? reqView.granted_permissions
         : [],
+      grantedSessionIds: Array.isArray(reqView.granted_session_ids)
+        ? reqView.granted_session_ids
+        : null,
       expiresAtMs: reqView.grant_expires_at_ms || 0,
       graceSecs: reqView.reconnect_grace_secs || 30,
     };
-
-    const hasControl = (reqView.granted_permissions || []).some((p) =>
-      [
-        "session:steer",
-        "session:attach_pty",
-        "session:create",
-        "session:migrate",
-        "session:terminate",
-      ].includes(p),
-    );
-    els.modeBadge.textContent = hasControl ? "VIEW + CONTROL" : "READ-ONLY";
-    els.modeBadge.className = hasControl ? "pill pill-amber" : "pill";
 
     if (reqView.partial_grant_warning) {
       els.partialGrantBanner.hidden = false;
@@ -378,30 +550,23 @@
     els.waitingCard.hidden = true;
     els.knockCard.hidden = false;
     els.onboardView.hidden = true;
+    els.topbar.hidden = false;
+    els.permsPopover.hidden = true;
     els.shellView.hidden = false;
-    els.hudBar.hidden = false;
     els.terminalScreen.innerHTML = "";
     state.vt = null;
-    state.ansiState = { bold: false, dim: false, color: "" };
 
     let expiresAtMs = reqView.grant_expires_at_ms || 0;
     if (relayTicket) {
       state.ticket = relayTicket;
       state.ticketInfo = parseTicketPayload(relayTicket);
-      if (state.ticketInfo) {
-        els.hudPrincipal.textContent = formatSpiffe(
-          state.ticketInfo.guest_spiffe_id,
-        );
-        if (!expiresAtMs && state.ticketInfo.expires_at_ms) {
-          expiresAtMs = state.ticketInfo.expires_at_ms;
-        }
+      if (!expiresAtMs && state.ticketInfo?.expires_at_ms) {
+        expiresAtMs = state.ticketInfo.expires_at_ms;
       }
       connectBlindRelay();
-    } else {
-      els.hudPrincipal.textContent =
-        reqView.grant_spiffe_id || reqView.request_id;
     }
 
+    renderPermissionsPopover();
     startTtlCountdown(expiresAtMs);
     connectTabShell(
       reqView.request_id,
@@ -437,29 +602,19 @@
     state.vt = null;
 
     els.shellView.hidden = true;
-    els.hudBar.hidden = true;
+    els.topbar.hidden = true;
+    els.permsPopover.hidden = true;
     els.partialGrantBanner.hidden = true;
     els.waitingCard.hidden = true;
     els.knockCard.hidden = false;
     els.onboardView.hidden = false;
     els.connDot.className = "brand-dot";
-    els.modeBadge.textContent = "READ-ONLY";
-    els.modeBadge.className = "pill";
     if (reasonText) showKnockError(reasonText);
   }
 
   function showKnockError(msg) {
     els.knockError.hidden = false;
     els.knockError.textContent = msg;
-  }
-
-  function setSelectedPermissions(perms) {
-    const allowed = new Set(perms);
-    for (const cb of els.permCheckboxes.querySelectorAll(
-      'input[type="checkbox"]',
-    )) {
-      cb.checked = allowed.has(cb.value);
-    }
   }
 
   els.presetReadOnlyBtn.addEventListener("click", () => {
@@ -500,9 +655,7 @@
           .map((s) => s.trim())
           .filter(Boolean)
       : null;
-    const requested_permissions = Array.from(
-      els.permCheckboxes.querySelectorAll('input[type="checkbox"]:checked'),
-    ).map((cb) => cb.value);
+    const requested_permissions = getSelectedPermissions();
     const doorbell_code = els.knockDoorbellInput.value.trim() || undefined;
 
     els.knockSubmitBtn.disabled = true;
@@ -598,8 +751,14 @@
     disconnectSession("Disconnected and wiped ephemeral tab state."),
   );
 
-  els.terminalScreen.addEventListener("keydown", (ev) => {
+  function handleTerminalKeydown(ev) {
+    if (els.shellView.hidden) return;
     if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    if (ev.key === "Escape" && !els.permsPopover.hidden) {
+      els.permsPopover.hidden = true;
+      els.terminalScreen.focus();
+      return;
+    }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "v") return;
     if (
       (ev.ctrlKey || ev.metaKey) &&
@@ -636,9 +795,17 @@
     } else if (ev.key.length === 1) {
       sendShellInput(ev.key);
     }
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (els.shellView.hidden) return;
+    const tag = ev.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    handleTerminalKeydown(ev);
   });
 
-  els.terminalScreen.addEventListener("paste", (ev) => {
+  document.addEventListener("paste", (ev) => {
+    if (els.shellView.hidden) return;
     if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
     const text = (ev.clipboardData || window.clipboardData).getData("text");
     if (text) {
@@ -647,30 +814,11 @@
     }
   });
 
-  els.terminalInputBar.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const cmd = els.terminalCmdInput.value;
-    els.terminalCmdInput.value = "";
-    sendShellInput(`${cmd}\r`);
-  });
-
-  els.terminalCtrlCBtn.addEventListener("click", () => sendShellInput("\x03"));
-
-  for (const btn of document.querySelectorAll("[data-shell-cmd]")) {
-    btn.addEventListener("click", () => {
-      const cmd = btn.getAttribute("data-shell-cmd");
-      if (cmd === "clear") {
-        if (state.vt) {
-          state.vt.reset();
-        } else {
-          els.terminalScreen.innerHTML = "";
-        }
-        state.ansiState = { bold: false, dim: false, color: "" };
-      }
-      if (cmd) sendShellInput(`${cmd}\r`);
+  els.shellView.addEventListener("click", () => {
+    if (!window.getSelection().toString()) {
       els.terminalScreen.focus();
-    });
-  }
+    }
+  });
 
   window.addEventListener("resize", () => sendShellResize());
 
@@ -692,6 +840,20 @@
 
   async function boot() {
     await initWasm();
+
+    // Restore saved browser-local profiles and auto-load last used profile.
+    let lastProfile = "";
+    try {
+      lastProfile = localStorage.getItem(LAST_PROFILE_KEY) || "";
+    } catch (_) {}
+    const profiles = loadProfiles();
+    if (lastProfile && profiles[lastProfile]) {
+      renderProfileOptions(lastProfile);
+      els.profileNameInput.value = lastProfile;
+      applyProfileToForm(profiles[lastProfile]);
+    } else {
+      renderProfileOptions("");
+    }
 
     try {
       const cfgResp = await fetch("/v1/tabnet/knock/config");

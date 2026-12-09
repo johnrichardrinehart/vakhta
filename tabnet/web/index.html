@@ -3,48 +3,56 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>vakhta tabnet — Ephemeral Sandbox Shell</title>
+    <title>vakhta tabnet</title>
     <link rel="stylesheet" href="/tabnet/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot" id="connDot"></span>
-        <strong>vakhta tabnet</strong>
-        <span class="pill" id="modeBadge">READ-ONLY</span>
-        <span class="pill pill-muted" id="wasmBadge">WASM loading…</span>
+    <header class="topbar" id="topbar" hidden>
+      <div class="topbar-left">
+        <span class="brand-dot" id="connDot" title="Shell connection"></span>
+        <span class="hud-ttl" id="hudTtl" title="Remaining grant time"></span>
       </div>
-      <div class="hud" id="hudBar" hidden>
-        <span
-          class="hud-item"
-          id="hudPrincipal"
-          title="Ephemeral Guest SPIFFE ID"
-        ></span>
-        <span
-          class="hud-item"
-          id="hudRelay"
-          title="Blind WS-to-UDP relay status"
-        ></span>
-        <span
-          class="hud-item"
-          id="hudTtl"
-          title="Time remaining before ephemeral grant expires"
-        ></span>
-        <button id="disconnectBtn" class="btn btn-danger" type="button">
-          Disconnect &amp; Wipe
+      <div class="topbar-right">
+        <div class="perms-wrap">
+          <button id="permsBtn" class="btn btn-sm" type="button">
+            Permissions
+          </button>
+          <div id="permsPopover" class="perms-popover" hidden></div>
+        </div>
+        <button id="disconnectBtn" class="btn btn-sm btn-danger" type="button">
+          Disconnect
         </button>
       </div>
     </header>
 
     <main id="onboardView" class="onboard-wrap">
       <section class="card" id="knockCard">
-        <h1>Request Ephemeral Shell Access (tabnet)</h1>
-        <p class="muted">
-          Submit an access request to launch an approval-gated sandbox shell
-          with <code>omp</code> and <code>vakhta</code> on <code>PATH</code>.
-          Defaults to read-only on sessions the approver controls; an approver
-          can grant up to what their policy allows.
-        </p>
+        <h1>Request Shell Access</h1>
+
+        <div class="profiles-bar">
+          <select id="profileSelect" aria-label="Saved profiles">
+            <option value="">Saved profiles…</option>
+          </select>
+          <input
+            id="profileNameInput"
+            type="text"
+            placeholder="Profile name"
+            maxlength="60"
+            aria-label="Profile name"
+          />
+          <button id="saveProfileBtn" class="btn btn-sm" type="button">
+            Save
+          </button>
+          <button
+            id="deleteProfileBtn"
+            class="btn btn-sm btn-danger"
+            type="button"
+            disabled
+          >
+            Delete
+          </button>
+        </div>
+        <div id="profileStatus" class="muted small profile-status" hidden></div>
 
         <form id="knockForm" class="form">
           <div class="row-2">
@@ -69,7 +77,7 @@
           </div>
 
           <label>
-            Reason / Context (shown to approver)
+            Reason / Context
             <input
               id="knockReasonInput"
               placeholder="e.g. Inspect uz801-0 runs from mobile"
@@ -99,7 +107,7 @@
             <legend>Requested Privileges</legend>
             <div class="preset-row">
               <button type="button" class="btn btn-sm" id="presetReadOnlyBtn">
-                Read-Only (Default)
+                Read-Only
               </button>
               <button type="button" class="btn btn-sm" id="presetControlBtn">
                 View + Control All
@@ -189,65 +197,12 @@
     <div id="partialGrantBanner" class="warning-banner" hidden></div>
 
     <main id="shellView" class="shell-only-view" hidden>
-      <section class="shell-pane" id="shellPane">
-        <div class="shell-header">
-          <div class="viewer-title-row">
-            <h2>Sandbox Shell (<code>omp</code> + <code>vakhta</code>)</h2>
-            <span class="pill pill-live" id="shellConnBadge">connecting…</span>
-          </div>
-          <div class="shell-quick-cmds">
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              data-shell-cmd="omp"
-              title="Launch omp with /vakhta extension"
-            >
-              omp
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              data-shell-cmd="vakhta sessions"
-            >
-              sessions
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              data-shell-cmd="vakhta runners"
-            >
-              runners
-            </button>
-            <button type="button" class="btn btn-sm" data-shell-cmd="clear">
-              clear
-            </button>
-          </div>
-        </div>
-        <div
-          id="terminalScreen"
-          class="terminal-screen"
-          tabindex="0"
-          aria-label="Interactive vakhta sandbox shell"
-        ></div>
-        <form id="terminalInputBar" class="terminal-input-bar">
-          <input
-            id="terminalCmdInput"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="Type command (or click terminal above for raw keystrokes, Ctrl-C, etc.)…"
-          />
-          <button type="submit" class="btn btn-sm btn-primary">Send</button>
-          <button
-            type="button"
-            id="terminalCtrlCBtn"
-            class="btn btn-sm btn-danger"
-            title="Send Ctrl-C (SIGINT)"
-          >
-            ^C
-          </button>
-        </form>
-      </section>
+      <div
+        id="terminalScreen"
+        class="terminal-screen"
+        tabindex="0"
+        aria-label="Interactive vakhta sandbox shell"
+      ></div>
     </main>
 
     <script src="/tabnet/wasm_exec.js"></script>
