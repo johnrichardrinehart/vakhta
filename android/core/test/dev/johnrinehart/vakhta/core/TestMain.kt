@@ -19,6 +19,7 @@ import kotlin.test.assertTrue
 fun main() {
     testMiniJson()
     testProtocolModelsAndUrls()
+    testHardwareDeviceProtocol()
     testProfilesRoundtrip()
     testSseParser()
     testUdpRelayFrame()
@@ -151,6 +152,75 @@ private fun makeFakeTicket(): String {
             .withoutPadding()
             .encodeToString(json.toByteArray(StandardCharsets.UTF_8))
     return "$b64.deadbeef"
+}
+
+private fun testHardwareDeviceProtocol() {
+    val sampleDer = byteArrayOf(0x30, 0x59, 0x30, 0x13, 0x06, 0x07)
+    val pem = DeviceKeyFormat.spkiDerToPem(sampleDer)
+    assertTrue(pem.startsWith("-----BEGIN PUBLIC KEY-----\n"))
+    assertTrue(pem.endsWith("-----END PUBLIC KEY-----\n"))
+    val fp = DeviceKeyFormat.spkiFingerprint(sampleDer)
+    assertTrue(fp.startsWith("sha256:"))
+    assertEquals(7 + 64, fp.length)
+
+    assertEquals(
+        "https://vakhta.johnrinehart.dev/v1/tabnet/device/challenge",
+        TabnetUrls.deviceChallengeUrl("https://vakhta.johnrinehart.dev/"),
+    )
+    assertEquals(
+        "https://vakhta.johnrinehart.dev/v1/tabnet/device/exchange",
+        TabnetUrls.deviceExchangeUrl("vakhta.johnrinehart.dev"),
+    )
+
+    val knock =
+        KnockRequest(
+            requesterName = "Pixel 9",
+            reason = "enroll",
+            requestedTtlSecs = 900,
+            requestedSessionIds = null,
+            requestedPermissions = TabnetPermissions.PRESET_READ_ONLY,
+            deviceEnrollment =
+                DeviceEnrollmentPayload(
+                    label = "Pixel 9 (StrongBox)",
+                    keyKind = "android_strongbox",
+                    publicKeyPem = pem,
+                    attestation = linkedMapOf("hardware_backed" to true),
+                ),
+        )
+    val knockObj = MiniJson.parseObject(knock.toJson())
+    val enrollObj = knockObj.obj("device_enrollment")
+    assertNotNull(enrollObj)
+    assertEquals("android_strongbox", enrollObj.str("key_kind"))
+    assertEquals("ecdsa_p256_sha256", enrollObj.str("algorithm"))
+
+    val challenge =
+        DeviceChallengeResponse.fromJson(
+            """{"challenge_id":"chl-1","device_id":"dev-android_strongbox-abc","algorithm":"ecdsa_p256_sha256","nonce":"n123","signing_payload":"vakhta-device-auth-v1\nchl-1\ndev-android_strongbox-abc\nn123\n999","expires_at_ms":999}"""
+        )
+    assertEquals("chl-1", challenge.challengeId)
+    assertEquals("dev-android_strongbox-abc", challenge.deviceId)
+
+    val exReq =
+        DeviceExchangeRequest(
+            challengeId = challenge.challengeId,
+            deviceId = challenge.deviceId,
+            signatureB64 = "MEUCIQ==",
+            requestedTtlSecs = 900,
+            requestedSessionIds = listOf("amber-beacon"),
+            requestedPermissions = TabnetPermissions.PRESET_CONTROL_ALL,
+            reason = "StrongBox auth",
+        )
+    val exReqObj = MiniJson.parseObject(exReq.toJson())
+    assertEquals("MEUCIQ==", exReqObj.str("signature_b64"))
+
+    val exResp =
+        DeviceExchangeResponse.fromJson(
+            """{"device_id":"dev-android_strongbox-abc","key_kind":"android_strongbox","grant_token":"gtok-99","relay_ticket":"tkt-1","request":{"request_id":"tab-000009","status":"approved","sas_code":"ABCD-EF","expires_at_ms":1000,"grant_expires_at_ms":2000,"granted_permissions":["session:list"],"reconnect_grace_secs":30}}"""
+        )
+    assertEquals("gtok-99", exResp.grantToken)
+    assertEquals("tkt-1", exResp.relayTicket)
+    assertEquals("tab-000009", exResp.request.requestId)
+    assertEquals("approved", exResp.request.status)
 }
 
 private fun testProfilesRoundtrip() {

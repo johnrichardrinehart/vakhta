@@ -1,5 +1,8 @@
 package dev.johnrinehart.vakhta
 
+import dev.johnrinehart.vakhta.core.DeviceChallengeResponse
+import dev.johnrinehart.vakhta.core.DeviceExchangeRequest
+import dev.johnrinehart.vakhta.core.DeviceExchangeResponse
 import dev.johnrinehart.vakhta.core.KnockConfig
 import dev.johnrinehart.vakhta.core.KnockRequest
 import dev.johnrinehart.vakhta.core.KnockSubmitResponse
@@ -53,6 +56,47 @@ object TabnetClient {
                 throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
             }
             return KnockSubmitResponse.fromJson(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun requestDeviceChallenge(serverUrl: String, fingerprint: String): DeviceChallengeResponse {
+        val conn = openConnection(TabnetUrls.deviceChallengeUrl(serverUrl), "POST")
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        try {
+            val payload =
+                MiniJson.stringify(linkedMapOf("public_key_fingerprint" to fingerprint))
+                    .toByteArray(StandardCharsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val status = conn.responseCode
+            val body = readBody(conn, status)
+            if (status !in 200..299) {
+                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
+            }
+            return DeviceChallengeResponse.fromJson(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun exchangeDeviceChallenge(
+        serverUrl: String,
+        request: DeviceExchangeRequest,
+    ): DeviceExchangeResponse {
+        val conn = openConnection(TabnetUrls.deviceExchangeUrl(serverUrl), "POST")
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        try {
+            val payload = request.toJson().toByteArray(StandardCharsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val status = conn.responseCode
+            val body = readBody(conn, status)
+            if (status !in 200..299) {
+                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
+            }
+            return DeviceExchangeResponse.fromJson(body)
         } finally {
             conn.disconnect()
         }

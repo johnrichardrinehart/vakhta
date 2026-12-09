@@ -4,6 +4,7 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Base64
 
 data class PermissionSpec(
@@ -80,6 +81,145 @@ data class KnockConfig(
     }
 }
 
+object DeviceKeyFormat {
+    fun spkiDerToPem(der: ByteArray): String {
+        val b64 = Base64.getEncoder().encodeToString(der)
+        val sb = StringBuilder()
+        sb.append("-----BEGIN PUBLIC KEY-----\n")
+        var idx = 0
+        while (idx < b64.length) {
+            val end = (idx + 64).coerceAtMost(b64.length)
+            sb.append(b64, idx, end).append('\n')
+            idx = end
+        }
+        sb.append("-----END PUBLIC KEY-----\n")
+        return sb.toString()
+    }
+
+    fun certDerToPem(der: ByteArray): String {
+        val b64 = Base64.getEncoder().encodeToString(der)
+        val sb = StringBuilder()
+        sb.append("-----BEGIN CERTIFICATE-----\n")
+        var idx = 0
+        while (idx < b64.length) {
+            val end = (idx + 64).coerceAtMost(b64.length)
+            sb.append(b64, idx, end).append('\n')
+            idx = end
+        }
+        sb.append("-----END CERTIFICATE-----\n")
+        return sb.toString()
+    }
+
+    fun spkiFingerprint(der: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(der)
+        val hex = StringBuilder(7 + digest.size * 2)
+        hex.append("sha256:")
+        for (b in digest) {
+            hex.append("%02x".format(b.toInt() and 0xFF))
+        }
+        return hex.toString()
+    }
+}
+
+data class DeviceEnrollmentPayload(
+    val label: String,
+    val keyKind: String,
+    val algorithm: String = "ecdsa_p256_sha256",
+    val publicKeyPem: String,
+    val attestation: Map<String, Any?>? = null,
+) {
+    fun toMap(): Map<String, Any?> {
+        val map = LinkedHashMap<String, Any?>()
+        map["label"] = label
+        map["key_kind"] = keyKind
+        map["algorithm"] = algorithm
+        map["public_key_pem"] = publicKeyPem
+        if (attestation != null) {
+            map["attestation"] = attestation
+        }
+        return map
+    }
+}
+
+data class DeviceChallengeResponse(
+    val challengeId: String,
+    val deviceId: String,
+    val algorithm: String,
+    val nonce: String,
+    val signingPayload: String,
+    val expiresAtMs: Long,
+) {
+    companion object {
+        fun fromJson(raw: String): DeviceChallengeResponse {
+            val map = MiniJson.parseObject(raw)
+            return DeviceChallengeResponse(
+                challengeId =
+                    map.str("challenge_id")
+                        ?: throw MiniJson.ParseException("missing 'challenge_id'"),
+                deviceId =
+                    map.str("device_id") ?: throw MiniJson.ParseException("missing 'device_id'"),
+                algorithm = map.str("algorithm") ?: "ecdsa_p256_sha256",
+                nonce = map.str("nonce").orEmpty(),
+                signingPayload =
+                    map.str("signing_payload")
+                        ?: throw MiniJson.ParseException("missing 'signing_payload'"),
+                expiresAtMs = map.long("expires_at_ms") ?: 0L,
+            )
+        }
+    }
+}
+
+data class DeviceExchangeRequest(
+    val challengeId: String,
+    val deviceId: String,
+    val signatureB64: String,
+    val requestedTtlSecs: Long,
+    val requestedSessionIds: List<String>?,
+    val requestedPermissions: List<String>,
+    val reason: String,
+) {
+    fun toJson(): String {
+        val map = LinkedHashMap<String, Any?>()
+        map["challenge_id"] = challengeId
+        map["device_id"] = deviceId
+        map["signature_b64"] = signatureB64
+        map["requested_ttl_secs"] = requestedTtlSecs
+        map["requested_session_ids"] = requestedSessionIds
+        map["requested_permissions"] = requestedPermissions
+        if (reason.isNotBlank()) {
+            map["reason"] = reason
+        }
+        return MiniJson.stringify(map)
+    }
+}
+
+data class DeviceExchangeResponse(
+    val deviceId: String,
+    val keyKind: String,
+    val request: TabRequestView,
+    val grantToken: String,
+    val relayTicket: String?,
+) {
+    companion object {
+        fun fromJson(raw: String): DeviceExchangeResponse {
+            val map = MiniJson.parseObject(raw)
+            val reqMap =
+                map.obj("request")
+                    ?: throw MiniJson.ParseException("missing 'request' in device exchange")
+            val grantToken =
+                map.str("grant_token")
+                    ?: throw MiniJson.ParseException("missing 'grant_token' in device exchange")
+            return DeviceExchangeResponse(
+                deviceId = map.str("device_id").orEmpty(),
+                keyKind = map.str("key_kind").orEmpty(),
+                request = TabRequestView.fromMap(reqMap),
+                grantToken = grantToken,
+                relayTicket = map.str("relay_ticket"),
+            )
+        }
+    }
+}
+
 data class KnockRequest(
     val requesterName: String,
     val reason: String,
@@ -87,6 +227,7 @@ data class KnockRequest(
     val requestedSessionIds: List<String>?,
     val requestedPermissions: List<String>,
     val doorbellCode: String? = null,
+    val deviceEnrollment: DeviceEnrollmentPayload? = null,
 ) {
     fun toJson(): String {
         val map = LinkedHashMap<String, Any?>()
@@ -97,6 +238,9 @@ data class KnockRequest(
         map["requested_permissions"] = requestedPermissions
         if (!doorbellCode.isNullOrBlank()) {
             map["doorbell_code"] = doorbellCode.trim()
+        }
+        if (deviceEnrollment != null) {
+            map["device_enrollment"] = deviceEnrollment.toMap()
         }
         return MiniJson.stringify(map)
     }
@@ -314,6 +458,12 @@ object TabnetUrls {
     fun knockConfigUrl(base: String): String = "${normalizeBaseUrl(base)}/v1/tabnet/knock/config"
 
     fun knockSubmitUrl(base: String): String = "${normalizeBaseUrl(base)}/v1/tabnet/knock"
+
+    fun deviceChallengeUrl(base: String): String =
+        "${normalizeBaseUrl(base)}/v1/tabnet/device/challenge"
+
+    fun deviceExchangeUrl(base: String): String =
+        "${normalizeBaseUrl(base)}/v1/tabnet/device/exchange"
 
     fun knockEventsUrl(base: String, requestId: String, claimSecret: String): String =
         "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/events?claim_secret=${enc(claimSecret)}"

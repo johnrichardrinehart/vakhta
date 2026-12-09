@@ -69,8 +69,12 @@ class MainActivity : Activity(), SessionController.Listener {
     private lateinit var doorbellWrap: LinearLayout
     private lateinit var doorbellInput: EditText
     private val permCheckboxes = LinkedHashMap<String, CheckBox>()
+    private lateinit var hwStatusText: TextView
+    private lateinit var hwSignInBtn: Button
+    private lateinit var enrollDeviceCheckbox: CheckBox
     private lateinit var submitBtn: Button
     private lateinit var errorBanner: TextView
+    private var hardwareIdentity: HardwareKeyIdentity? = null
 
     // Waiting controls
     private lateinit var waitingCountdown: TextView
@@ -150,6 +154,7 @@ class MainActivity : Activity(), SessionController.Listener {
 
         restoreSavedProfiles()
         applyLaunchIntent(intent)
+        initHardwareIdentityAsync()
         controller.refreshKnockConfig(currentServerUrl())
     }
 
@@ -570,22 +575,85 @@ class MainActivity : Activity(), SessionController.Listener {
         }
         card.addView(permBox)
 
-        // Submit button
-        submitBtn =
-            Button(this).apply {
-                text = getString(R.string.request_approval)
-                isAllCaps = false
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 14f
-                setTextColor(getColor(R.color.text))
-                setBackgroundResource(R.drawable.bg_btn_primary)
-                setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
+        // Hardware-backed Keystore identity (StrongBox / TEE)
+        val hwBox =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_input)
+                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
                 layoutParams =
                     LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                         )
-                        .apply { topMargin = dp(14f) }
+                        .apply { topMargin = dp(12f) }
+            }
+        hwStatusText =
+            TextView(this).apply {
+                text = "Hardware key: initializing Android Keystore…"
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.cyan))
+                setOnClickListener {
+                    val id = hardwareIdentity ?: return@setOnClickListener
+                    copyToClipboard("vakhta hardware public key", id.publicKeyPem)
+                    Toast.makeText(
+                            this@MainActivity,
+                            "Copied ${id.securityLabel} public key PEM",
+                            Toast.LENGTH_SHORT,
+                        )
+                        .show()
+                }
+            }
+        hwBox.addView(hwStatusText, matchWrap())
+
+        enrollDeviceCheckbox =
+            CheckBox(this).apply {
+                text = getString(R.string.hw_enroll_checkbox)
+                isChecked = true
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.text))
+                setPadding(dp(4f), dp(6f), dp(4f), dp(2f))
+            }
+        hwBox.addView(enrollDeviceCheckbox, matchWrap())
+
+        hwSignInBtn =
+            Button(this).apply {
+                text = getString(R.string.hw_signin_btn)
+                isAllCaps = false
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 13.5f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn_primary)
+                setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { topMargin = dp(8f) }
+                setOnClickListener { handleHardwareSignIn() }
+            }
+        hwBox.addView(hwSignInBtn)
+        card.addView(hwBox)
+
+        // Submit button (manual SAS knock)
+        submitBtn =
+            Button(this).apply {
+                text = getString(R.string.request_approval)
+                isAllCaps = false
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 13.5f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn)
+                setPadding(dp(16f), dp(11f), dp(16f), dp(11f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { topMargin = dp(10f) }
                 setOnClickListener { handleSubmitKnock() }
             }
         card.addView(submitBtn)
@@ -823,8 +891,11 @@ class MainActivity : Activity(), SessionController.Listener {
                 knockCard.visibility = View.VISIBLE
                 waitingCard.visibility = View.GONE
                 submitBtn.isEnabled = !state.submitting
+                hwSignInBtn.isEnabled = !state.submitting
                 submitBtn.text =
                     if (state.submitting) "Submitting…" else getString(R.string.request_approval)
+                hwSignInBtn.text =
+                    if (state.submitting) "Authenticating…" else getString(R.string.hw_signin_btn)
                 if (!state.errorMessage.isNullOrBlank()) {
                     errorBanner.visibility = View.VISIBLE
                     errorBanner.text = state.errorMessage
@@ -843,7 +914,12 @@ class MainActivity : Activity(), SessionController.Listener {
                 waitingSas.text = state.sasCode
                 waitingReqDesc.text =
                     "Request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches, then authorize with:"
-                waitingApproveCmd.text = "vakhta tab-requests approve ${state.requestId}"
+                waitingApproveCmd.text =
+                    if (state.enrollDeviceRequested) {
+                        "vakhta tab-requests approve ${state.requestId} --enroll-device"
+                    } else {
+                        "vakhta tab-requests approve ${state.requestId}"
+                    }
             }
             SessionPhase.ACTIVE_SHELL -> {
                 onboardScroll.visibility = View.GONE
@@ -908,6 +984,20 @@ class MainActivity : Activity(), SessionController.Listener {
         store.setServerUrl(serverUrl)
         requestNotificationPermissionIfNeeded()
 
+        val enrollment =
+            if (enrollDeviceCheckbox.isChecked) {
+                try {
+                    val id = hardwareIdentity ?: HardwareKeyAuth.ensureIdentity().also {
+                        hardwareIdentity = it
+                    }
+                    id.toEnrollmentPayload(requesterName)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+
         controller.submitKnock(
             serverUrl = serverUrl,
             request =
@@ -918,8 +1008,54 @@ class MainActivity : Activity(), SessionController.Listener {
                     requestedSessionIds = sessions,
                     requestedPermissions = selectedPerms,
                     doorbellCode = doorbell,
+                    deviceEnrollment = enrollment,
                 ),
         )
+    }
+
+    private fun handleHardwareSignIn() {
+        val selectedPerms = getSelectedPermissions()
+        val ttlIdx =
+            ttlSpinner.selectedItemPosition.coerceIn(0, TabnetPermissions.TTL_OPTIONS.lastIndex)
+        val ttlSecs = TabnetPermissions.TTL_OPTIONS[ttlIdx].first
+        val reason = reasonInput.text.toString().trim()
+        val sessions = KnockRequest.parseSessionScope(sessionsInput.text.toString())
+        val serverUrl = currentServerUrl()
+        store.setServerUrl(serverUrl)
+        requestNotificationPermissionIfNeeded()
+        controller.hardwareSignIn(
+            serverUrl = serverUrl,
+            ttlSecs = ttlSecs,
+            requestedSessionIds = sessions,
+            requestedPermissions = selectedPerms,
+            reason = reason,
+        )
+    }
+
+    private fun initHardwareIdentityAsync() {
+        Thread(
+                {
+                    try {
+                        val id = HardwareKeyAuth.ensureIdentity()
+                        val shortFp = id.fingerprint.take(23)
+                        mainHandler.post {
+                            hardwareIdentity = id
+                            hwStatusText.text =
+                                "${id.securityLabel} key ready · $shortFp… (tap to copy PEM)"
+                        }
+                    } catch (e: Throwable) {
+                        mainHandler.post {
+                            hwStatusText.text = "Hardware key unavailable: ${e.message}"
+                            hwSignInBtn.isEnabled = false
+                            enrollDeviceCheckbox.isChecked = false
+                            enrollDeviceCheckbox.isEnabled = false
+                        }
+                    }
+                },
+                "vakhta-hwkey-init",
+            )
+            .apply { isDaemon = true }
+            .start()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

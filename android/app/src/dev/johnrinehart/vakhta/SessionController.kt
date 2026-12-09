@@ -3,6 +3,7 @@ package dev.johnrinehart.vakhta
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import dev.johnrinehart.vakhta.core.DeviceExchangeRequest
 import dev.johnrinehart.vakhta.core.KnockConfig
 import dev.johnrinehart.vakhta.core.KnockRequest
 import dev.johnrinehart.vakhta.core.RelayTicketPayload
@@ -41,6 +42,7 @@ data class SessionUiState(
     val sasCode: String = "",
     val waitingExpiresAtMs: Long = 0L,
     val waitingCountdownText: String = "",
+    val enrollDeviceRequested: Boolean = false,
     // Active shell state
     val grantExpiresAtMs: Long = 0L,
     val ttlText: String = "",
@@ -131,7 +133,14 @@ class SessionController(private val appContext: Context) {
                 updateState { copy(errorMessage = "Invalid server URL: ${e.message}") }
                 return
             }
-        updateState { copy(serverUrl = norm, submitting = true, errorMessage = null) }
+        updateState {
+            copy(
+                serverUrl = norm,
+                submitting = true,
+                errorMessage = null,
+                enrollDeviceRequested = request.deviceEnrollment != null,
+            )
+        }
         io.execute {
             try {
                 val resp = TabnetClient.submitKnock(norm, request)
@@ -142,6 +151,71 @@ class SessionController(private val appContext: Context) {
                         submitting = false,
                         errorMessage =
                             "Access request failed: ${e.message ?: e.javaClass.simpleName}",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Authenticate directly using this Android device's hardware-backed Keystore key (StrongBox or
+     * TEE): request a single-use server challenge, sign it inside hardware, and exchange for an
+     * immediate approved tabnet grant without waiting for manual SAS approval.
+     */
+    fun hardwareSignIn(
+        serverUrl: String,
+        ttlSecs: Long,
+        requestedSessionIds: List<String>?,
+        requestedPermissions: List<String>,
+        reason: String,
+    ) {
+        val norm =
+            try {
+                TabnetUrls.normalizeBaseUrl(serverUrl)
+            } catch (e: Throwable) {
+                updateState { copy(errorMessage = "Invalid server URL: ${e.message}") }
+                return
+            }
+        updateState { copy(serverUrl = norm, submitting = true, errorMessage = null) }
+        io.execute {
+            try {
+                val identity = HardwareKeyAuth.ensureIdentity()
+                val challenge = TabnetClient.requestDeviceChallenge(norm, identity.fingerprint)
+                val sigB64 = HardwareKeyAuth.signChallenge(challenge.signingPayload)
+                val resp =
+                    TabnetClient.exchangeDeviceChallenge(
+                        serverUrl = norm,
+                        request =
+                            DeviceExchangeRequest(
+                                challengeId = challenge.challengeId,
+                                deviceId = challenge.deviceId,
+                                signatureB64 = sigB64,
+                                requestedTtlSecs = ttlSecs,
+                                requestedSessionIds = requestedSessionIds,
+                                requestedPermissions = requestedPermissions,
+                                reason = reason.ifBlank { "Android ${identity.securityLabel} auth" },
+                            ),
+                    )
+                mainHandler.post {
+                    activeServerUrl = norm
+                    activeClaimSecret = null
+                    updateState { copy(submitting = false) }
+                    enterApprovedSession(resp.request, resp.grantToken, resp.relayTicket)
+                }
+            } catch (e: ApiException) {
+                val msg =
+                    if (e.statusCode == 404) {
+                        "Hardware key is not enrolled yet. Submit a knock once with 'Enroll this device' checked and approve with `--enroll-device`."
+                    } else {
+                        "Hardware sign-in failed: ${e.message}"
+                    }
+                updateState { copy(submitting = false, errorMessage = msg) }
+            } catch (e: Throwable) {
+                updateState {
+                    copy(
+                        submitting = false,
+                        errorMessage =
+                            "Hardware sign-in failed: ${e.message ?: e.javaClass.simpleName}",
                     )
                 }
             }
