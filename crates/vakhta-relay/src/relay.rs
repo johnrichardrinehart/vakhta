@@ -563,14 +563,8 @@ async fn handle_connection(
             write_http_response(&mut stream, 200, "OK", "application/json", &body).await
         }
         ("GET", "/portal") | ("GET", "/") | ("GET", "/request") => {
-            write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                TABNET_PORTAL_HTML.as_bytes(),
-            )
-            .await
+            handle_tabnet_asset(&mut stream, "/tabnet/index.html", config.tabnet_dir.as_deref())
+                .await
         }
         ("GET", p) if p.starts_with("/tabnet/") => {
             handle_tabnet_asset(&mut stream, p, config.tabnet_dir.as_deref()).await
