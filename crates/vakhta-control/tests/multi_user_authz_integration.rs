@@ -1172,3 +1172,144 @@ async fn session_tags_default_sharing_tab_llm_authz_and_auto_restack() {
     assert_eq!(poll["work"]["session_id"], "sess-tab-managed");
     assert!(poll["work"]["checkpoint_cas_digest"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn memorable_session_ids_and_server_side_fuzzy_resolution_fail_on_ambiguity() {
+    let (_cp, app) = build_test_app(ControlPlaneOptions::default());
+
+    // 1. Default session creation produces memorable <noun>-<adjective>-<noun>-<number> IDs.
+    let (st, auto_created) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions",
+        ALICE,
+        &[],
+        Some(json!({ "host_id": "host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let auto_id = auto_created["session"]["session_id"]
+        .as_str()
+        .expect("auto session_id");
+    let segs: Vec<&str> = auto_id.split('-').collect();
+    assert_eq!(segs.len(), 4, "expected noun-adj-noun-num, got {auto_id}");
+    assert!(segs[3].parse::<u64>().is_ok());
+
+    // 2. Create two sessions with a shared noun ("otter") and one distinct ("falcon") for Alice,
+    //    plus a private "falcon" session owned by Bob to verify cross-user isolation.
+    for (owner, sid) in [
+        (ALICE, "otter-amber-beacon-42"),
+        (ALICE, "otter-brisk-canyon-19"),
+        (ALICE, "falcon-velvet-harbor-73"),
+        (BOB, "falcon-golden-summit-88"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/sessions",
+            owner,
+            &[],
+            Some(json!({ "session_id": sid, "host_id": "host-a" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // 3. Unambiguous fuzzy selectors resolve on GET, tags, steer, driver acquire, and DELETE.
+    let (st, view) = send_json(&app, Method::GET, "/v1/sessions/beacon-42", ALICE, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(view["session"]["session_id"], "otter-amber-beacon-42");
+
+    let (st, tagged) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions/canyon/tags",
+        ALICE,
+        &[],
+        Some(json!({ "add": ["infra"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tagged["session"]["session_id"], "otter-brisk-canyon-19");
+
+    let (st, acq) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions/fvh73/driver/acquire",
+        ALICE,
+        &[],
+        Some(json!({ "driver_id": "omp-fuzzy" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(acq["session"]["session_id"], "falcon-velvet-harbor-73");
+
+    // 4. Ambiguous selector fails cleanly with 409 Conflict listing matching IDs.
+    let (st, amb) = send_json(&app, Method::GET, "/v1/sessions/otter", ALICE, &[], None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let err_msg = amb["error"].as_str().unwrap_or("");
+    assert!(err_msg.contains("otter-amber-beacon-42"), "got: {err_msg}");
+    assert!(err_msg.contains("otter-brisk-canyon-19"), "got: {err_msg}");
+
+    // 5. Cross-user isolation: Alice searching "falcon" resolves ONLY her own falcon session
+    //    without colliding with or leaking Bob's private falcon session!
+    let (st, alice_falcon) =
+        send_json(&app, Method::GET, "/v1/sessions/falcon", ALICE, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        alice_falcon["session"]["session_id"],
+        "falcon-velvet-harbor-73"
+    );
+
+    let (st, bob_falcon) =
+        send_json(&app, Method::GET, "/v1/sessions/falcon", BOB, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bob_falcon["session"]["session_id"],
+        "falcon-golden-summit-88"
+    );
+
+    // 6. Tab approval resolves fuzzy session scope into canonical session ID.
+    let (st, knock) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tab-requests",
+        ALICE,
+        &[],
+        Some(json!({
+            "requester_name": "Phone",
+            "reason": "fuzzy scope",
+            "requested_session_ids": ["amber-beacon"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let req_id = knock["request"]["request_id"].as_str().expect("req_id");
+    let (st, approved) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/tab-requests/{req_id}/approve"),
+        ALICE,
+        &[],
+        Some(json!({ "approver_spiffe_id": ALICE })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        approved["request"]["granted_session_ids"],
+        json!(["otter-amber-beacon-42"])
+    );
+
+    // 7. DELETE via fuzzy selector returns canonical deleted session_id.
+    let (st, del) = send_json(
+        &app,
+        Method::DELETE,
+        "/v1/sessions/canyon-19",
+        ALICE,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["session_id"], "otter-brisk-canyon-19");
+}

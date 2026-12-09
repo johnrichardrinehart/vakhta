@@ -39,9 +39,10 @@ use vakhta_core::memory::{
 use vakhta_core::now_ms;
 use vakhta_core::pubsub::{validate_topic_name, PubSubError, TopicMessage, TopicSubscription};
 use vakhta_core::session::{
-    extract_blob_sha256_digests, normalize_session_tag, DeltaKind, DriverLease, Epoch, HostId,
-    SemanticDelta, SessionError, SessionId, SessionState, SessionStatus, SessionStreamChunk,
-    SteeringIntent, SteeringReceipt, StreamChunkKind, ToolLocality,
+    extract_blob_sha256_digests, generate_memorable_session_id, normalize_session_tag,
+    resolve_session_id_fuzzy, DeltaKind, DriverLease, Epoch, HostId, SemanticDelta, SessionError,
+    SessionId, SessionLookupError, SessionState, SessionStatus, SessionStreamChunk, SteeringIntent,
+    SteeringReceipt, StreamChunkKind, ToolLocality,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
@@ -438,6 +439,107 @@ impl ControlPlane {
     ) -> Result<AuthzPrincipal, ApiError> {
         let identity = resolve_caller_spiffe(peer, headers, self.mtls_enforced)?;
         Ok(AuthzPrincipal::from_spiffe(identity.as_ref()))
+    }
+
+    /// Generate a collision-free memorable `<noun>-<adjective>-<noun>-<number>` session ID.
+    fn generate_unique_session_id(
+        &self,
+        existing: &BTreeMap<SessionId, SessionState>,
+        ts: u64,
+    ) -> SessionId {
+        for attempt in 0..64u64 {
+            let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let salt = ts
+                .wrapping_mul(0x517C_C1B7_2722_0A95)
+                .wrapping_add(seq)
+                .wrapping_add(attempt.wrapping_mul(31));
+            let candidate = generate_memorable_session_id(salt);
+            if !existing.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        SessionId::new(format!("sess-{ts:x}-{seq:x}"))
+    }
+
+    /// Resolve a user-supplied exact or fuzzy session selector against sessions visible to `principal`.
+    ///
+    /// Exact matches return immediately so downstream authorization produces `403` rather than `404`
+    /// for unauthorized exact IDs. Fuzzy matching searches only sessions the caller can list/view
+    /// and fails with `409 Conflict` when ambiguous.
+    fn resolve_session_id(
+        &self,
+        principal: &AuthzPrincipal,
+        raw_id: &str,
+    ) -> Result<SessionId, ApiError> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "session_id cannot be empty",
+            ));
+        }
+        let guard = self.inner.read().expect("lock poisoned");
+        let exact = SessionId::new(trimmed);
+        if guard.sessions.contains_key(&exact) {
+            return Ok(exact);
+        }
+        let visible: Vec<String> = guard
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                if principal.kind == "session" {
+                    return true;
+                }
+                let res = self.session_authz_resource(session);
+                self.is_authorized(principal, VakhtaAction::SessionList, res.clone())
+                    || self.is_authorized(principal, VakhtaAction::SessionReadMetadata, res)
+            })
+            .map(|(sid, _)| sid.as_str().to_string())
+            .collect();
+        drop(guard);
+
+        resolve_session_id_fuzzy(trimmed, visible.iter().map(String::as_str)).map_err(|err| {
+            match err {
+                SessionLookupError::Ambiguous { .. } => {
+                    ApiError::new(StatusCode::CONFLICT, err.to_string())
+                }
+                SessionLookupError::NotFound { .. } => {
+                    ApiError::new(StatusCode::NOT_FOUND, err.to_string())
+                }
+            }
+        })
+    }
+
+    /// Resolve an exact or fuzzy session selector without principal scoping (for internal/runner endpoints).
+    fn resolve_session_id_any(&self, raw_id: &str) -> Result<SessionId, ApiError> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "session_id cannot be empty",
+            ));
+        }
+        let guard = self.inner.read().expect("lock poisoned");
+        let exact = SessionId::new(trimmed);
+        if guard.sessions.contains_key(&exact) {
+            return Ok(exact);
+        }
+        let all: Vec<String> = guard
+            .sessions
+            .keys()
+            .map(|sid| sid.as_str().to_string())
+            .collect();
+        drop(guard);
+
+        resolve_session_id_fuzzy(trimmed, all.iter().map(String::as_str)).map_err(|err| match err {
+            SessionLookupError::Ambiguous { .. } => {
+                ApiError::new(StatusCode::CONFLICT, err.to_string())
+            }
+            SessionLookupError::NotFound { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, err.to_string())
+            }
+        })
     }
 
     fn session_authz_resource(&self, session: &SessionState) -> AuthzResource {
@@ -1487,18 +1589,12 @@ async fn create_session(
         AuthzResource::Global,
     )?;
     let ts = now_ms();
-    let sid = match req
+    let explicit_sid = req
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        Some(explicit) => SessionId::new(explicit),
-        None => {
-            let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-            SessionId::new(format!("sess-{ts:x}-{seq:x}"))
-        }
-    };
+        .map(SessionId::new);
     let explicit_host = req
         .host_id
         .as_deref()
@@ -1565,8 +1661,12 @@ async fn create_session(
         principal.spiffe_id.clone()
     };
 
-    let (mut view, llm_candidate, initial_steer) = {
+    let (mut view, llm_candidate, initial_steer, sid) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
+        let sid = match explicit_sid {
+            Some(explicit) => explicit,
+            None => cp.generate_unique_session_id(&guard.sessions, ts),
+        };
         if guard.sessions.contains_key(&sid) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1638,6 +1738,7 @@ async fn create_session(
             },
             llm_candidate,
             initial_steer,
+            sid,
         )
     };
 
@@ -1690,7 +1791,7 @@ async fn update_session_tags(
     Json(req): Json<UpdateSessionTagsReq>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let existing = {
         let guard = cp.inner.read().expect("lock poisoned");
         guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -1818,7 +1919,7 @@ async fn get_session(
     Path(id): Path<String>,
 ) -> Result<Json<SessionSummaryView>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let guard = cp.inner.read().expect("lock poisoned");
     let mut session =
         guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -1863,7 +1964,7 @@ async fn delete_session(
             .attributes
             .insert("step_up_verified".to_string(), Value::Bool(true));
     }
-    let sid = SessionId::new(id.clone());
+    let sid = cp.resolve_session_id(&principal, &id)?;
     {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let existing = guard.sessions.get(&sid).ok_or_else(|| {
@@ -1883,7 +1984,7 @@ async fn delete_session(
     }
     Ok(Json(DeleteSessionResp {
         deleted: true,
-        session_id: id,
+        session_id: sid.as_str().to_string(),
     }))
 }
 
@@ -1908,7 +2009,7 @@ async fn publish_stream_chunk(
     Path(id): Path<String>,
     Json(req): Json<StreamChunkReq>,
 ) -> Result<Json<SessionStreamChunk>, ApiError> {
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id_any(&id)?;
     {
         let guard = cp.inner.read().expect("lock poisoned");
         let session = guard.sessions.get(&sid).ok_or_else(|| {
@@ -1955,7 +2056,7 @@ async fn append_delta(
     Path(id): Path<String>,
     Json(req): Json<AppendDeltaReq>,
 ) -> Result<Json<SemanticDelta>, ApiError> {
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id_any(&id)?;
     let cas_digest = if let Some(text) = req.artifact_text {
         let report = cp.cas.put(text.as_bytes())?;
         Some(report.digest)
@@ -2105,7 +2206,7 @@ async fn steer_session(
             .attributes
             .insert("step_up_verified".to_string(), Value::Bool(true));
     }
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let requested_by = if req.requested_by == "operator" {
         principal.spiffe_id.clone()
     } else {
@@ -2191,7 +2292,7 @@ async fn migrate_session(
         )?;
     }
 
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let (resp, delta, prev_host) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -2310,7 +2411,7 @@ async fn pin_session(
         )?;
     }
 
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let (resp, prev_host) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -2394,7 +2495,7 @@ async fn unpin_session(
         &id,
     )?;
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     let resp = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let current = guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -2489,7 +2590,7 @@ async fn stream_session_events(
     Query(query): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id(&principal, &id)?;
     // Subscribe before taking the backlog snapshot so no live delta falls between catch-up and live.
     let rx = cp.channel_for(&sid).subscribe();
     let backlog = {
@@ -2533,7 +2634,7 @@ async fn override_classification(
     Path(id): Path<String>,
     Json(req): Json<OverrideReq>,
 ) -> Result<Json<SessionClassification>, ApiError> {
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id_any(&id)?;
     let mut guard = cp.inner.write().expect("lock poisoned");
     if !guard.sessions.contains_key(&sid) {
         return Err(ApiError::new(
@@ -2563,7 +2664,7 @@ async fn apply_classification(
     Path(id): Path<String>,
     Json(mut classification): Json<SessionClassification>,
 ) -> Result<Json<SessionClassification>, ApiError> {
-    let sid = SessionId::new(id);
+    let sid = cp.resolve_session_id_any(&id)?;
     let mut guard = cp.inner.write().expect("lock poisoned");
     if !guard.sessions.contains_key(&sid) {
         return Err(ApiError::new(
@@ -2869,18 +2970,19 @@ fn authorize_session_driver(
     cp: &ControlPlane,
     peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
-    sid: &SessionId,
-) -> Result<AuthzPrincipal, ApiError> {
+    raw_id: &str,
+) -> Result<(AuthzPrincipal, SessionId), ApiError> {
     let principal = cp.caller_principal(peer, headers)?;
+    let sid = cp.resolve_session_id(&principal, raw_id)?;
     let session = {
         let guard = cp.inner.read().expect("lock poisoned");
-        guard.sessions.get(sid).cloned().ok_or_else(|| {
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?
     };
     let res = cp.session_authz_resource(&session);
     cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
-    Ok(principal)
+    Ok((principal, sid))
 }
 
 async fn driver_acquire(
@@ -2897,8 +2999,7 @@ async fn driver_acquire(
             "driver_id is required",
         ));
     }
-    let sid = SessionId::new(id);
-    let principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+    let (principal, sid) = authorize_session_driver(&cp, peer.as_deref(), &headers, &id)?;
 
     if !req.force && cp.runner_pool.is_steer_in_flight(&sid) {
         let timeout = Duration::from_millis(req.drain_timeout_ms.min(60_000));
@@ -3001,8 +3102,7 @@ async fn driver_heartbeat(
     Path(id): Path<String>,
     Json(req): Json<DriverHeartbeatReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+    let (_principal, sid) = authorize_session_driver(&cp, peer.as_deref(), &headers, &id)?;
     let (lease, host_id, session_epoch) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
@@ -3035,8 +3135,7 @@ async fn driver_checkpoint(
     Path(id): Path<String>,
     Json(req): Json<DriverCheckpointReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+    let (_principal, sid) = authorize_session_driver(&cp, peer.as_deref(), &headers, &id)?;
 
     let checkpoint_digest = if let Some(text) = req
         .checkpoint_text
@@ -3142,8 +3241,7 @@ async fn driver_release(
     Path(id): Path<String>,
     Json(req): Json<DriverReleaseReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    let _principal = authorize_session_driver(&cp, peer.as_deref(), &headers, &sid)?;
+    let (_principal, sid) = authorize_session_driver(&cp, peer.as_deref(), &headers, &id)?;
 
     let checkpoint_digest = if let Some(text) = req
         .checkpoint_text
@@ -4626,6 +4724,24 @@ async fn approve_tab_request(
     }
 
     let approver_uri = approver_principal.spiffe_id.clone();
+    let effective_raw_session_ids = match req.session_ids {
+        Some(list) => Some(list),
+        None => cp
+            .tab_access
+            .get_request(&id, None, now_ms())
+            .and_then(|(v, _)| v.requested_session_ids),
+    };
+    let resolved_session_ids = match effective_raw_session_ids {
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for raw in list {
+                let sid = cp.resolve_session_id(&approver_principal, &raw)?;
+                out.push(sid.as_str().to_string());
+            }
+            Some(out)
+        }
+        None => None,
+    };
     let (view, grant_spiffe_id, grant_ttl_secs) = cp
         .tab_access
         .approve_request(
@@ -4635,7 +4751,7 @@ async fn approve_tab_request(
                 read_only: req.read_only,
                 narrow_permissions: req.narrow_permissions,
                 deny_permissions: req.deny_permissions,
-                session_ids: req.session_ids,
+                session_ids: resolved_session_ids,
                 ttl_secs: req.ttl_secs,
                 reconnect_grace_secs: req.reconnect_grace_secs,
             },
@@ -5835,18 +5951,19 @@ fn authorize_session_pty(
     cp: &ControlPlane,
     peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
-    sid: &SessionId,
-) -> Result<(), ApiError> {
+    raw_id: &str,
+) -> Result<SessionId, ApiError> {
     let principal = cp.caller_principal(peer, headers)?;
+    let sid = cp.resolve_session_id(&principal, raw_id)?;
     let session = {
         let guard = cp.inner.read().expect("lock poisoned");
-        guard.sessions.get(sid).cloned().ok_or_else(|| {
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?
     };
     let res = cp.session_authz_resource(&session);
     cp.authorize(&principal, VakhtaAction::SessionAttachPty, res)?;
-    Ok(())
+    Ok(sid)
 }
 
 async fn pty_open(
@@ -5870,8 +5987,7 @@ async fn pty_open(
         ));
     }
 
-    let sid = SessionId::new(id);
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_pty(&cp, peer.as_deref(), &headers, &id)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -5913,8 +6029,7 @@ async fn pty_read(
     Path(id): Path<String>,
     body: Option<Json<PtyReadReq>>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_pty(&cp, peer.as_deref(), &headers, &id)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let resp = execute_pty_op(
         &cp,
@@ -5942,8 +6057,7 @@ async fn pty_write(
         StepUpAction::SteerSession,
         &id,
     )?;
-    let sid = SessionId::new(id);
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_pty(&cp, peer.as_deref(), &headers, &id)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -5963,8 +6077,7 @@ async fn pty_resize(
     Path(id): Path<String>,
     Json(req): Json<PtyResizeReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_pty(&cp, peer.as_deref(), &headers, &id)?;
     let resp = execute_pty_op(
         &cp,
         &sid,
@@ -5984,8 +6097,7 @@ async fn pty_close(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = SessionId::new(id);
-    authorize_session_pty(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_pty(&cp, peer.as_deref(), &headers, &id)?;
     let resp = execute_pty_op(&cp, &sid, serde_json::json!({ "op": "pty_close" })).await?;
 
     if resp["ok"] == serde_json::json!(true) {
@@ -6019,12 +6131,13 @@ fn authorize_session_mcp(
     cp: &ControlPlane,
     peer: Option<&MtlsPeerIdentity>,
     headers: &HeaderMap,
-    sid: &SessionId,
-) -> Result<(), ApiError> {
+    raw_id: &str,
+) -> Result<SessionId, ApiError> {
     let principal = cp.caller_principal(peer, headers)?;
+    let sid = cp.resolve_session_id(&principal, raw_id)?;
     let session = {
         let guard = cp.inner.read().expect("lock poisoned");
-        guard.sessions.get(sid).cloned().ok_or_else(|| {
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
         })?
     };
@@ -6033,10 +6146,10 @@ fn authorize_session_mcp(
         .authorize(&principal, VakhtaAction::SessionAttachPty, res.clone())
         .is_ok()
     {
-        return Ok(());
+        return Ok(sid);
     }
     cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
-    Ok(())
+    Ok(sid)
 }
 
 async fn session_mcp(
@@ -6062,8 +6175,7 @@ async fn session_mcp(
         })));
     };
 
-    let sid = SessionId::new(id.clone());
-    authorize_session_mcp(&cp, peer.as_deref(), &headers, &sid)?;
+    let sid = authorize_session_mcp(&cp, peer.as_deref(), &headers, &id)?;
 
     if method.starts_with("notifications/") && req.get("id").is_none() {
         return Ok(Json(serde_json::json!({
@@ -6641,14 +6753,23 @@ async fn proxy_llm_request(
             ..
         })
     );
+    let mut resolved_header_session_id = header_session_id.clone();
     if !is_runner_session {
-        let explicit_session = header_session_id
+        let explicit_session = match header_session_id
             .as_deref()
             .filter(|sid| *sid != "llm-gateway")
-            .and_then(|sid| {
-                let guard = cp.inner.read().expect("lock poisoned");
-                guard.sessions.get(&SessionId::new(sid)).cloned()
-            });
+        {
+            Some(raw_sid) => match cp.resolve_session_id(&principal, raw_sid) {
+                Ok(canonical) => {
+                    resolved_header_session_id = Some(canonical.as_str().to_string());
+                    let guard = cp.inner.read().expect("lock poisoned");
+                    guard.sessions.get(&canonical).cloned()
+                }
+                Err(err) if err.status == StatusCode::CONFLICT => return Err(err),
+                Err(_) => None,
+            },
+            None => None,
+        };
         if let Some(session) = explicit_session {
             let res = cp.session_authz_resource(&session);
             cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
@@ -6665,6 +6786,8 @@ async fn proxy_llm_request(
             )?;
         }
     }
+
+    let header_session_id = resolved_header_session_id;
 
     let query = parts.uri.query().map(str::to_string);
     let method_str = parts.method.as_str().to_string();
@@ -6976,7 +7099,7 @@ async fn fork_session(
 ) -> Result<(StatusCode, Json<SessionSummaryView>), ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let parent_sid = SessionId::new(parent_id);
+    let parent_sid = cp.resolve_session_id(&principal, &parent_id)?;
     let ts = now_ms();
 
     let new_sid = match req
@@ -6987,8 +7110,8 @@ async fn fork_session(
     {
         Some(explicit) => SessionId::new(explicit),
         None => {
-            let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-            SessionId::new(format!("sess-fork-{ts:x}-{seq:x}"))
+            let guard = cp.inner.read().expect("lock poisoned");
+            cp.generate_unique_session_id(&guard.sessions, ts)
         }
     };
 
@@ -7101,7 +7224,8 @@ async fn create_session_share(
     Json(req): Json<CreateSessionShareReq>,
 ) -> Result<(StatusCode, Json<SessionShareRecord>), ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(session_id.clone());
+    let sid = cp.resolve_session_id(&principal, &session_id)?;
+    let session_id = sid.as_str().to_string();
     let session = {
         let guard = cp.inner.read().expect("lock poisoned");
         guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -7243,7 +7367,8 @@ async fn list_session_shares(
     Path(session_id): Path<String>,
 ) -> Result<Json<Vec<SessionShareRecord>>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(session_id.clone());
+    let sid = cp.resolve_session_id(&principal, &session_id)?;
+    let session_id = sid.as_str().to_string();
     let session = {
         let guard = cp.inner.read().expect("lock poisoned");
         guard.sessions.get(&sid).cloned().ok_or_else(|| {
@@ -7574,7 +7699,8 @@ async fn accept_session_share(
     Path((session_id, share_id)): Path<(String, String)>,
 ) -> Result<Json<SessionShareRecord>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(session_id.clone());
+    let sid = cp.resolve_session_id(&principal, &session_id)?;
+    let session_id = sid.as_str().to_string();
     let join_turn_seq = {
         let guard = cp.inner.read().expect("lock poisoned");
         let session = guard.sessions.get(&sid).ok_or_else(|| {
@@ -7628,6 +7754,8 @@ async fn decline_session_share(
     Path((session_id, share_id)): Path<(String, String)>,
 ) -> Result<Json<SessionShareRecord>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = cp.resolve_session_id(&principal, &session_id)?;
+    let session_id = sid.as_str().to_string();
     let ts = now_ms();
     let updated = {
         let mut guard = cp.authz_state.write().expect("authz lock poisoned");
@@ -7682,7 +7810,8 @@ async fn revoke_session_share(
     body: Option<Json<RevokeShareReq>>,
 ) -> Result<Json<RevokeShareResp>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
-    let sid = SessionId::new(session_id.clone());
+    let sid = cp.resolve_session_id(&principal, &session_id)?;
+    let session_id = sid.as_str().to_string();
     let reason = body
         .and_then(|Json(v)| v.reason)
         .filter(|s| !s.trim().is_empty())

@@ -2464,7 +2464,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 if as_json {
                     results.push(val);
                 } else {
-                    println!("Removed {id}");
+                    let deleted_id = val["session_id"].as_str().unwrap_or(&id);
+                    println!("Removed {deleted_id}");
                 }
             }
             if as_json {

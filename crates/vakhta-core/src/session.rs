@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,6 +212,316 @@ impl DriverLease {
     pub const fn is_expired(&self, now_ms: u64) -> bool {
         now_ms >= self.expires_at_ms
     }
+}
+
+/// Curated concrete nouns used for memorable `<noun>-<adjective>-<noun>-<number>` session IDs.
+pub const SESSION_NOUNS: &[&str] = &[
+    "acorn", "alder", "anvil", "aspen", "badger", "beacon", "birch", "boulder", "brook", "cactus",
+    "canyon", "cedar", "clover", "comet", "coral", "crane", "cypress", "delta", "drift", "ember",
+    "falcon", "fern", "fjord", "flint", "geyser", "glacier", "granite", "grove", "harbor", "heron",
+    "hollow", "indigo", "island", "jasper", "kestrel", "lagoon", "lantern", "larch", "lichen",
+    "lotus", "lynx", "maple", "marmot", "meadow", "moss", "nebula", "orchard", "osprey", "otter",
+    "panther", "pebble", "pelican", "pine", "plover", "poppy", "prairie", "quartz", "raven",
+    "redwood", "ridge", "river", "robin", "saffron", "salmon", "sequoia", "sparrow", "spruce",
+    "starling", "summit", "terrace", "thistle", "timber", "trail", "tundra", "valley", "walnut",
+    "willow", "wombat", "wren", "yarrow",
+];
+
+/// Curated adjectives used for memorable `<noun>-<adjective>-<noun>-<number>` session IDs.
+pub const SESSION_ADJECTIVES: &[&str] = &[
+    "agile", "amber", "arctic", "azure", "bold", "bright", "brisk", "bronze", "calm", "clear",
+    "clever", "cobalt", "copper", "crisp", "dapper", "deft", "eager", "emerald", "faint", "fast",
+    "fierce", "fleet", "frosty", "gentle", "gilded", "glad", "golden", "grand", "green", "hardy",
+    "hazy", "ivory", "jolly", "keen", "kind", "lively", "lucid", "lunar", "mellow", "mighty",
+    "misty", "nimble", "noble", "ochre", "olive", "opal", "patient", "placid", "plain", "proud",
+    "quick", "quiet", "rapid", "ready", "rosy", "russet", "rustic", "scarlet", "serene", "sharp",
+    "silver", "sleek", "smart", "smooth", "solar", "solid", "spry", "steady", "stout", "sunny",
+    "swift", "teal", "tidy", "velvet", "vivid", "warm", "wild", "wise", "witty", "zesty",
+];
+
+/// Generate a memorable hyphenated session ID of the form `<noun>-<adjective>-<noun>-<number>`.
+///
+/// The two nouns are guaranteed to be distinct and the trailing number is in `10..=99`.
+#[must_use]
+pub fn generate_memorable_session_id(salt: u64) -> SessionId {
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(salt);
+    let r1 = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+    let r2 = h2.finish();
+
+    let n_len = SESSION_NOUNS.len() as u64;
+    let a_len = SESSION_ADJECTIVES.len() as u64;
+
+    let noun1_idx = (r1 % n_len) as usize;
+    let adj_idx = ((r1 / n_len) % a_len) as usize;
+    let mut noun2_idx = (r2 % (n_len - 1)) as usize;
+    if noun2_idx >= noun1_idx {
+        noun2_idx += 1;
+    }
+    let num = 10 + ((r2 / n_len) % 90);
+
+    SessionId::new(format!(
+        "{}-{}-{}-{num}",
+        SESSION_NOUNS[noun1_idx], SESSION_ADJECTIVES[adj_idx], SESSION_NOUNS[noun2_idx]
+    ))
+}
+
+/// Result error from fuzzy session ID resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SessionLookupError {
+    #[error("session '{query}' not found")]
+    NotFound { query: String },
+    #[error("ambiguous session '{query}' matches multiple sessions: {}", matches.join(", "))]
+    Ambiguous { query: String, matches: Vec<String> },
+}
+
+fn segment_prefix_matches(query_tokens: &[&str], candidate: &str) -> bool {
+    if query_tokens.is_empty() {
+        return false;
+    }
+    let segs: Vec<&str> = candidate
+        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < query_tokens.len() {
+        return false;
+    }
+    // Backtracking distinct-segment matching (small segment counts, typically 4).
+    fn assign(tokens: &[&str], segs: &[&str], used: &mut [bool]) -> bool {
+        let Some((&tok, rest)) = tokens.split_first() else {
+            return true;
+        };
+        for (i, seg) in segs.iter().enumerate() {
+            if !used[i] && seg.starts_with(tok) {
+                used[i] = true;
+                if assign(rest, segs, used) {
+                    return true;
+                }
+                used[i] = false;
+            }
+        }
+        false
+    }
+    let mut used = vec![false; segs.len()];
+    assign(query_tokens, &segs, &mut used)
+}
+
+fn is_alnum_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut n_chars = needle.chars().filter(|c| c.is_ascii_alphanumeric());
+    let Some(mut target) = n_chars.next() else {
+        return false;
+    };
+    let mut count = 1usize;
+    for hc in haystack.chars().filter(|c| c.is_ascii_alphanumeric()) {
+        if hc == target {
+            match n_chars.next() {
+                Some(next) => {
+                    target = next;
+                    count += 1;
+                }
+                None => return count >= 3,
+            }
+        }
+    }
+    false
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
+}
+
+fn fuzzy_typo_matches(query_tokens: &[&str], q_lower: &str, candidate: &str) -> bool {
+    if q_lower.len() < 4 {
+        return false;
+    }
+    if damerau_levenshtein(q_lower, candidate) <= 2 {
+        return true;
+    }
+    if query_tokens.is_empty() {
+        return false;
+    }
+    let segs: Vec<&str> = candidate
+        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < query_tokens.len() {
+        return false;
+    }
+    fn assign_typo(tokens: &[&str], segs: &[&str], used: &mut [bool]) -> bool {
+        let Some((&tok, rest)) = tokens.split_first() else {
+            return true;
+        };
+        let max_dist = usize::from(tok.len() >= 4);
+        for (i, seg) in segs.iter().enumerate() {
+            if !used[i]
+                && (seg.starts_with(tok)
+                    || (max_dist > 0 && damerau_levenshtein(tok, seg) <= max_dist))
+            {
+                used[i] = true;
+                if assign_typo(rest, segs, used) {
+                    return true;
+                }
+                used[i] = false;
+            }
+        }
+        false
+    }
+    let mut used = vec![false; segs.len()];
+    assign_typo(query_tokens, &segs, &mut used)
+}
+
+/// Resolve a user-supplied session selector against `candidates` using tiered fuzzy matching.
+///
+/// Exact matches always win immediately. Lower tiers match prefixes, hyphen-separated segment
+/// prefixes, substrings, ordered alphanumeric subsequences, and small typos. Any ambiguity at
+/// the winning tier fails with [`SessionLookupError::Ambiguous`].
+pub fn resolve_session_id_fuzzy<'a>(
+    query: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Result<SessionId, SessionLookupError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(SessionLookupError::NotFound {
+            query: String::new(),
+        });
+    }
+
+    let mut unique: Vec<&'a str> = candidates.into_iter().collect();
+    unique.sort_unstable();
+    unique.dedup();
+
+    // Tier 0a: exact case-sensitive match.
+    if let Some(&exact) = unique.iter().find(|&&c| c == trimmed) {
+        return Ok(SessionId::new(exact));
+    }
+
+    let q_lower = trimmed.to_ascii_lowercase();
+    let lowered: Vec<(&'a str, String)> = unique
+        .iter()
+        .map(|&c| (c, c.to_ascii_lowercase()))
+        .collect();
+
+    let pick = |mut matches: Vec<String>| -> Option<Result<SessionId, SessionLookupError>> {
+        if matches.is_empty() {
+            None
+        } else if matches.len() == 1 {
+            Some(Ok(SessionId::new(matches.remove(0))))
+        } else {
+            matches.sort();
+            Some(Err(SessionLookupError::Ambiguous {
+                query: trimmed.to_string(),
+                matches,
+            }))
+        }
+    };
+
+    // Tier 0b: exact case-insensitive match.
+    if let Some(res) = pick(
+        lowered
+            .iter()
+            .filter(|(_, lc)| lc == &q_lower)
+            .map(|(orig, _)| (*orig).to_string())
+            .collect(),
+    ) {
+        return res;
+    }
+
+    // Tier 1: prefix match.
+    if let Some(res) = pick(
+        lowered
+            .iter()
+            .filter(|(_, lc)| lc.starts_with(&q_lower))
+            .map(|(orig, _)| (*orig).to_string())
+            .collect(),
+    ) {
+        return res;
+    }
+
+    let query_tokens: Vec<&str> = q_lower
+        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Tier 2: hyphen/token segment prefix match (e.g. `amber-beacon`, `otter-42`, `beacon`, `42`).
+    if let Some(res) = pick(
+        lowered
+            .iter()
+            .filter(|(_, lc)| segment_prefix_matches(&query_tokens, lc))
+            .map(|(orig, _)| (*orig).to_string())
+            .collect(),
+    ) {
+        return res;
+    }
+
+    // Tier 3: substring match.
+    if let Some(res) = pick(
+        lowered
+            .iter()
+            .filter(|(_, lc)| lc.contains(&q_lower))
+            .map(|(orig, _)| (*orig).to_string())
+            .collect(),
+    ) {
+        return res;
+    }
+
+    // Tier 4: ordered alphanumeric subsequence (for queries with >= 3 alphanumeric chars).
+    if q_lower.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 3 {
+        if let Some(res) = pick(
+            lowered
+                .iter()
+                .filter(|(_, lc)| is_alnum_subsequence(&q_lower, lc))
+                .map(|(orig, _)| (*orig).to_string())
+                .collect(),
+        ) {
+            return res;
+        }
+    }
+
+    // Tier 5: typo-tolerant match (Damerau-Levenshtein).
+    if let Some(res) = pick(
+        lowered
+            .iter()
+            .filter(|(_, lc)| fuzzy_typo_matches(&query_tokens, &q_lower, lc))
+            .map(|(orig, _)| (*orig).to_string())
+            .collect(),
+    ) {
+        return res;
+    }
+
+    Err(SessionLookupError::NotFound {
+        query: trimmed.to_string(),
+    })
 }
 
 /// Normalize an arbitrary user-assigned session tag (trimmed, lowercase, `[a-z0-9._:/-]`, max 64 chars).
@@ -1298,6 +1610,77 @@ mod tests {
         assert_eq!(
             extract_blob_sha256_digests(&sample),
             vec![h1.to_string(), h2.to_string()]
+        );
+    }
+
+    #[test]
+    fn generates_memorable_noun_adj_noun_number_ids_and_resolves_fuzzily() {
+        for salt in 0..32u64 {
+            let sid = generate_memorable_session_id(salt);
+            let parts: Vec<&str> = sid.as_str().split('-').collect();
+            assert_eq!(parts.len(), 4, "expected 4 segments in {sid}");
+            assert!(SESSION_NOUNS.contains(&parts[0]));
+            assert!(SESSION_ADJECTIVES.contains(&parts[1]));
+            assert!(SESSION_NOUNS.contains(&parts[2]));
+            assert_ne!(parts[0], parts[2], "nouns must be distinct in {sid}");
+            let num: u64 = parts[3].parse().expect("numeric suffix");
+            assert!((10..=99).contains(&num));
+        }
+
+        let candidates = [
+            "otter-amber-beacon-42",
+            "otter-brisk-canyon-19",
+            "falcon-velvet-harbor-73",
+            "sess-1a252e41017-1",
+        ];
+
+        // Exact match wins immediately.
+        assert_eq!(
+            resolve_session_id_fuzzy("otter-amber-beacon-42", candidates),
+            Ok(SessionId::new("otter-amber-beacon-42"))
+        );
+        // Unambiguous prefix / segment / number / subsequence / typo matches.
+        assert_eq!(
+            resolve_session_id_fuzzy("falcon", candidates),
+            Ok(SessionId::new("falcon-velvet-harbor-73"))
+        );
+        assert_eq!(
+            resolve_session_id_fuzzy("beacon-42", candidates),
+            Ok(SessionId::new("otter-amber-beacon-42"))
+        );
+        assert_eq!(
+            resolve_session_id_fuzzy("amber", candidates),
+            Ok(SessionId::new("otter-amber-beacon-42"))
+        );
+        assert_eq!(
+            resolve_session_id_fuzzy("19", candidates),
+            Ok(SessionId::new("otter-brisk-canyon-19"))
+        );
+        assert_eq!(
+            resolve_session_id_fuzzy("fvh73", candidates),
+            Ok(SessionId::new("falcon-velvet-harbor-73"))
+        );
+        assert_eq!(
+            resolve_session_id_fuzzy("otter-ambr-beacon-42", candidates),
+            Ok(SessionId::new("otter-amber-beacon-42"))
+        );
+        // Ambiguity fails cleanly with all matching candidates.
+        assert_eq!(
+            resolve_session_id_fuzzy("otter", candidates),
+            Err(SessionLookupError::Ambiguous {
+                query: "otter".to_string(),
+                matches: vec![
+                    "otter-amber-beacon-42".to_string(),
+                    "otter-brisk-canyon-19".to_string(),
+                ],
+            })
+        );
+        // Unknown query fails with NotFound.
+        assert_eq!(
+            resolve_session_id_fuzzy("zzzz-nothing", candidates),
+            Err(SessionLookupError::NotFound {
+                query: "zzzz-nothing".to_string(),
+            })
         );
     }
 }

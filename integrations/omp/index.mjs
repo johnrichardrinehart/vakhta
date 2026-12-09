@@ -1024,27 +1024,43 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       }
 
       const sessionObj = acq?.session ?? match?.session ?? { session_id: sessionId };
+      const canonicalSessionId = sessionObj.session_id || sessionId;
+      const canonicalMatch =
+        match ??
+        entries.find((e) => e?.session?.session_id === canonicalSessionId);
+      const effectiveHistoryDeltas =
+        historyDeltas.length > 0
+          ? historyDeltas
+          : Array.isArray(canonicalMatch?.session?.deltas)
+            ? canonicalMatch.session.deltas
+            : Array.isArray(sessionObj.deltas)
+              ? sessionObj.deltas
+              : [];
+      const effectiveHistoryMaxSeq = effectiveHistoryDeltas.reduce(
+        (max, d) => Math.max(max, Number(d?.seq ?? 0)),
+        0,
+      );
       const leaseObj = acq?.lease ?? {};
       const leaseEpoch = Number(leaseObj.epoch ?? sessionObj.epoch ?? 1);
       const hostId = sessionObj.host_id || "unassigned";
 
       attachedMeta = {
-        classification: match?.classification ?? {},
+        classification: canonicalMatch?.classification ?? {},
         session: sessionObj,
       };
       attachedState = createAttachedState(attachedMeta, {
-        sessionId,
+        sessionId: canonicalSessionId,
         readOnly: false,
         driverMode: true,
         toolLocality,
         sinceSeq,
       });
       attachedState.epoch = leaseEpoch;
-      attachedState.lastSeq = Math.max(sinceSeq, historyMaxSeq);
+      attachedState.lastSeq = Math.max(sinceSeq, effectiveHistoryMaxSeq);
       nativeMirrorActive = true;
-      initialHistoryMaxSeq = historyMaxSeq;
+      initialHistoryMaxSeq = effectiveHistoryMaxSeq;
       mirrorRecords = new Map();
-      for (const d of historyDeltas) {
+      for (const d of effectiveHistoryDeltas) {
         if (d && typeof d.seq === "number" && d.seq > sinceSeq) {
           mirrorRecords.set(d.seq, { delta: d, casOutput: null });
         }
@@ -1064,7 +1080,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       let chosenModel = null;
       let activeModelLabel = "";
       try {
-        shimHandle = await spawnLlmShim(sessionId, cliOptions);
+        shimHandle = await spawnLlmShim(canonicalSessionId, cliOptions);
         const routes = Array.isArray(shimHandle.info?.routes)
           ? shimHandle.info.routes
           : [];
@@ -1079,8 +1095,8 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           }
         }
         let deltaModel = null;
-        for (let i = historyDeltas.length - 1; i >= 0; i -= 1) {
-          const m = historyDeltas[i]?.payload?.model;
+        for (let i = effectiveHistoryDeltas.length - 1; i >= 0; i -= 1) {
+          const m = effectiveHistoryDeltas[i]?.payload?.model;
           if (typeof m === "string" && m.trim()) {
             deltaModel = m.trim();
             break;
@@ -1114,7 +1130,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         driverFilePath = ctx?.sessionManager?.getSessionFile?.() ?? null;
       } else {
         const driverFile = writeDriverCheckpointFile(
-          sessionId,
+          canonicalSessionId,
           attachedMeta,
           acq?.checkpoint_text ?? null,
           Array.from(mirrorRecords.values()),
@@ -1133,7 +1149,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       }
 
       const drv = {
-        sessionId,
+        sessionId: canonicalSessionId,
         driverId,
         epoch: leaseEpoch,
         hostId,
@@ -1522,13 +1538,12 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         case "steer": {
           let targetId = attachedState?.sessionId ?? null;
           let promptTokens = rest;
-          if (rest.length >= 2 && (rest[0].startsWith("sess-") || !targetId)) {
-            targetId = rest[0];
-            promptTokens = rest.slice(1);
-          } else if (
-            rest.length >= 2 &&
-            cachedSessions.some((e) => e?.session?.session_id === rest[0])
-          ) {
+          const looksExplicitSession = (tok) =>
+            Boolean(tok) &&
+            (tok.startsWith("sess-") ||
+              /^[a-z]+-[a-z]+-[a-z]+-\d+$/.test(tok) ||
+              cachedSessions.some((e) => e?.session?.session_id === tok));
+          if (rest.length >= 2 && (looksExplicitSession(rest[0]) || !targetId)) {
             targetId = rest[0];
             promptTokens = rest.slice(1);
           }
@@ -1614,9 +1629,12 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             }
           }
           if (positional.length > 0) {
+            const firstPos = positional[0];
             if (
-              positional[0].startsWith("sess-") ||
-              cachedSessions.some((e) => e?.session?.session_id === positional[0])
+              !targetId ||
+              firstPos.startsWith("sess-") ||
+              /^[a-z]+-[a-z]+-[a-z]+-\d+$/.test(firstPos) ||
+              cachedSessions.some((e) => e?.session?.session_id === firstPos)
             ) {
               targetId = positional.shift();
             }
@@ -1635,6 +1653,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             { add, remove, set: setTags },
             cliOptions,
           );
+          const resolvedTagId = updated?.session?.session_id || targetId;
           const tags = Array.isArray(updated?.session?.tags)
             ? updated.session.tags
             : [];
@@ -1643,7 +1662,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             : 0;
           notify(
             ctx,
-            `Tags for ${targetId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
+            `Tags for ${resolvedTagId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
             "info",
           );
           return;
@@ -1652,11 +1671,21 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         case "rm": {
           if (rest.length === 0)
             throw new Error("Usage: /vakhta rm <session-id...>");
-          await removeSessions(rest, cliOptions);
-          if (attachedState && rest.includes(attachedState.sessionId)) {
+          const removed = await removeSessions(rest, cliOptions);
+          const removedIds = Array.isArray(removed)
+            ? removed
+                .map((r) => r?.session_id)
+                .filter((id) => typeof id === "string" && id.length > 0)
+            : rest;
+          const effectiveRemoved = removedIds.length > 0 ? removedIds : rest;
+          if (
+            attachedState &&
+            (effectiveRemoved.includes(attachedState.sessionId) ||
+              rest.includes(attachedState.sessionId))
+          ) {
             await detach(ctx, { silent: true });
           }
-          notify(ctx, `Removed ${rest.join(", ")}`, "info");
+          notify(ctx, `Removed ${effectiveRemoved.join(", ")}`, "info");
           return;
         }
 
@@ -1687,7 +1716,12 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           if (
             sub.startsWith("--") ||
             sub.startsWith("sess-") ||
-            cachedSessions.some((e) => e?.session?.session_id === sub)
+            sub.includes("-") ||
+            cachedSessions.some((e) =>
+              String(e?.session?.session_id ?? "")
+                .toLowerCase()
+                .includes(sub.toLowerCase()),
+            )
           ) {
             await handleAttachArgs(tokens, ctx);
             return;
