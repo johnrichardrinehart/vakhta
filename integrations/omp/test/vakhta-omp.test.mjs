@@ -1318,7 +1318,7 @@ if (cmd === "attach") {
     const mockBin = join(dir, "mock-vakhta");
     writeFileSync(
       mockBin,
-      `#!/usr/bin/env node
+      `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + "\\n");
