@@ -64,6 +64,14 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.hud-conn-state {
+  font-size: 11px;
+  color: var(--yellow);
+}
+.hud-conn-state.err {
+  color: var(--red);
+}
+
 .perms-wrap {
   position: relative;
 }
@@ -770,6 +778,64 @@ select {
   background: transparent;
   color: transparent;
   caret-color: transparent;
+}
+
+.mobile-keys-bar {
+  display: none;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.35rem 0.45rem;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+.mobile-keys-bar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .mobile-keys-bar {
+    display: flex;
+  }
+}
+
+.mkey {
+  flex: 0 0 auto;
+  min-width: 2.35rem;
+  height: 2rem;
+  padding: 0 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mkey:active {
+  background: #232a3d;
+  border-color: var(--accent);
+}
+
+.mkey.active {
+  background: #1d4273;
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 .shell-pane {

@@ -14,16 +14,23 @@
     knockSse: null,
     knockTimer: null,
     shellWs: null,
+    shellPingTimer: null,
     shellReconnectTimer: null,
+    shellReconnectFails: 0,
     shellExplicitClose: false,
     vt: null,
     isComposing: false,
+    lastComposedValue: "",
+    ctrlArmed: false,
+    altArmed: false,
+    suppressBeforeInputUntil: 0,
   };
 
   const els = {
     topbar: document.getElementById("topbar"),
     connDot: document.getElementById("connDot"),
     hudTtl: document.getElementById("hudTtl"),
+    hudConnState: document.getElementById("hudConnState"),
     permsBtn: document.getElementById("permsBtn"),
     permsPopover: document.getElementById("permsPopover"),
     disconnectBtn: document.getElementById("disconnectBtn"),
@@ -60,6 +67,9 @@
     shellView: document.getElementById("shellView"),
     terminalInput: document.getElementById("terminalInput"),
     terminalScreen: document.getElementById("terminalScreen"),
+    mobileKeysBar: document.getElementById("mobileKeysBar"),
+    mkeyCtrl: document.getElementById("mkeyCtrl"),
+    mkeyAlt: document.getElementById("mkeyAlt"),
   };
 
   function parseTicketPayload(rawTicket) {
@@ -374,6 +384,108 @@
 
   // ---- Interactive VT100 Shell ----
 
+  function setConnStatus(mode, label) {
+    if (mode === "live") {
+      els.connDot.className = "brand-dot live";
+      els.connDot.title = "Shell live";
+      if (els.hudConnState) {
+        els.hudConnState.hidden = true;
+        els.hudConnState.textContent = "";
+        els.hudConnState.className = "hud-conn-state";
+      }
+      return;
+    }
+    if (mode === "err") {
+      els.connDot.className = "brand-dot err";
+      els.connDot.title = label || "Disconnected";
+      if (els.hudConnState) {
+        els.hudConnState.hidden = false;
+        els.hudConnState.textContent = label || "Disconnected";
+        els.hudConnState.className = "hud-conn-state err";
+      }
+      return;
+    }
+    els.connDot.className = "brand-dot";
+    els.connDot.title = label || "Connecting…";
+    if (els.hudConnState) {
+      els.hudConnState.hidden = false;
+      els.hudConnState.textContent = label || "Connecting…";
+      els.hudConnState.className = "hud-conn-state";
+    }
+  }
+
+  function syncModifierUi() {
+    if (els.mkeyCtrl) {
+      els.mkeyCtrl.classList.toggle("active", state.ctrlArmed);
+      els.mkeyCtrl.setAttribute("aria-pressed", String(state.ctrlArmed));
+    }
+    if (els.mkeyAlt) {
+      els.mkeyAlt.classList.toggle("active", state.altArmed);
+      els.mkeyAlt.setAttribute("aria-pressed", String(state.altArmed));
+    }
+  }
+
+  function resetInputBuffer() {
+    if (els.terminalInput) els.terminalInput.value = "";
+    state.lastComposedValue = "";
+  }
+
+  function applyArmedModifiersToText(text) {
+    if (!text) return "";
+    if (!state.ctrlArmed && !state.altArmed) return text;
+
+    const first = text[0];
+    const rest = text.slice(1);
+    let prefix = first;
+
+    if (state.ctrlArmed) {
+      const upper = first.toUpperCase();
+      const code = upper.charCodeAt(0);
+      if (code >= 64 && code <= 95) {
+        prefix = String.fromCharCode(code - 64);
+      } else if (first === " ") {
+        prefix = "\x00";
+      } else if (first === "?") {
+        prefix = "\x7f";
+      }
+      state.ctrlArmed = false;
+    }
+    if (state.altArmed) {
+      prefix = `\x1b${prefix}`;
+      state.altArmed = false;
+    }
+    syncModifierUi();
+    return prefix + rest;
+  }
+
+  function flushTerminalInputDiff(forceReset) {
+    if (!els.terminalInput) return;
+    const current = els.terminalInput.value;
+    const prev = state.lastComposedValue;
+
+    let common = 0;
+    const maxLen = Math.min(prev.length, current.length);
+    while (common < maxLen && prev[common] === current[common]) {
+      common += 1;
+    }
+    const deletedCount = prev.length - common;
+    const inserted = current.slice(common);
+
+    if (deletedCount > 0) {
+      sendShellInput("\x7f".repeat(deletedCount));
+    }
+    if (inserted) {
+      const normalized = inserted.replace(/\r?\n/g, "\r");
+      sendShellInput(applyArmedModifiersToText(normalized));
+    }
+
+    if (forceReset || !state.isComposing || /[\r\n ]$/.test(current)) {
+      resetInputBuffer();
+    } else {
+      state.lastComposedValue = current;
+    }
+  }
+
   function focusTerminal() {
     if (els.shellView.hidden) return;
     const target = els.terminalInput || els.terminalScreen;
@@ -392,6 +504,9 @@
       );
     }
     sendShellResize();
+    if (!els.shellView.hidden) {
+      els.terminalScreen.scrollTop = els.terminalScreen.scrollHeight;
+    }
   }
 
   function estimateTerminalDims() {
@@ -445,6 +560,10 @@
 
   function closeShellWs(explicit) {
     state.shellExplicitClose = Boolean(explicit);
+    if (state.shellPingTimer) {
+      clearInterval(state.shellPingTimer);
+      state.shellPingTimer = null;
+    }
     if (state.shellReconnectTimer) {
       clearTimeout(state.shellReconnectTimer);
       state.shellReconnectTimer = null;
@@ -473,17 +592,24 @@
       `&grant_token=${encodeURIComponent(grantToken)}` +
       `&cols=${cols}&rows=${rows}`;
 
-    els.connDot.className = "brand-dot";
-    els.connDot.title = "Connecting…";
+    setConnStatus("pending", state.shellReconnectFails > 0 ? "Reconnecting…" : "Connecting…");
 
     const ws = new WebSocket(url);
     state.shellWs = ws;
+    let opened = false;
 
     ws.addEventListener("open", () => {
-      els.connDot.className = "brand-dot live";
-      els.connDot.title = "Shell live";
+      opened = true;
+      state.shellReconnectFails = 0;
+      setConnStatus("live");
       sendShellResize();
       focusTerminal();
+      if (state.shellPingTimer) clearInterval(state.shellPingTimer);
+      state.shellPingTimer = setInterval(() => {
+        if (state.shellWs === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 15000);
     });
 
     ws.addEventListener("message", (ev) => {
@@ -495,18 +621,29 @@
     ws.addEventListener("close", () => {
       if (state.shellWs !== ws) return;
       state.shellWs = null;
+      if (state.shellPingTimer) {
+        clearInterval(state.shellPingTimer);
+        state.shellPingTimer = null;
+      }
       if (state.shellExplicitClose || !state.knock || !state.knock.grantToken) {
-        els.connDot.className = "brand-dot err";
-        els.connDot.title = "Closed";
+        setConnStatus("err", "Closed");
         return;
       }
       if (state.knock.expiresAtMs && Date.now() >= state.knock.expiresAtMs) {
-        els.connDot.className = "brand-dot err";
-        els.connDot.title = "Expired";
+        setConnStatus("err", "Expired");
         return;
       }
-      els.connDot.className = "brand-dot";
-      els.connDot.title = `Reconnecting (${graceSecs || 30}s grace)…`;
+      if (!opened) {
+        state.shellReconnectFails += 1;
+      }
+      if (state.shellReconnectFails >= 3) {
+        setConnStatus("err", "Session ended");
+        els.partialGrantBanner.hidden = false;
+        els.partialGrantBanner.textContent =
+          "⚠ Shell disconnected (grant revoked or reconnect grace expired). Click Disconnect to request a new shell.";
+        return;
+      }
+      setConnStatus("pending", `Reconnecting…`);
       state.shellReconnectTimer = setTimeout(() => {
         if (
           state.knock &&
@@ -588,6 +725,11 @@
       connectBlindRelay();
     }
 
+    state.shellReconnectFails = 0;
+    state.ctrlArmed = false;
+    state.altArmed = false;
+    syncModifierUi();
+    resetInputBuffer();
     renderPermissionsPopover();
     startTtlCountdown(expiresAtMs);
     connectTabShell(
@@ -595,6 +737,7 @@
       grantToken,
       reqView.reconnect_grace_secs || 30,
     );
+    syncViewportHeight();
     focusTerminal();
   }
 
@@ -622,6 +765,11 @@
     state.ticketInfo = null;
     state.knock = null;
     state.vt = null;
+    state.shellReconnectFails = 0;
+    state.ctrlArmed = false;
+    state.altArmed = false;
+    syncModifierUi();
+    resetInputBuffer();
 
     els.shellView.hidden = true;
     els.topbar.hidden = true;
@@ -630,7 +778,7 @@
     els.waitingCard.hidden = true;
     els.knockCard.hidden = false;
     els.onboardView.hidden = false;
-    els.connDot.className = "brand-dot";
+    setConnStatus("pending", "");
     if (reasonText) showKnockError(reasonText);
   }
 
@@ -798,12 +946,18 @@
     ) {
       return;
     }
-    if (ev.ctrlKey && ev.key.length === 1) {
+    if ((ev.ctrlKey || state.ctrlArmed) && ev.key.length === 1) {
       const code = ev.key.toUpperCase().charCodeAt(0) - 64;
       if (code >= 1 && code <= 26) {
         ev.preventDefault();
-        sendShellInput(String.fromCharCode(code));
-        if (els.terminalInput) els.terminalInput.value = "";
+        state.suppressBeforeInputUntil = Date.now() + 40;
+        let out = String.fromCharCode(code);
+        if (ev.altKey || state.altArmed) out = `\x1b${out}`;
+        state.ctrlArmed = false;
+        state.altArmed = false;
+        syncModifierUi();
+        sendShellInput(out);
+        resetInputBuffer();
         return;
       }
     }
@@ -824,12 +978,30 @@
     };
     if (special[ev.key]) {
       ev.preventDefault();
-      sendShellInput(special[ev.key]);
-      if (els.terminalInput) els.terminalInput.value = "";
-    } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      state.suppressBeforeInputUntil = Date.now() + 40;
+      let seq = special[ev.key];
+      if (state.altArmed) {
+        seq = `\x1b${seq}`;
+        state.altArmed = false;
+        syncModifierUi();
+      }
+      if (state.ctrlArmed) {
+        state.ctrlArmed = false;
+        syncModifierUi();
+      }
+      sendShellInput(seq);
+      resetInputBuffer();
+    } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
-      sendShellInput(ev.key);
-      if (els.terminalInput) els.terminalInput.value = "";
+      state.suppressBeforeInputUntil = Date.now() + 40;
+      let out = ev.key;
+      if (ev.altKey || state.altArmed) {
+        out = `\x1b${out}`;
+        state.altArmed = false;
+        syncModifierUi();
+      }
+      sendShellInput(out);
+      resetInputBuffer();
     }
   }
 
@@ -838,19 +1010,22 @@
 
     els.terminalInput.addEventListener("compositionstart", () => {
       state.isComposing = true;
+      state.lastComposedValue = els.terminalInput.value;
+    });
+
+    els.terminalInput.addEventListener("compositionupdate", () => {
+      if (els.shellView.hidden) return;
+      flushTerminalInputDiff(false);
     });
 
     els.terminalInput.addEventListener("compositionend", () => {
       state.isComposing = false;
-      const val = els.terminalInput.value;
-      els.terminalInput.value = "";
-      if (val) {
-        sendShellInput(val.replace(/\r?\n/g, "\r"));
-      }
+      flushTerminalInputDiff(true);
     });
 
     els.terminalInput.addEventListener("beforeinput", (ev) => {
       if (els.shellView.hidden) return;
+      if (Date.now() < state.suppressBeforeInputUntil) return;
       if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
       if (
         ev.inputType === "deleteContentBackward" &&
@@ -863,19 +1038,80 @@
         ev.inputType === "insertParagraph"
       ) {
         ev.preventDefault();
-        const pending = els.terminalInput.value;
-        els.terminalInput.value = "";
-        sendShellInput((pending ? pending.replace(/\r?\n/g, "\r") : "") + "\r");
+        flushTerminalInputDiff(true);
+        sendShellInput("\r");
       }
     });
 
-    els.terminalInput.addEventListener("input", (ev) => {
-      if (state.isComposing || ev.isComposing) return;
-      const val = els.terminalInput.value;
-      els.terminalInput.value = "";
-      if (val) {
-        sendShellInput(val.replace(/\r?\n/g, "\r"));
+    els.terminalInput.addEventListener("input", () => {
+      if (els.shellView.hidden) return;
+      if (Date.now() < state.suppressBeforeInputUntil) {
+        resetInputBuffer();
+        return;
       }
+      flushTerminalInputDiff(false);
+    });
+  }
+
+  const MOBILE_KEY_SEQS = {
+    esc: "\x1b",
+    tab: "\t",
+    "ctrl-c": "\x03",
+    "ctrl-d": "\x04",
+    up: "\x1b[A",
+    down: "\x1b[B",
+    left: "\x1b[D",
+    right: "\x1b[C",
+    home: "\x1b[H",
+    end: "\x1b[F",
+    pgup: "\x1b[5~",
+    pgdn: "\x1b[6~",
+    "/": "/",
+    "-": "-",
+    "|": "|",
+    "~": "~",
+  };
+
+  if (els.mobileKeysBar) {
+    els.mobileKeysBar.addEventListener("pointerdown", (ev) => {
+      const btn = ev.target.closest("button.mkey");
+      if (!btn) return;
+      // Keep focus in #terminalInput so tapping extra keys never dismisses the soft keyboard.
+      ev.preventDefault();
+    });
+
+    els.mobileKeysBar.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button.mkey");
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      const mod = btn.dataset.mod;
+      if (mod === "ctrl") {
+        state.ctrlArmed = !state.ctrlArmed;
+        if (state.ctrlArmed && !state.isComposing) resetInputBuffer();
+        syncModifierUi();
+        focusTerminal();
+        return;
+      }
+      if (mod === "alt") {
+        state.altArmed = !state.altArmed;
+        if (state.altArmed && !state.isComposing) resetInputBuffer();
+        syncModifierUi();
+        focusTerminal();
+        return;
+      }
+
+      const keyName = btn.dataset.key;
+      const seq = keyName ? MOBILE_KEY_SEQS[keyName] : null;
+      if (seq) {
+        if (state.isComposing) {
+          flushTerminalInputDiff(true);
+          state.isComposing = false;
+        }
+        sendShellInput(applyArmedModifiersToText(seq));
+      }
+      focusTerminal();
     });
   }
 
@@ -902,6 +1138,10 @@
   els.shellView.addEventListener(
     "touchstart",
     (ev) => {
+      if (ev.target?.closest?.("#mobileKeysBar")) {
+        touchStartPos = null;
+        return;
+      }
       if (ev.touches.length === 1) {
         touchStartPos = {
           x: ev.touches[0].clientX,

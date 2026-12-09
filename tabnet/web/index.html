@@ -11,6 +11,7 @@
       <div class="topbar-left">
         <span class="brand-dot" id="connDot" title="Shell connection"></span>
         <span class="hud-ttl" id="hudTtl" title="Remaining grant time"></span>
+        <span class="hud-conn-state" id="hudConnState" hidden></span>
       </div>
       <div class="topbar-right">
         <div class="perms-wrap">
@@ -206,7 +207,7 @@
         autocomplete="off"
         spellcheck="false"
         inputmode="text"
-        enterkeyhint="send"
+        enterkeyhint="enter"
         aria-label="Terminal keyboard input"
       ></textarea>
       <div
@@ -215,6 +216,31 @@
         tabindex="0"
         aria-label="Interactive vakhta sandbox shell"
       ></div>
+      <div
+        id="mobileKeysBar"
+        class="mobile-keys-bar"
+        role="toolbar"
+        aria-label="Terminal extra keys"
+      >
+        <button type="button" class="mkey" data-key="esc">Esc</button>
+        <button type="button" class="mkey mkey-mod" id="mkeyCtrl" data-mod="ctrl">Ctrl</button>
+        <button type="button" class="mkey" data-key="tab">Tab</button>
+        <button type="button" class="mkey" data-key="ctrl-c">^C</button>
+        <button type="button" class="mkey" data-key="ctrl-d">^D</button>
+        <button type="button" class="mkey" data-key="up" aria-label="Up">↑</button>
+        <button type="button" class="mkey" data-key="down" aria-label="Down">↓</button>
+        <button type="button" class="mkey" data-key="left" aria-label="Left">←</button>
+        <button type="button" class="mkey" data-key="right" aria-label="Right">→</button>
+        <button type="button" class="mkey mkey-mod" id="mkeyAlt" data-mod="alt">Alt</button>
+        <button type="button" class="mkey" data-key="/">/</button>
+        <button type="button" class="mkey" data-key="-">-</button>
+        <button type="button" class="mkey" data-key="|">|</button>
+        <button type="button" class="mkey" data-key="~">~</button>
+        <button type="button" class="mkey" data-key="home">Home</button>
+        <button type="button" class="mkey" data-key="end">End</button>
+        <button type="button" class="mkey" data-key="pgup">PgUp</button>
+        <button type="button" class="mkey" data-key="pgdn">PgDn</button>
+      </div>
     </main>
 
     <script src="/tabnet/wasm_exec.js"></script>
