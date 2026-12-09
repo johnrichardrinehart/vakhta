@@ -29,6 +29,18 @@
         fileset = ../../integrations/omp;
       };
 
+      androidBundle =
+        if system == "x86_64-linux" then
+          let
+            android = import ../android.nix { inherit inputs system; };
+          in
+          import ./android.nix {
+            pkgs = android.androidPkgs;
+            inherit android;
+          }
+        else
+          { };
+
       mkSingleBinary =
         {
           pname,
@@ -193,6 +205,12 @@
         default = config.packages.vakhta-cli;
       }
       // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        inherit (androidBundle)
+          vakhta-android
+          vakhta-android-sign
+          vakhta-android-install
+          ;
+
         vakhta-vm = import ../vm {
           inherit (inputs) nixpkgs;
           inherit pkgs system;
@@ -210,6 +228,16 @@
           type = "app";
           program = pkgs.lib.getExe config.packages.vakhta-vm;
           meta.description = "Launch the declarative NixOS QEMU/KVM vakhta control-plane VM";
+        };
+        vakhta-android-sign = {
+          type = "app";
+          program = pkgs.lib.getExe config.packages.vakhta-android-sign;
+          meta.description = "Sign the vakhta Android APK with a release or local debug keystore";
+        };
+        vakhta-android-install = {
+          type = "app";
+          program = pkgs.lib.getExe config.packages.vakhta-android-install;
+          meta.description = "Sign the vakhta Android APK and install it over adb";
         };
       };
     };

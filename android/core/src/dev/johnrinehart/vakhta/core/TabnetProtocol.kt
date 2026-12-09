@@ -1,0 +1,386 @@
+package dev.johnrinehart.vakhta.core
+
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Base64
+
+data class PermissionSpec(
+    val id: String,
+    val note: String? = null,
+    val defaultChecked: Boolean = false,
+) {
+    val displayLabel: String
+        get() = if (note != null) "$id ($note)" else id
+}
+
+object TabnetPermissions {
+    val ALL: List<PermissionSpec> =
+        listOf(
+            PermissionSpec("session:list", defaultChecked = true),
+            PermissionSpec("session:read_metadata", defaultChecked = true),
+            PermissionSpec("session:read_transcript", defaultChecked = true),
+            PermissionSpec("runner:view", defaultChecked = true),
+            PermissionSpec("search:read", defaultChecked = true),
+            PermissionSpec("session:steer"),
+            PermissionSpec("session:attach_pty"),
+            PermissionSpec("session:create"),
+            PermissionSpec("session:migrate", note = "pin/unpin"),
+            PermissionSpec("session:override"),
+            PermissionSpec("session:terminate", note = "rm"),
+        )
+
+    val PRESET_READ_ONLY: List<String> =
+        listOf(
+            "session:list",
+            "session:read_metadata",
+            "session:read_transcript",
+            "runner:view",
+            "search:read",
+        )
+
+    val PRESET_CONTROL_ALL: List<String> =
+        listOf(
+            "session:list",
+            "session:read_metadata",
+            "session:read_transcript",
+            "runner:view",
+            "search:read",
+            "session:steer",
+            "session:attach_pty",
+            "session:create",
+            "session:migrate",
+            "session:override",
+        )
+
+    val TTL_OPTIONS: List<Pair<Long, String>> =
+        listOf(
+            300L to "5 minutes",
+            900L to "15 minutes",
+            1800L to "30 minutes",
+            3600L to "60 minutes",
+        )
+}
+
+data class KnockConfig(
+    val doorbellRequired: Boolean,
+    val shellEnabled: Boolean,
+    val controlPlaneBridge: Boolean,
+) {
+    companion object {
+        fun fromJson(raw: String): KnockConfig {
+            val map = MiniJson.parseObject(raw)
+            return KnockConfig(
+                doorbellRequired = map.bool("doorbell_required"),
+                shellEnabled = map.bool("shell_enabled", true),
+                controlPlaneBridge = map.bool("control_plane_bridge", true),
+            )
+        }
+    }
+}
+
+data class KnockRequest(
+    val requesterName: String,
+    val reason: String,
+    val requestedTtlSecs: Long,
+    val requestedSessionIds: List<String>?,
+    val requestedPermissions: List<String>,
+    val doorbellCode: String? = null,
+) {
+    fun toJson(): String {
+        val map = LinkedHashMap<String, Any?>()
+        map["requester_name"] = requesterName
+        map["reason"] = reason
+        map["requested_ttl_secs"] = requestedTtlSecs
+        map["requested_session_ids"] = requestedSessionIds
+        map["requested_permissions"] = requestedPermissions
+        if (!doorbellCode.isNullOrBlank()) {
+            map["doorbell_code"] = doorbellCode.trim()
+        }
+        return MiniJson.stringify(map)
+    }
+
+    companion object {
+        fun parseSessionScope(raw: String): List<String>? {
+            val ids = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            return ids.ifEmpty { null }
+        }
+    }
+}
+
+data class TabRequestView(
+    val requestId: String,
+    val status: String,
+    val sasCode: String,
+    val expiresAtMs: Long,
+    val grantExpiresAtMs: Long,
+    val grantedPermissions: List<String>,
+    val grantedSessionIds: List<String>?,
+    val partialGrantWarning: String?,
+    val reconnectGraceSecs: Long,
+    val deniedReason: String?,
+) {
+    companion object {
+        fun fromMap(map: Map<String, Any?>): TabRequestView =
+            TabRequestView(
+                requestId = map.str("request_id").orEmpty(),
+                status = map.str("status").orEmpty(),
+                sasCode = map.str("sas_code").orEmpty(),
+                expiresAtMs = map.long("expires_at_ms") ?: 0L,
+                grantExpiresAtMs = map.long("grant_expires_at_ms") ?: 0L,
+                grantedPermissions = map.stringList("granted_permissions").orEmpty(),
+                grantedSessionIds = map.stringList("granted_session_ids"),
+                partialGrantWarning = map.str("partial_grant_warning"),
+                reconnectGraceSecs = map.long("reconnect_grace_secs") ?: 30L,
+                deniedReason = map.str("denied_reason"),
+            )
+    }
+}
+
+data class KnockSubmitResponse(
+    val request: TabRequestView,
+    val claimSecret: String,
+) {
+    companion object {
+        fun fromJson(raw: String): KnockSubmitResponse {
+            val map = MiniJson.parseObject(raw)
+            val reqMap =
+                map.obj("request")
+                    ?: throw MiniJson.ParseException("missing 'request' field in knock response")
+            val secret =
+                map.str("claim_secret")
+                    ?: throw MiniJson.ParseException(
+                        "missing 'claim_secret' field in knock response"
+                    )
+            return KnockSubmitResponse(
+                request = TabRequestView.fromMap(reqMap),
+                claimSecret = secret,
+            )
+        }
+    }
+}
+
+data class TabStatusEvent(
+    val request: TabRequestView,
+    val grantToken: String?,
+    val relayTicket: String?,
+) {
+    companion object {
+        fun fromJson(raw: String): TabStatusEvent? {
+            val map = MiniJson.parseObject(raw)
+            val reqMap = map.obj("request") ?: return null
+            return TabStatusEvent(
+                request = TabRequestView.fromMap(reqMap),
+                grantToken = map.str("grant_token"),
+                relayTicket = map.str("relay_ticket"),
+            )
+        }
+    }
+}
+
+data class RelayTicketPayload(
+    val ticketId: String,
+    val expiresAtMs: Long,
+    val maxBytes: Long,
+    val scopedSessionId: String?,
+) {
+    companion object {
+        fun parse(rawTicket: String): RelayTicketPayload? {
+            return try {
+                val dot = rawTicket.indexOf('.')
+                val b64 = if (dot >= 0) rawTicket.substring(0, dot) else rawTicket
+                if (b64.isEmpty()) return null
+                val bytes = Base64.getUrlDecoder().decode(b64)
+                val map = MiniJson.parseObject(String(bytes, StandardCharsets.UTF_8))
+                RelayTicketPayload(
+                    ticketId = map.str("ticket_id").orEmpty(),
+                    expiresAtMs = map.long("expires_at_ms") ?: 0L,
+                    maxBytes = map.long("max_bytes") ?: (16L * 1024L * 1024L),
+                    scopedSessionId = map.str("scoped_session_id"),
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+object ShellClientMessage {
+    fun input(data: String): String =
+        MiniJson.stringify(linkedMapOf("type" to "input", "data" to data))
+
+    fun resize(cols: Int, rows: Int): String =
+        MiniJson.stringify(linkedMapOf("type" to "resize", "cols" to cols, "rows" to rows))
+
+    fun ping(): String = MiniJson.stringify(linkedMapOf("type" to "ping"))
+}
+
+data class KnockProfile(
+    val name: String,
+    val ttlSecs: Long,
+    val reason: String,
+    val sessions: String,
+    val doorbell: String,
+    val permissions: List<String>,
+    val serverUrl: String = TabnetUrls.DEFAULT_SERVER_URL,
+) {
+    fun toMap(): Map<String, Any?> =
+        linkedMapOf(
+            "name" to name,
+            "ttl" to ttlSecs.toString(),
+            "reason" to reason,
+            "sessions" to sessions,
+            "doorbell" to doorbell,
+            "permissions" to permissions,
+            "serverUrl" to serverUrl,
+        )
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>): KnockProfile {
+            val ttlRaw = map["ttl"]
+            val ttl =
+                when (ttlRaw) {
+                    is Number -> ttlRaw.toLong()
+                    is String -> ttlRaw.toLongOrNull() ?: 900L
+                    else -> 900L
+                }
+            return KnockProfile(
+                name = map.str("name").orEmpty(),
+                ttlSecs = ttl,
+                reason = map.str("reason").orEmpty(),
+                sessions = map.str("sessions").orEmpty(),
+                doorbell = map.str("doorbell").orEmpty(),
+                permissions = map.stringList("permissions") ?: TabnetPermissions.PRESET_READ_ONLY,
+                serverUrl =
+                    map.str("serverUrl")?.takeIf { it.isNotBlank() }
+                        ?: TabnetUrls.DEFAULT_SERVER_URL,
+            )
+        }
+
+        fun serializeMap(profiles: Map<String, KnockProfile>): String {
+            val out = LinkedHashMap<String, Any?>()
+            for ((k, v) in profiles) {
+                out[k] = v.toMap()
+            }
+            return MiniJson.stringify(out)
+        }
+
+        fun deserializeMap(raw: String?): MutableMap<String, KnockProfile> {
+            if (raw.isNullOrBlank()) return LinkedHashMap()
+            return try {
+                val parsed = MiniJson.parseObject(raw)
+                val out = LinkedHashMap<String, KnockProfile>()
+                for ((k, v) in parsed) {
+                    @Suppress("UNCHECKED_CAST") val obj = v as? Map<String, Any?> ?: continue
+                    out[k] = fromMap(obj)
+                }
+                out
+            } catch (_: Exception) {
+                LinkedHashMap()
+            }
+        }
+    }
+}
+
+object TabnetUrls {
+    const val DEFAULT_SERVER_URL = "https://vakhta.johnrinehart.dev"
+
+    fun normalizeBaseUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return DEFAULT_SERVER_URL
+        val withScheme =
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+        val uri = URI(withScheme)
+        val scheme = uri.scheme?.lowercase() ?: "https"
+        val authority = uri.rawAuthority ?: throw IllegalArgumentException("Missing host in URL")
+        val path = uri.rawPath?.trimEnd('/').orEmpty()
+        return "$scheme://$authority$path"
+    }
+
+    fun toWebSocketBase(httpBase: String): String {
+        val norm = normalizeBaseUrl(httpBase)
+        return when {
+            norm.startsWith("https://") -> "wss://" + norm.removePrefix("https://")
+            norm.startsWith("http://") -> "ws://" + norm.removePrefix("http://")
+            else -> norm
+        }
+    }
+
+    fun knockConfigUrl(base: String): String = "${normalizeBaseUrl(base)}/v1/tabnet/knock/config"
+
+    fun knockSubmitUrl(base: String): String = "${normalizeBaseUrl(base)}/v1/tabnet/knock"
+
+    fun knockEventsUrl(base: String, requestId: String, claimSecret: String): String =
+        "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/events?claim_secret=${enc(claimSecret)}"
+
+    fun knockDisconnectUrl(base: String, requestId: String, secret: String): String =
+        "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/disconnect?grant_token=${enc(secret)}"
+
+    fun shellWsUrl(
+        base: String,
+        requestId: String,
+        grantToken: String,
+        cols: Int,
+        rows: Int,
+    ): String =
+        "${toWebSocketBase(base)}/ws/tabnet/shell" +
+            "?request_id=${enc(requestId)}" +
+            "&grant_token=${enc(grantToken)}" +
+            "&cols=$cols&rows=$rows"
+
+    fun udpRelayWsUrl(base: String, ticket: String): String =
+        "${toWebSocketBase(base)}/ws/udp?ticket=${enc(ticket)}"
+
+    fun extractQueryParam(query: String?, key: String): String? {
+        if (query.isNullOrBlank()) return null
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) pair.substring(0, eq) else pair
+            if (dec(k) == key) {
+                return if (eq >= 0) dec(pair.substring(eq + 1)) else ""
+            }
+        }
+        return null
+    }
+
+    fun parseErrorBody(raw: String, fallbackStatus: Int): String {
+        return try {
+            val obj = MiniJson.parseObject(raw)
+            obj.str("error")?.takeIf { it.isNotBlank() } ?: "HTTP $fallbackStatus"
+        } catch (_: Exception) {
+            raw.trim().takeIf { it.isNotEmpty() && it.length < 240 } ?: "HTTP $fallbackStatus"
+        }
+    }
+
+    private fun enc(v: String): String =
+        URLEncoder.encode(v, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+    private fun dec(v: String): String = URLDecoder.decode(v, StandardCharsets.UTF_8.name())
+}
+
+object TimeFormatting {
+    fun formatCompactTtl(remainingMs: Long): String {
+        val secs = (remainingMs / 1000L).coerceAtLeast(0L)
+        val h = secs / 3600L
+        val m = (secs % 3600L) / 60L
+        val s = secs % 60L
+        return if (h > 0L) {
+            "%d:%02d:%02d".format(h, m, s)
+        } else {
+            "%d:%02d".format(m, s)
+        }
+    }
+
+    fun formatWaitingCountdown(remainingMs: Long): String {
+        val secs = (remainingMs / 1000L).coerceAtLeast(0L)
+        if (secs <= 0L) return "Expired"
+        val m = secs / 60L
+        val s = secs % 60L
+        return "Expires in %dm %02ds".format(m, s)
+    }
+}

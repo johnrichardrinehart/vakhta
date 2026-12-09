@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="bg">#0A0B0F</color>
+  <color name="terminal_bg">#0B0E14</color>
+  <color name="panel">#11131A</color>
+  <color name="panel_alt">#161923</color>
+  <color name="border">#242838</color>
+  <color name="text">#E6E8F0</color>
+  <color name="muted">#8B91A7</color>
+  <color name="accent">#5FA8FF</color>
+  <color name="cyan">#56D4DD</color>
+  <color name="green">#3FB950</color>
+  <color name="yellow">#D29922</color>
+  <color name="amber">#FBBF24</color>
+  <color name="red">#F85149</color>
+  <color name="btn_primary_bg">#1D4273</color>
+  <color name="btn_primary_border">#3164A8</color>
+  <color name="btn_danger_bg">#491A1A</color>
+  <color name="btn_danger_border">#7C2A2A</color>
+  <color name="btn_danger_text">#FFD4D2</color>
+  <color name="error_bg">#331416</color>
+  <color name="error_border">#6B252A</color>
+  <color name="error_text">#FFC8C5</color>
+  <color name="warning_bg">#2A200D</color>
+  <color name="warning_border">#785616</color>
+  <color name="warning_text">#FDE68A</color>
+  <color name="key_active_bg">#1D4273</color>
+  <color name="key_active_border">#5FA8FF</color>
+</resources>

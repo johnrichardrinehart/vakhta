@@ -1,0 +1,560 @@
+package dev.johnrinehart.vakhta
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.text.InputType
+import android.util.TypedValue
+import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.OverScroller
+import dev.johnrinehart.vakhta.core.KeyEncoder
+import dev.johnrinehart.vakhta.core.TerminalKey
+import dev.johnrinehart.vakhta.core.Vt100Terminal
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
+
+/**
+ * Hardware-accelerated Canvas renderer for [Vt100Terminal] with Android IME input, physical
+ * keyboard mapping, scrollback fling, and pinch-to-zoom.
+ */
+class TerminalView(
+    context: Context,
+    private val terminal: Vt100Terminal,
+) : View(context) {
+    interface Callbacks {
+        fun onInput(data: String)
+
+        fun onDimensionsChanged(cols: Int, rows: Int)
+
+        fun onFontSizeChanged(sp: Float)
+
+        fun onLongPressMenu()
+
+        fun consumeCtrl(): Boolean
+
+        fun consumeAlt(): Boolean
+    }
+
+    var callbacks: Callbacks? = null
+
+    private var fontSizeSp: Float = ProfileStore.DEFAULT_FONT_SIZE_SP
+    private val textPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.MONOSPACE
+            color = Vt100Terminal.DEFAULT_FG
+        }
+    private val bgPaint = Paint()
+    private val cursorPaint = Paint()
+
+    private val regularTypeface = Typeface.MONOSPACE
+    private val boldTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    private val italicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC)
+    private val boldItalicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
+
+    private var cellWidth: Float = 16f
+    private var cellHeight: Float = 32f
+    private var cellBaseline: Float = 24f
+    private var lastReportedCols: Int = -1
+    private var lastReportedRows: Int = -1
+
+    // Vertical scrollback offset in pixels above the live bottom (0 = pinned to bottom).
+    private var scrollOffsetPx: Float = 0f
+    private var maxScrollPx: Float = 0f
+    private val scroller = OverScroller(context)
+
+    private val padH: Int = dp(8f)
+    private val padV: Int = dp(6f)
+
+    private val gestureDetector =
+        GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean {
+                    if (!scroller.isFinished) scroller.abortAnimation()
+                    return true
+                }
+
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    requestFocusAndKeyboard()
+                    return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    callbacks?.onLongPressMenu()
+                }
+
+                override fun onScroll(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    distanceX: Float,
+                    distanceY: Float,
+                ): Boolean {
+                    if (maxScrollPx <= 0f) return false
+                    // Dragging down (distanceY < 0) moves further up into scrollback.
+                    scrollOffsetPx = (scrollOffsetPx - distanceY).coerceIn(0f, maxScrollPx)
+                    invalidate()
+                    return true
+                }
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (maxScrollPx <= 0f) return false
+                    scroller.fling(
+                        0,
+                        scrollOffsetPx.roundToInt(),
+                        0,
+                        velocityY.roundToInt(),
+                        0,
+                        0,
+                        0,
+                        maxScrollPx.roundToInt(),
+                    )
+                    postInvalidateOnAnimation()
+                    return true
+                }
+            },
+        )
+
+    private val scaleDetector =
+        ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val next = (fontSizeSp * detector.scaleFactor).coerceIn(8f, 24f)
+                    if (kotlin.math.abs(next - fontSizeSp) >= 0.25f) {
+                        setFontSizeSp(next, notify = true)
+                    }
+                    return true
+                }
+            },
+        )
+
+    private val dirtyCallback: () -> Unit = { postInvalidateOnAnimation() }
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        isClickable = true
+        setBackgroundColor(Vt100Terminal.DEFAULT_BG)
+        updateMetrics()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        terminal.setDirtyListener(dirtyCallback)
+    }
+
+    override fun onDetachedFromWindow() {
+        terminal.setDirtyListener(null)
+        super.onDetachedFromWindow()
+    }
+
+    fun setFontSizeSp(sp: Float, notify: Boolean = false) {
+        fontSizeSp = sp.coerceIn(8f, 24f)
+        updateMetrics()
+        recomputeDimsIfLaidOut()
+        invalidate()
+        if (notify) {
+            callbacks?.onFontSizeChanged(fontSizeSp)
+        }
+    }
+
+    fun getFontSizeSp(): Float = fontSizeSp
+
+    fun scrollToBottom() {
+        if (scrollOffsetPx != 0f) {
+            scrollOffsetPx = 0f
+            invalidate()
+        }
+    }
+
+    fun requestFocusAndKeyboard() {
+        requestFocus()
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    fun hideKeyboard() {
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    private fun updateMetrics() {
+        val px =
+            TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP,
+                fontSizeSp,
+                resources.displayMetrics,
+            )
+        textPaint.textSize = px
+        textPaint.typeface = regularTypeface
+        cellWidth = textPaint.measureText("M").coerceAtLeast(6f)
+        val fm = textPaint.fontMetrics
+        cellHeight =
+            ceil((fm.descent - fm.ascent + fm.leading).toDouble()).toFloat().coerceAtLeast(10f)
+        cellBaseline = -fm.ascent
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        recomputeDimsIfLaidOut()
+    }
+
+    fun recomputeDimsIfLaidOut() {
+        val availW = (width - padH * 2).coerceAtLeast(0)
+        val availH = (height - padV * 2).coerceAtLeast(0)
+        if (availW <= 0 || availH <= 0) return
+        val cols = floor((availW / cellWidth).toDouble()).toInt().coerceIn(24, 240)
+        val rows = floor((availH / cellHeight).toDouble()).toInt().coerceIn(8, 120)
+        if (cols != lastReportedCols || rows != lastReportedRows) {
+            lastReportedCols = cols
+            lastReportedRows = rows
+            callbacks?.onDimensionsChanged(cols, rows)
+        }
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType =
+            InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
+        return TerminalInputConnection(this)
+    }
+
+    private inner class TerminalInputConnection(targetView: View) :
+        BaseInputConnection(targetView, false) {
+        private var composingText: String = ""
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composingText = ""
+            val str = text?.toString().orEmpty()
+            if (str.isNotEmpty()) {
+                dispatchTextFromIme(str)
+            }
+            return true
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val next = text?.toString().orEmpty()
+            // Send incremental diff immediately so terminal apps see characters live even on
+            // keyboards that compose words despite NO_SUGGESTIONS.
+            var common = 0
+            val minLen = composingText.length.coerceAtMost(next.length)
+            while (common < minLen && composingText[common] == next[common]) {
+                common++
+            }
+            val deletions = composingText.length - common
+            if (deletions > 0) {
+                dispatchRawInput("\u007F".repeat(deletions))
+            }
+            if (next.length > common) {
+                dispatchTextFromIme(next.substring(common))
+            }
+            composingText = next
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            composingText = ""
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            composingText = ""
+            if (beforeLength > 0) {
+                dispatchRawInput("\u007F".repeat(beforeLength))
+            }
+            if (afterLength > 0) {
+                dispatchRawInput("\u001B[3~".repeat(afterLength))
+            }
+            return true
+        }
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (handleHardwareKeyDown(event.keyCode, event)) {
+                    return true
+                }
+            }
+            return super.sendKeyEvent(event)
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (handleHardwareKeyDown(keyCode, event)) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun handleHardwareKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val special =
+            when (keyCode) {
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> TerminalKey.ENTER
+                KeyEvent.KEYCODE_DEL -> TerminalKey.BACKSPACE
+                KeyEvent.KEYCODE_FORWARD_DEL -> TerminalKey.DELETE
+                KeyEvent.KEYCODE_TAB -> TerminalKey.TAB
+                KeyEvent.KEYCODE_ESCAPE -> TerminalKey.ESCAPE
+                KeyEvent.KEYCODE_DPAD_UP -> TerminalKey.UP
+                KeyEvent.KEYCODE_DPAD_DOWN -> TerminalKey.DOWN
+                KeyEvent.KEYCODE_DPAD_LEFT -> TerminalKey.LEFT
+                KeyEvent.KEYCODE_DPAD_RIGHT -> TerminalKey.RIGHT
+                KeyEvent.KEYCODE_MOVE_HOME -> TerminalKey.HOME
+                KeyEvent.KEYCODE_MOVE_END -> TerminalKey.END
+                KeyEvent.KEYCODE_PAGE_UP -> TerminalKey.PAGE_UP
+                KeyEvent.KEYCODE_PAGE_DOWN -> TerminalKey.PAGE_DOWN
+                else -> null
+            }
+        if (special != null) {
+            val ctrl = event.isCtrlPressed || (callbacks?.consumeCtrl() == true)
+            val alt = event.isAltPressed || (callbacks?.consumeAlt() == true)
+            val seq =
+                KeyEncoder.encodeSpecial(
+                    key = special,
+                    applicationCursorKeys = terminal.applicationCursorKeys,
+                    ctrl = ctrl,
+                    alt = alt,
+                )
+            dispatchRawInput(seq)
+            return true
+        }
+
+        val unicode =
+            event.getUnicodeChar(
+                event.metaState and KeyEvent.META_CTRL_MASK.inv() and KeyEvent.META_ALT_MASK.inv()
+            )
+        if (unicode != 0 && !event.isSystem) {
+            val ch = unicode.toChar()
+            val ctrl = event.isCtrlPressed || (callbacks?.consumeCtrl() == true)
+            val alt = event.isAltPressed || (callbacks?.consumeAlt() == true)
+            dispatchRawInput(KeyEncoder.encodeText(ch.toString(), ctrl = ctrl, alt = alt))
+            return true
+        }
+        return false
+    }
+
+    private fun dispatchTextFromIme(str: String) {
+        val ctrl = callbacks?.consumeCtrl() == true
+        val alt = callbacks?.consumeAlt() == true
+        val encoded = KeyEncoder.encodeText(str, ctrl = ctrl, alt = alt)
+        dispatchRawInput(encoded)
+    }
+
+    private fun dispatchRawInput(data: String) {
+        if (data.isEmpty()) return
+        scrollToBottom()
+        callbacks?.onInput(data)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        var handled = scaleDetector.onTouchEvent(event)
+        if (!scaleDetector.isInProgress) {
+            handled = gestureDetector.onTouchEvent(event) || handled
+        }
+        return handled || super.onTouchEvent(event)
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            scrollOffsetPx = scroller.currY.toFloat().coerceIn(0f, maxScrollPx)
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Vt100Terminal.DEFAULT_BG)
+
+        val snap = terminal.snapshot()
+        val scrollbackCount = snap.scrollback.size
+        val totalRows = scrollbackCount + snap.rows
+        maxScrollPx =
+            if (snap.inAltScreen) {
+                0f
+            } else {
+                (scrollbackCount * cellHeight).coerceAtLeast(0f)
+            }
+        if (snap.inAltScreen) {
+            scrollOffsetPx = 0f
+        } else if (scrollOffsetPx > maxScrollPx) {
+            scrollOffsetPx = maxScrollPx
+        }
+
+        val topRowFloat = scrollbackCount - (scrollOffsetPx / cellHeight)
+        val firstRow = floor(topRowFloat.toDouble()).toInt().coerceAtLeast(0)
+        val visibleRows = ceil(((height - padV) / cellHeight).toDouble()).toInt() + 1
+        val lastRow = (firstRow + visibleRows).coerceAtMost(totalRows - 1)
+        val subPixelOffset = (topRowFloat - firstRow) * cellHeight
+
+        val runText = StringBuilder(snap.cols)
+        for (absRow in firstRow..lastRow) {
+            val rowCells =
+                if (absRow < scrollbackCount) {
+                    snap.scrollback[absRow]
+                } else {
+                    snap.grid[absRow - scrollbackCount]
+                }
+            val gridRow = absRow - scrollbackCount
+            val cursorCol = if (snap.cursorVisible && gridRow == snap.cursorY) snap.cursorX else -1
+            val yTop = padV + (absRow - firstRow) * cellHeight - subPixelOffset
+            val yBase = yTop + cellBaseline
+
+            var col = 0
+            val colCount = rowCells.size
+            while (col < colCount) {
+                val cell = rowCells[col]
+                if (cell.continuation) {
+                    col++
+                    continue
+                }
+                val isCursor = col == cursorCol
+                val st = cell.style
+
+                // Batch consecutive 1-width cells sharing identical style (excluding cursor & wide
+                // chars).
+                if (!isCursor && cell.width == 1) {
+                    runText.setLength(0)
+                    runText.append(cell.text)
+                    val startCol = col
+                    var endCol = col + 1
+                    while (endCol < colCount) {
+                        val next = rowCells[endCol]
+                        if (
+                            endCol == cursorCol ||
+                                next.continuation ||
+                                next.width != 1 ||
+                                next.style != st
+                        ) {
+                            break
+                        }
+                        runText.append(next.text)
+                        endCol++
+                    }
+                    drawRun(
+                        canvas = canvas,
+                        text = runText,
+                        startCol = startCol,
+                        spanCols = endCol - startCol,
+                        yTop = yTop,
+                        yBase = yBase,
+                        style = st,
+                        isCursor = false,
+                    )
+                    col = endCol
+                } else {
+                    runText.setLength(0)
+                    runText.append(cell.text)
+                    drawRun(
+                        canvas = canvas,
+                        text = runText,
+                        startCol = col,
+                        spanCols = cell.width.coerceAtLeast(1),
+                        yTop = yTop,
+                        yBase = yBase,
+                        style = st,
+                        isCursor = isCursor,
+                    )
+                    col += cell.width.coerceAtLeast(1)
+                }
+            }
+        }
+
+        // Subtle scrollback indicator pill if scrolled above live bottom.
+        if (scrollOffsetPx > cellHeight) {
+            val linesUp = (scrollOffsetPx / cellHeight).roundToInt()
+            val badge = "↑ $linesUp"
+            cursorPaint.color = 0xCC1D4273.toInt()
+            val bw = textPaint.measureText(badge) + dp(14f)
+            val bh = cellHeight + dp(6f)
+            val bx = width - bw - dp(10f)
+            val by = dp(8f).toFloat()
+            canvas.drawRoundRect(
+                bx,
+                by,
+                bx + bw,
+                by + bh,
+                dp(6f).toFloat(),
+                dp(6f).toFloat(),
+                cursorPaint,
+            )
+            textPaint.typeface = boldTypeface
+            textPaint.color = 0xFFE6E8F0.toInt()
+            textPaint.alpha = 255
+            textPaint.isUnderlineText = false
+            textPaint.isStrikeThruText = false
+            canvas.drawText(badge, bx + dp(7f), by + cellBaseline + dp(2f), textPaint)
+        }
+    }
+
+    private fun drawRun(
+        canvas: Canvas,
+        text: CharSequence,
+        startCol: Int,
+        spanCols: Int,
+        yTop: Float,
+        yBase: Float,
+        style: Vt100Terminal.CellStyle,
+        isCursor: Boolean,
+    ) {
+        val xLeft = padH + startCol * cellWidth
+        val xRight = xLeft + spanCols * cellWidth
+
+        var fg = if (style.fg != Vt100Terminal.COLOR_DEFAULT) style.fg else Vt100Terminal.DEFAULT_FG
+        var bg = style.bg
+        if (style.inverse || isCursor) {
+            val oldFg = fg
+            fg = if (bg != Vt100Terminal.COLOR_DEFAULT) bg else Vt100Terminal.DEFAULT_BG
+            bg = oldFg
+        }
+
+        if (bg != Vt100Terminal.COLOR_DEFAULT) {
+            bgPaint.color = bg
+            canvas.drawRect(xLeft, yTop, xRight, yTop + cellHeight, bgPaint)
+        }
+
+        // Skip drawing pure whitespace when there is no underline/strike.
+        if (!style.underline && !style.strike && isAllSpaces(text)) {
+            return
+        }
+
+        textPaint.typeface =
+            when {
+                style.bold && style.italic -> boldItalicTypeface
+                style.bold -> boldTypeface
+                style.italic -> italicTypeface
+                else -> regularTypeface
+            }
+        textPaint.color = fg
+        textPaint.alpha = if (style.dim) 165 else 255
+        textPaint.isUnderlineText = style.underline
+        textPaint.isStrikeThruText = style.strike
+        canvas.drawText(text, 0, text.length, xLeft, yBase, textPaint)
+    }
+
+    private fun isAllSpaces(cs: CharSequence): Boolean {
+        for (i in 0 until cs.length) {
+            if (cs[i] != ' ') return false
+        }
+        return true
+    }
+
+    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
+}

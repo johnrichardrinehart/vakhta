@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Deep obsidian bridge-watch background with subtle radar reticle rings. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <path android:fillColor="#090C14" android:pathData="M0,0 H108 V108 H0 Z"/>
+  <!-- Soft ambient lighthouse sweep behind the watch beacon -->
+  <path android:fillColor="#111C33" android:pathData="M54,47 L2,0 H106 Z"/>
+  <path android:fillColor="#0D1526" android:pathData="M54,54 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0"/>
+  <!-- Subtle concentric radar rings -->
+  <path android:strokeColor="#1D2C4A" android:strokeWidth="1.2" android:pathData="M54,54 m-22,0 a22,22 0 1,0 44,0 a22,22 0 1,0 -44,0"/>
+  <path android:strokeColor="#16223B" android:strokeWidth="1.0" android:pathData="M54,54 m-35,0 a35,35 0 1,0 70,0 a35,35 0 1,0 -70,0"/>
+  <path android:strokeColor="#111B30" android:strokeWidth="0.9" android:pathData="M54,54 m-48,0 a48,48 0 1,0 96,0 a48,48 0 1,0 -96,0"/>
+  <!-- Faint compass hairlines -->
+  <path android:strokeColor="#18243D" android:strokeWidth="0.8" android:pathData="M54,0 V108 M0,54 H108"/>
+</vector>
