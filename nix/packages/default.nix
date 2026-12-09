@@ -37,6 +37,7 @@
           import ./android.nix {
             pkgs = android.androidPkgs;
             inherit android;
+            inherit (inputs) self;
           }
         else
           { };

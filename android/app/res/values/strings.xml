@@ -2,6 +2,9 @@
 <resources>
   <string name="app_name">vakhta</string>
   <string name="app_subtitle">ephemeral sandbox shell</string>
+  <string name="build_info_desc">Build metadata</string>
+  <string name="copy_build_info">Copy</string>
+  <string name="copied_build_info">Copied build metadata</string>
   <string name="request_title">Request Shell Access</string>
   <string name="server_url_label">Server URL</string>
   <string name="server_url_default">https://vakhta.johnrinehart.dev</string>

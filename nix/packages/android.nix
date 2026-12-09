@@ -2,6 +2,7 @@
 {
   pkgs,
   android,
+  self ? { },
 }:
 let
   inherit (pkgs)
@@ -15,10 +16,20 @@ let
     gnugrep
     ;
 
+  rawLastMod = self.lastModifiedDate or "19700101000000";
+  commitTimestampUtc =
+    if builtins.stringLength rawLastMod == 14 then
+      "${builtins.substring 0 4 rawLastMod}-${builtins.substring 4 2 rawLastMod}-${builtins.substring 6 2 rawLastMod}T${builtins.substring 8 2 rawLastMod}:${builtins.substring 10 2 rawLastMod}:${builtins.substring 12 2 rawLastMod}Z"
+    else
+      rawLastMod;
+  gitShortRev = self.shortRev or self.dirtyShortRev or "unknown";
+  gitFullRev = self.rev or self.dirtyRev or "unknown";
+  gitDirty = !(self ? rev);
+
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
     version = "0.1.0";
-    versionCode = 1;
+    versionCode = 2;
 
     src = lib.fileset.toSource {
       root = ../..;
@@ -37,7 +48,23 @@ let
     buildPhase = ''
       runHook preBuild
 
-      mkdir -p build/gen build/classes build/dex
+      mkdir -p build/gen/dev/johnrinehart/vakhta build/classes build/dex
+
+      cat > build/gen/dev/johnrinehart/vakhta/BuildMetadata.java <<'EOF'
+package dev.johnrinehart.vakhta;
+
+public final class BuildMetadata {
+    public static final String VERSION_NAME = "0.1.0";
+    public static final int VERSION_CODE = 2;
+    public static final String GIT_SHORT_REV = "${gitShortRev}";
+    public static final String GIT_FULL_REV = "${gitFullRev}";
+    public static final boolean GIT_DIRTY = ${if gitDirty then "true" else "false"};
+    public static final String COMMIT_TIMESTAMP_UTC = "${commitTimestampUtc}";
+    public static final int MIN_SDK = ${toString android.minSdk};
+    public static final int TARGET_SDK = ${toString android.targetSdk};
+    public static final String COMPILE_SDK = "${android.compileSdk}";
+}
+EOF
 
       ${android.buildTools}/aapt2 compile --dir android/app/res -o build/resources.zip
       ${android.buildTools}/aapt2 link \

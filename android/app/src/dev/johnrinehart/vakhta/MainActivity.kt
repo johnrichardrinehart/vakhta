@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -25,12 +26,15 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import dev.johnrinehart.vakhta.core.BuildInfoSnapshot
 import dev.johnrinehart.vakhta.core.KeyEncoder
 import dev.johnrinehart.vakhta.core.KnockProfile
 import dev.johnrinehart.vakhta.core.KnockRequest
@@ -55,6 +59,8 @@ class MainActivity : Activity(), SessionController.Listener {
     private lateinit var waitingCard: LinearLayout
 
     // Onboarding controls
+    private lateinit var infoBtn: ImageButton
+    private var buildInfoPopup: PopupWindow? = null
     private lateinit var serverRow: LinearLayout
     private lateinit var serverUrlInput: EditText
     private lateinit var profileSpinner: Spinner
@@ -175,6 +181,8 @@ class MainActivity : Activity(), SessionController.Listener {
     }
 
     override fun onDestroy() {
+        buildInfoPopup?.dismiss()
+        buildInfoPopup = null
         profileFlashRunnable?.let { mainHandler.removeCallbacks(it) }
         super.onDestroy()
     }
@@ -302,6 +310,18 @@ class MainActivity : Activity(), SessionController.Listener {
                 setTextColor(getColor(R.color.muted))
             }
         )
+        infoBtn =
+            ImageButton(this).apply {
+                setImageResource(R.drawable.ic_info)
+                contentDescription = getString(R.string.build_info_desc)
+                tooltipText = currentBuildInfo().compactTooltipText()
+                setBackgroundResource(R.drawable.bg_btn)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                layoutParams =
+                    LinearLayout.LayoutParams(dp(36f), dp(36f)).apply { marginEnd = dp(6f) }
+                setOnClickListener { toggleBuildInfoTooltip(this) }
+            }
         val serverToggleBtn =
             smallButton("Server", R.drawable.bg_btn, getColor(R.color.cyan)) {
                 serverRow.visibility =
@@ -309,6 +329,7 @@ class MainActivity : Activity(), SessionController.Listener {
             }
         header.addView(logo)
         header.addView(titleCol)
+        header.addView(infoBtn)
         header.addView(serverToggleBtn)
         outer.addView(header, matchWrap())
 
@@ -1040,6 +1061,7 @@ class MainActivity : Activity(), SessionController.Listener {
                         val shortFp = id.fingerprint.take(23)
                         mainHandler.post {
                             hardwareIdentity = id
+                            infoBtn.tooltipText = currentBuildInfo().compactTooltipText()
                             hwStatusText.text =
                                 "${id.securityLabel} key ready · $shortFp… (tap to copy PEM)"
                         }
@@ -1066,6 +1088,97 @@ class MainActivity : Activity(), SessionController.Listener {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
+    }
+
+    private fun currentBuildInfo(): BuildInfoSnapshot {
+        val hwSummary =
+            hardwareIdentity?.let { "${it.securityLabel} · ${it.fingerprint.take(19)}…" }
+        return BuildInfoSnapshot(
+            versionName = BuildMetadata.VERSION_NAME,
+            versionCode = BuildMetadata.VERSION_CODE,
+            gitShortRev = BuildMetadata.GIT_SHORT_REV,
+            gitFullRev = BuildMetadata.GIT_FULL_REV,
+            gitDirty = BuildMetadata.GIT_DIRTY,
+            commitTimestampUtc = BuildMetadata.COMMIT_TIMESTAMP_UTC,
+            minSdk = BuildMetadata.MIN_SDK,
+            targetSdk = BuildMetadata.TARGET_SDK,
+            compileSdk = BuildMetadata.COMPILE_SDK,
+            hardwareSummary = hwSummary,
+        )
+    }
+
+    private fun toggleBuildInfoTooltip(anchor: View) {
+        val existing = buildInfoPopup
+        if (existing != null && existing.isShowing) {
+            existing.dismiss()
+            buildInfoPopup = null
+            return
+        }
+
+        val info = currentBuildInfo()
+        val detail = info.detailedTooltipText()
+        anchor.tooltipText = info.compactTooltipText()
+
+        val card =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_card)
+                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                elevation = dp(8f).toFloat()
+            }
+        val titleRow =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = matchWrapWithBottom(dp(6f))
+            }
+        titleRow.addView(
+            TextView(this).apply {
+                text = getString(R.string.build_info_desc)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 12f
+                setTextColor(getColor(R.color.cyan))
+                layoutParams =
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        titleRow.addView(
+            smallButton(
+                getString(R.string.copy_build_info),
+                R.drawable.bg_btn,
+                getColor(R.color.text),
+            ) {
+                copyToClipboard("vakhta build info", detail)
+                Toast.makeText(this, getString(R.string.copied_build_info), Toast.LENGTH_SHORT)
+                    .show()
+            }
+        )
+        card.addView(titleRow)
+        card.addView(
+            TextView(this).apply {
+                text = detail
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.text))
+                setLineSpacing(dp(2f).toFloat(), 1f)
+            },
+            matchWrap(),
+        )
+
+        val maxWidth = (resources.displayMetrics.widthPixels - dp(28f)).coerceAtLeast(dp(240f))
+        val popup =
+            PopupWindow(card, maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                isOutsideTouchable = true
+                elevation = dp(10f).toFloat()
+                setOnDismissListener {
+                    if (buildInfoPopup === this) {
+                        buildInfoPopup = null
+                    }
+                }
+            }
+        buildInfoPopup = popup
+        popup.showAsDropDown(anchor, -(maxWidth - anchor.width), dp(6f))
     }
 
     private fun showPermissionsDialog() {

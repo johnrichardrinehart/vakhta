@@ -4,6 +4,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.time.ZoneId
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -20,6 +21,7 @@ fun main() {
     testMiniJson()
     testProtocolModelsAndUrls()
     testHardwareDeviceProtocol()
+    testBuildMetadataFormatting()
     testProfilesRoundtrip()
     testSseParser()
     testUdpRelayFrame()
@@ -221,6 +223,37 @@ private fun testHardwareDeviceProtocol() {
     assertEquals("tkt-1", exResp.relayTicket)
     assertEquals("tab-000009", exResp.request.requestId)
     assertEquals("approved", exResp.request.status)
+}
+
+private fun testBuildMetadataFormatting() {
+    val clean =
+        BuildInfoSnapshot(
+            versionName = "0.1.0",
+            versionCode = 2,
+            gitShortRev = "1604bbd",
+            gitFullRev = "1604bbd9cf89bd69c84f57fda6e30d74b24c4971",
+            gitDirty = false,
+            commitTimestampUtc = "2026-12-09T15:52:00Z",
+            minSdk = 28,
+            targetSdk = 36,
+            compileSdk = "36",
+            hardwareSummary = "StrongBox · sha256:abcdef123456…",
+        )
+    assertEquals(
+        "vakhta 0.1.0 (2) · 1604bbd · 2026-12-09T15:52:00Z",
+        clean.compactTooltipText(),
+    )
+    val detail = clean.detailedTooltipText(ZoneId.of("America/New_York"))
+    assertTrue(detail.contains("vakhta 0.1.0 (build 2)"))
+    assertTrue(detail.contains("commit: 1604bbd"))
+    assertTrue(detail.contains("built:  2026-12-09T15:52:00Z"))
+    assertTrue(detail.contains("local:  2026-12-09 10:52:00 EST (-05:00)"))
+    assertTrue(detail.contains("sdk:    min 28 · target 36 · compile 36"))
+    assertTrue(detail.contains("hw key: StrongBox · sha256:abcdef123456…"))
+
+    val dirty = clean.copy(gitDirty = true, hardwareSummary = null)
+    assertTrue(dirty.compactTooltipText().contains("1604bbd-dirty"))
+    assertFalse(dirty.detailedTooltipText(ZoneId.of("UTC")).contains("hw key:"))
 }
 
 private fun testProfilesRoundtrip() {
