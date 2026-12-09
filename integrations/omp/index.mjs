@@ -234,7 +234,7 @@ function isConversationalDelta(delta) {
   return false;
 }
 
-export default function vakhtaExtension(pi, testOptions = {}) {
+export default async function vakhtaExtension(pi, testOptions = {}) {
   const cliOptions = {
     bin: testOptions.bin,
     env: testOptions.env,
@@ -271,6 +271,11 @@ export default function vakhtaExtension(pi, testOptions = {}) {
 
   // Exclusive driver takeover state (active in native write mode)
   let driverState = null;
+
+  // Ambient unattached LLM shim so `vakhta/<models>` are populated at omp startup
+  // (before `enabledModels: ["vakhta/*"]` resolution) and remain available when detached.
+  let ambientShimHandle = null;
+  let ambientProviderConfig = null;
 
   // Native session mirror state
   let nativeMirrorActive = false;
@@ -647,7 +652,17 @@ export default function vakhtaExtension(pi, testOptions = {}) {
       }
     }
 
-    if (typeof pi.unregisterProvider === "function") {
+    if (
+      !options.shuttingDown &&
+      ambientProviderConfig &&
+      typeof pi.registerProvider === "function"
+    ) {
+      try {
+        pi.registerProvider("vakhta", ambientProviderConfig);
+      } catch {
+        // Best-effort restore of ambient vakhta provider.
+      }
+    } else if (typeof pi.unregisterProvider === "function") {
       for (const providerName of drv.registeredProviders) {
         try {
           pi.unregisterProvider(providerName);
@@ -700,7 +715,10 @@ export default function vakhtaExtension(pi, testOptions = {}) {
     );
 
     if (driverState) {
-      await teardownDriver(ctx, { leaseLost: Boolean(options.leaseLost) });
+      await teardownDriver(ctx, {
+        leaseLost: Boolean(options.leaseLost),
+        shuttingDown: Boolean(options.shuttingDown),
+      });
     }
 
     stopStream();
@@ -1902,6 +1920,48 @@ export default function vakhtaExtension(pi, testOptions = {}) {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    await detach(ctx, { silent: true, skipSessionRestore: true });
+    await detach(ctx, {
+      silent: true,
+      skipSessionRestore: true,
+      shuttingDown: true,
+    });
+    if (ambientShimHandle) {
+      try {
+        ambientShimHandle.stop();
+      } catch {
+        // Ignore teardown errors.
+      }
+      ambientShimHandle = null;
+      ambientProviderConfig = null;
+    }
   });
+
+  // Eagerly query vakhtad's brokered LLM routes during extension load so omp's
+  // ModelRegistry has `vakhta/<models>` populated before initial default model
+  // and `enabledModels` resolution runs.
+  if (
+    typeof pi.registerProvider === "function" &&
+    testOptions.eagerProvider !== false
+  ) {
+    try {
+      const shim = await spawnLlmShim("llm-gateway", {
+        ...cliOptions,
+        timeoutMs: testOptions.eagerShimTimeoutMs ?? 3_000,
+      });
+      const routes = Array.isArray(shim.info?.routes) ? shim.info.routes : [];
+      const unifiedCfg = buildUnifiedVakhtaProviderConfig(
+        routes,
+        shim.info?.local_token,
+      );
+      if (unifiedCfg) {
+        ambientShimHandle = shim;
+        ambientProviderConfig = unifiedCfg;
+        pi.registerProvider("vakhta", unifiedCfg);
+      } else {
+        shim.stop();
+      }
+    } catch {
+      // Control plane may be offline or unconfigured at startup; stay silent.
+    }
+  }
 }

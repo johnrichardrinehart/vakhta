@@ -1020,7 +1020,7 @@ describe("vakhta omp extension lifecycle", () => {
     };
 
     try {
-      vakhtaExtension(harness.pi, {
+      await vakhtaExtension(harness.pi, {
         bin: mockBin,
         env: {
           PATH: process.env.PATH,
@@ -1031,6 +1031,17 @@ describe("vakhta omp extension lifecycle", () => {
         blobsDir: join(dir, "blobs"),
         driverHeartbeatIntervalMs: 60_000,
       });
+
+      // 0. Eager startup registration already populated vakhta/<models> before attach!
+      assert.ok(
+        registeredProviders.has("vakhta"),
+        "expected eager vakhta provider registration during extension load",
+      );
+      assert.ok(
+        registeredProviders
+          .get("vakhta")
+          .models.some((m) => m.id === "claude-opus-5-5"),
+      );
 
       await harness.emit("session_start", {});
       const vakhtaCmd = harness.commands.get("vakhta");
@@ -1113,10 +1124,17 @@ describe("vakhta omp extension lifecycle", () => {
       await vakhtaCmd.handler("tools remote", harness.ctx);
       assert.deepEqual(activeTools, ["host_exec", "host_fs_read", "vakhta"]);
 
-      // 8. Detach releases lease, restores local tools, unregisters provider, restores model & local session
+      // 8. Detach releases lease, restores local tools, keeps ambient vakhta provider, restores model & local session
       await vakhtaCmd.handler("detach", harness.ctx);
       assert.deepEqual(activeTools, ["bash", "read", "write", "vakhta"]);
-      assert.deepEqual(unregisteredProviders, ["vakhta"]);
+      assert.ok(
+        registeredProviders.has("vakhta"),
+        "ambient vakhta provider should stay registered after detach",
+      );
+      assert.ok(
+        registeredProviders.get("vakhta").baseUrl.includes("/s/llm-gateway/"),
+        "ambient vakhta provider should point back to llm-gateway after detach",
+      );
       assert.equal(currentModel.id, "gemini-4-carbon");
       assert.equal(
         switchedPaths[switchedPaths.length - 1],
