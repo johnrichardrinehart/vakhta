@@ -158,6 +158,7 @@
             pkgs.bashInteractive
             pkgs.coreutils
             pkgs.nodejs
+            pkgs.python3
           ];
           text = ''
             exec ${inputs.llm-agents.packages.${system}.omp}/bin/omp \
