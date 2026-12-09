@@ -7,16 +7,16 @@ use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
+use rcgen::{CertificateParams, DnType, KeyPair, SanType, PKCS_ECDSA_P384_SHA384};
 use reqwest::Method;
 use rustls::crypto::aws_lc_rs;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
-    CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient, build_auth_headers,
-    fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
+    build_auth_headers, fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
     get_raw_bytes_with_headers, parse_budget_report_value, parse_public_routes_value,
-    post_raw_bytes_with_headers, send_json_request_with_headers,
+    post_raw_bytes_with_headers, send_json_request_with_headers, CliError, ClientConnectionConfig,
+    LlmLoopbackShim, VakhtaClient,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -110,9 +110,36 @@ enum Commands {
 
     /// List sessions grouped by classification group and facet.
     Sessions {
+        /// Filter sessions by a user-assigned tag.
+        #[arg(long)]
+        tag: Option<String>,
         /// Output raw JSON instead of grouped human-readable text.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Add, remove, or replace arbitrary tags on a session (triggers default tag-share rules).
+    Tag {
+        /// Session identifier.
+        id: String,
+        /// Tag(s) to add (repeatable).
+        #[arg(long = "add")]
+        add: Vec<String>,
+        /// Tag(s) to remove (repeatable).
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+        /// Replace all tags on the session with this set (comma-separated or repeatable).
+        #[arg(long = "set", value_delimiter = ',')]
+        set: Option<Vec<String>>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage session shares and tag-based default sharing rules.
+    Share {
+        #[command(subcommand)]
+        action: ShareCommands,
     },
 
     /// List registered execution runners and heartbeat status.
@@ -493,7 +520,89 @@ enum DriverCommands {
         /// Optional release summary.
         #[arg(long)]
         summary: Option<String>,
+        /// Automatically restack and continue an interrupted turn on an eligible runner host.
+        #[arg(long)]
+        resume_on_runner: bool,
+        /// Optional explicit continuation prompt when `--resume-on-runner` is set.
+        #[arg(long)]
+        continuation_prompt: Option<String>,
         /// Output compact JSON response (always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShareCommands {
+    /// Share a specific session with another SPIFFE principal.
+    Add {
+        /// Session identifier.
+        session_id: String,
+        /// Grantee SPIFFE ID (e.g. `spiffe://vakhta.internal/human/alice`).
+        grantee_spiffe_id: String,
+        /// Share mode (`read_only` or `collaborative`).
+        #[arg(long, default_value = "read_only")]
+        mode: String,
+        /// Billing mode for collaborative shares (`marginal_split`, `entire_session_split`, `per_turn_actor`).
+        #[arg(long)]
+        billing_mode: Option<String>,
+        /// Grantee cost percentage (`0..=100`, collaborative shares).
+        #[arg(long, default_value_t = 0)]
+        cost_pct: u8,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active and historical shares on a session.
+    List {
+        /// Session identifier.
+        session_id: String,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage default sharing rules triggered automatically by session tags.
+    TagRule {
+        #[command(subcommand)]
+        action: TagShareRuleCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TagShareRuleCommands {
+    /// Create or update a default sharing rule for sessions tagged with `<tag>`.
+    Add {
+        /// Session tag name (e.g. `foo` or `bar`).
+        tag: String,
+        /// Grantee SPIFFE ID (e.g. `spiffe://vakhta.internal/human/alice`).
+        grantee_spiffe_id: String,
+        /// Share mode (`read_only` or `collaborative`).
+        #[arg(long, default_value = "read_only")]
+        mode: String,
+        /// Billing mode for collaborative rules (`marginal_split`, `entire_session_split`, `per_turn_actor`).
+        #[arg(long)]
+        billing_mode: Option<String>,
+        /// Grantee cost percentage (`0..=100`; `0` auto-activates collaborative shares).
+        #[arg(long, default_value_t = 0)]
+        cost_pct: u8,
+        /// Do not backfill existing sessions already carrying this tag.
+        #[arg(long)]
+        no_apply_existing: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List your tag-based default sharing rules.
+    List {
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a tag-based default sharing rule by rule ID.
+    Rm {
+        /// Tag share rule identifier.
+        rule_id: String,
+        /// Output raw JSON response.
         #[arg(long)]
         json: bool,
     },
@@ -596,6 +705,9 @@ struct NewSessionArgs {
     /// Optional initial classification facet.
     #[arg(long)]
     facet: Option<String>,
+    /// Arbitrary session tag(s) to assign on creation (repeatable).
+    #[arg(long = "tag")]
+    tags: Vec<String>,
     /// Attach to the SSE event stream immediately after creation.
     #[arg(long, conflicts_with = "pty")]
     attach: bool,
@@ -2297,6 +2409,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(cls) = classification {
                 body.insert("classification".to_string(), serde_json::to_value(cls)?);
             }
+            if !args.tags.is_empty() {
+                body.insert("tags".to_string(), json!(args.tags));
+            }
 
             let resp = send_json_request_with_headers(
                 &client,
@@ -2406,15 +2521,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 println!("Unpinned {sid}");
             }
         }
-        Commands::Sessions { json: as_json } => {
-            let val = send_json_request_with_headers(
-                &client,
-                Method::GET,
-                "/v1/sessions",
-                None,
-                &auth_headers,
-            )
-            .await?;
+        Commands::Sessions { tag, json: as_json } => {
+            let path = match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) => format!("/v1/sessions?tag={}", percent_encode_query(t)),
+                None => "/v1/sessions".to_string(),
+            };
+            let val =
+                send_json_request_with_headers(&client, Method::GET, &path, None, &auth_headers)
+                    .await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
@@ -2425,6 +2539,210 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 );
             }
         }
+        Commands::Tag {
+            id,
+            add,
+            remove,
+            set,
+            json: as_json,
+        } => {
+            let mut body = serde_json::Map::new();
+            if !add.is_empty() {
+                body.insert("add".to_string(), json!(add));
+            }
+            if !remove.is_empty() {
+                body.insert("remove".to_string(), json!(remove));
+            }
+            if let Some(replace) = set {
+                body.insert("replace".to_string(), json!(replace));
+            }
+            let val = send_json_request_with_headers(
+                &client,
+                Method::POST,
+                &format!("/v1/sessions/{id}/tags"),
+                Some(Value::Object(body)),
+                &auth_headers,
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let tags: Vec<&str> = val["session"]["tags"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let applied = val["applied_tag_shares"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                println!(
+                    "Updated tags for {id}: [{}] ({applied} default share(s) active)",
+                    tags.join(", ")
+                );
+            }
+        }
+        Commands::Share { action } => match action {
+            ShareCommands::Add {
+                session_id,
+                grantee_spiffe_id,
+                mode,
+                billing_mode,
+                cost_pct,
+                json: as_json,
+            } => {
+                let mut body = serde_json::Map::new();
+                body.insert("grantee_spiffe_id".to_string(), json!(grantee_spiffe_id));
+                body.insert("mode".to_string(), json!(mode));
+                body.insert("grantee_cost_pct".to_string(), json!(cost_pct));
+                if let Some(bm) = billing_mode {
+                    body.insert("billing_mode".to_string(), json!(bm));
+                }
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{session_id}/shares"),
+                    Some(Value::Object(body)),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!(
+                        "Shared {session_id} with {} (share_id={}, mode={}, status={})",
+                        val["grantee_spiffe_id"]
+                            .as_str()
+                            .unwrap_or(&grantee_spiffe_id),
+                        val["share_id"].as_str().unwrap_or("-"),
+                        val["mode"].as_str().unwrap_or(&mode),
+                        val["status"].as_str().unwrap_or("-")
+                    );
+                }
+            }
+            ShareCommands::List {
+                session_id,
+                json: as_json,
+            } => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    &format!("/v1/sessions/{session_id}/shares"),
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let list = val.as_array().cloned().unwrap_or_default();
+                    if list.is_empty() {
+                        println!("No shares for {session_id}.");
+                    } else {
+                        for s in list {
+                            println!(
+                                "{}  {}  mode={}  status={}",
+                                s["share_id"].as_str().unwrap_or("-"),
+                                s["grantee_spiffe_id"].as_str().unwrap_or("-"),
+                                s["mode"].as_str().unwrap_or("-"),
+                                s["status"].as_str().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+            }
+            ShareCommands::TagRule { action } => match action {
+                TagShareRuleCommands::Add {
+                    tag,
+                    grantee_spiffe_id,
+                    mode,
+                    billing_mode,
+                    cost_pct,
+                    no_apply_existing,
+                    json: as_json,
+                } => {
+                    let mut body = serde_json::Map::new();
+                    body.insert("tag".to_string(), json!(tag));
+                    body.insert("grantee_spiffe_id".to_string(), json!(grantee_spiffe_id));
+                    body.insert("mode".to_string(), json!(mode));
+                    body.insert("grantee_cost_pct".to_string(), json!(cost_pct));
+                    body.insert("apply_existing".to_string(), json!(!no_apply_existing));
+                    if let Some(bm) = billing_mode {
+                        body.insert("billing_mode".to_string(), json!(bm));
+                    }
+                    let val = send_json_request_with_headers(
+                        &client,
+                        Method::POST,
+                        "/v1/shares/tag-rules",
+                        Some(Value::Object(body)),
+                        &auth_headers,
+                    )
+                    .await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&val)?);
+                    } else {
+                        let applied = val["applied_sessions"]
+                            .as_array()
+                            .map(Vec::len)
+                            .unwrap_or(0);
+                        println!(
+                            "Saved tag share rule {} (tag={}, grantee={}, mode={}, applied to {applied} existing session(s))",
+                            val["rule"]["rule_id"].as_str().unwrap_or("-"),
+                            val["rule"]["tag"].as_str().unwrap_or(&tag),
+                            val["rule"]["grantee_spiffe_id"]
+                                .as_str()
+                                .unwrap_or(&grantee_spiffe_id),
+                            val["rule"]["mode"].as_str().unwrap_or(&mode)
+                        );
+                    }
+                }
+                TagShareRuleCommands::List { json: as_json } => {
+                    let val = send_json_request_with_headers(
+                        &client,
+                        Method::GET,
+                        "/v1/shares/tag-rules",
+                        None,
+                        &auth_headers,
+                    )
+                    .await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&val)?);
+                    } else {
+                        let list = val.as_array().cloned().unwrap_or_default();
+                        if list.is_empty() {
+                            println!("No default tag share rules configured.");
+                        } else {
+                            for r in list {
+                                println!(
+                                    "{}  tag={}  grantee={}  mode={}",
+                                    r["rule_id"].as_str().unwrap_or("-"),
+                                    r["tag"].as_str().unwrap_or("-"),
+                                    r["grantee_spiffe_id"].as_str().unwrap_or("-"),
+                                    r["mode"].as_str().unwrap_or("-")
+                                );
+                            }
+                        }
+                    }
+                }
+                TagShareRuleCommands::Rm {
+                    rule_id,
+                    json: as_json,
+                } => {
+                    let val = send_json_request_with_headers(
+                        &client,
+                        Method::DELETE,
+                        &format!("/v1/shares/tag-rules/{rule_id}"),
+                        None,
+                        &auth_headers,
+                    )
+                    .await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&val)?);
+                    } else {
+                        println!("Deleted tag share rule {rule_id}");
+                    }
+                }
+            },
+        },
         Commands::Runners { json: as_json } => {
             let val = send_json_request_with_headers(
                 &client,
@@ -3397,6 +3715,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 epoch,
                 checkpoint_file,
                 summary,
+                resume_on_runner,
+                continuation_prompt,
                 json: _,
             } => {
                 let checkpoint_text = match checkpoint_file {
@@ -3414,6 +3734,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         "epoch": epoch,
                         "checkpoint_text": checkpoint_text,
                         "summary": summary,
+                        "resume_on_runner": resume_on_runner,
+                        "continuation_prompt": continuation_prompt,
                     })),
                     &auth_headers,
                 )
@@ -3625,7 +3947,13 @@ mod tests {
     #[test]
     fn parses_all_required_subcommands() {
         let cli = Cli::try_parse_from(["vakhta", "sessions"]).expect("sessions");
-        assert!(matches!(cli.command, Commands::Sessions { json: false }));
+        assert!(matches!(
+            cli.command,
+            Commands::Sessions {
+                tag: None,
+                json: false
+            }
+        ));
 
         let cli = Cli::try_parse_from([
             "vakhta",
@@ -3645,7 +3973,13 @@ mod tests {
         assert!(cli.tls_ca.is_some());
         assert!(cli.tls_cert.is_some());
         assert!(cli.tls_key.is_some());
-        assert!(matches!(cli.command, Commands::Sessions { json: true }));
+        assert!(matches!(
+            cli.command,
+            Commands::Sessions {
+                tag: None,
+                json: true
+            }
+        ));
 
         let cli = Cli::try_parse_from([
             "vakhta", "attach", "sess-1", "--pty", "--cmd", "echo hi", "--rows", "40", "--cols",
@@ -4368,11 +4702,9 @@ mod tests {
             tool_name: None,
             payload: json!({ "host_id": "uz801-0", "model": "claude-sonnet-5-5" }),
         };
-        assert!(
-            render
-                .render_chunk(&start)
-                .contains("running turn on uz801-0")
-        );
+        assert!(render
+            .render_chunk(&start)
+            .contains("running turn on uz801-0"));
 
         let think = SessionStreamChunk {
             kind: StreamChunkKind::ThinkingDelta,

@@ -12,7 +12,7 @@ use thiserror::Error;
 use vakhta_core::identity::{SpiffeIdentity, SpiffePrincipal};
 use vakhta_storage::pg::{
     AuthzPrincipalRecord, CedarPolicyRecord, PermissionBundleRecord, PrincipalGrantRecord,
-    SessionShareRecord,
+    SessionShareRecord, TagShareRuleRecord,
 };
 
 /// Default local human principal used when running in local/non-mTLS single-user mode.
@@ -306,6 +306,7 @@ pub struct AuthzPolicyState {
     pub grants: BTreeMap<String, PrincipalGrantRecord>,
     pub cedar_policies: BTreeMap<String, CedarPolicyRecord>,
     pub session_shares: BTreeMap<String, SessionShareRecord>,
+    pub tag_share_rules: BTreeMap<String, TagShareRuleRecord>,
 }
 
 impl AuthzPolicyState {

@@ -12,9 +12,9 @@ use vakhta_core::broker::{
 };
 use vakhta_core::classifier::{CorrectionExample, HumanOverrides, SessionClassification};
 use vakhta_core::memory::{
-    EvidenceEntry, EvidenceKey, FeedbackDimension, FeedbackKind, MemoryNote, MemoryQuery, NoteId,
-    Opinion, Provenance, QuarantineStatus, RankedMemory, ReputationEvent, ReputationEventKey,
-    Scope, Tombstone, TombstoneReason, cosine_similarity_unit, decay_evidence,
+    cosine_similarity_unit, decay_evidence, EvidenceEntry, EvidenceKey, FeedbackDimension,
+    FeedbackKind, MemoryNote, MemoryQuery, NoteId, Opinion, Provenance, QuarantineStatus,
+    RankedMemory, ReputationEvent, ReputationEventKey, Scope, Tombstone, TombstoneReason,
 };
 use vakhta_core::session::{
     DeltaKind, Epoch, HostId, SemanticDelta, SessionId, SessionState, SessionStatus, SteeringIntent,
@@ -25,7 +25,7 @@ use crate::{
     MIGRATION_001_INIT, MIGRATION_002_HYBRID_RRF, MIGRATION_003_LLM_BUDGETS,
     MIGRATION_004_LLM_DYNAMIC_CONFIG, MIGRATION_005_LLM_OAUTH_TOKENS,
     MIGRATION_006_LLM_CREDENTIAL_ACCOUNT_FINGERPRINT, MIGRATION_007_MULTI_USER_AUTHZ,
-    MIGRATION_008_SESSION_HOST_PIN,
+    MIGRATION_008_SESSION_HOST_PIN, MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES,
 };
 
 /// Fixed embedding dimension stored in PostgreSQL `halfvec(384)` columns.
@@ -336,6 +336,25 @@ pub struct SessionShareRecord {
     pub revoked_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_reason: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Tag-based default sharing rule stored in PostgreSQL `session_tag_share_rules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagShareRuleRecord {
+    pub rule_id: String,
+    pub owner_spiffe_id: String,
+    pub tag: String,
+    pub grantee_spiffe_id: String,
+    /// `"read_only"` or `"collaborative"`.
+    pub mode: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// `"none"`, `"entire_session_split"`, `"marginal_split"`, or `"per_turn_actor"`.
+    pub billing_mode: String,
+    /// Grantee share percentage (`0..=100`).
+    pub grantee_cost_pct: u8,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -928,6 +947,10 @@ impl PgProjectionStore {
             .batch_execute(MIGRATION_008_SESSION_HOST_PIN)
             .await
             .map_err(pg_err)?;
+        client
+            .batch_execute(MIGRATION_009_SESSION_TAGS_AND_DEFAULT_SHARES)
+            .await
+            .map_err(pg_err)?;
         Ok(())
     }
 
@@ -938,6 +961,7 @@ impl PgProjectionStore {
         embedding: &[f32],
     ) -> Result<(), StorageError> {
         let emb_json = serde_json::to_value(embedding)?;
+        let tags_json = serde_json::to_value(&session.tags)?;
         let parent_id = session.parent_session_id.as_ref().map(SessionId::as_str);
         let root_id = session.root_session_id.as_ref().map(SessionId::as_str);
         let pinned_host = session.pinned_host_id.as_ref().map(HostId::as_str);
@@ -951,9 +975,9 @@ impl PgProjectionStore {
                     checkpoint_cas_digest, embedding, created_at_ms, updated_at_ms,
                     owner_spiffe_id, parent_session_id, root_session_id,
                     origin_owner_spiffe_id, halted_by_revocation, halted_reason,
-                    pinned_host_id
+                    pinned_host_id, tags
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 ON CONFLICT (session_id) DO UPDATE SET
                     host_id = EXCLUDED.host_id,
                     epoch = EXCLUDED.epoch,
@@ -977,7 +1001,8 @@ impl PgProjectionStore {
                     END,
                     halted_by_revocation = EXCLUDED.halted_by_revocation,
                     halted_reason = EXCLUDED.halted_reason,
-                    pinned_host_id = EXCLUDED.pinned_host_id
+                    pinned_host_id = EXCLUDED.pinned_host_id,
+                    tags = EXCLUDED.tags
                 "#,
                 &[
                     &session.session_id.as_str(),
@@ -996,6 +1021,7 @@ impl PgProjectionStore {
                     &session.halted_by_revocation,
                     &session.halted_reason,
                     &pinned_host,
+                    &tags_json,
                 ],
             )
             .await
@@ -1033,7 +1059,7 @@ impl PgProjectionStore {
                        checkpoint_cas_digest, created_at_ms, updated_at_ms,
                        owner_spiffe_id, parent_session_id, root_session_id,
                        origin_owner_spiffe_id, halted_by_revocation, halted_reason,
-                       pinned_host_id
+                       pinned_host_id, tags
                 FROM sessions
                 WHERE session_id = $1
                 "#,
@@ -1096,7 +1122,7 @@ impl PgProjectionStore {
                        checkpoint_cas_digest, created_at_ms, updated_at_ms,
                        owner_spiffe_id, parent_session_id, root_session_id,
                        origin_owner_spiffe_id, halted_by_revocation, halted_reason,
-                       pinned_host_id
+                       pinned_host_id, tags
                 FROM sessions
                 ORDER BY session_id ASC
                 "#,
@@ -3533,6 +3559,106 @@ impl PgProjectionStore {
         Ok(affected > 0)
     }
 
+    /// Insert or update a tag-based default sharing rule in `session_tag_share_rules`.
+    pub async fn upsert_tag_share_rule(
+        &self,
+        rec: &TagShareRuleRecord,
+    ) -> Result<(), StorageError> {
+        let perms_json = serde_json::to_value(&rec.permissions)?;
+        let pct = i16::from(rec.grantee_cost_pct);
+        self.client
+            .lock()
+            .await
+            .execute(
+                r#"
+                INSERT INTO session_tag_share_rules (
+                    rule_id, owner_spiffe_id, tag, grantee_spiffe_id, mode,
+                    permissions_json, billing_mode, grantee_cost_pct,
+                    created_at_ms, updated_at_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (owner_spiffe_id, tag, grantee_spiffe_id) DO UPDATE SET
+                    mode = EXCLUDED.mode,
+                    permissions_json = EXCLUDED.permissions_json,
+                    billing_mode = EXCLUDED.billing_mode,
+                    grantee_cost_pct = EXCLUDED.grantee_cost_pct,
+                    updated_at_ms = EXCLUDED.updated_at_ms
+                "#,
+                &[
+                    &rec.rule_id,
+                    &rec.owner_spiffe_id,
+                    &rec.tag,
+                    &rec.grantee_spiffe_id,
+                    &rec.mode,
+                    &perms_json,
+                    &rec.billing_mode,
+                    &pct,
+                    &to_i64(rec.created_at_ms)?,
+                    &to_i64(rec.updated_at_ms)?,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// List tag-based default sharing rules (optionally filtered by owner).
+    pub async fn list_tag_share_rules(
+        &self,
+        owner_spiffe_id: Option<&str>,
+    ) -> Result<Vec<TagShareRuleRecord>, StorageError> {
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                r#"
+                SELECT rule_id, owner_spiffe_id, tag, grantee_spiffe_id, mode,
+                       permissions_json, billing_mode, grantee_cost_pct,
+                       created_at_ms, updated_at_ms
+                FROM session_tag_share_rules
+                WHERE ($1::TEXT IS NULL OR owner_spiffe_id = $1)
+                ORDER BY tag ASC, grantee_spiffe_id ASC, rule_id ASC
+                "#,
+                &[&owner_spiffe_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                let perms_val: Value = row.get(5);
+                let pct_i16: i16 = row.get(7);
+                Ok(TagShareRuleRecord {
+                    rule_id: row.get(0),
+                    owner_spiffe_id: row.get(1),
+                    tag: row.get(2),
+                    grantee_spiffe_id: row.get(3),
+                    mode: row.get(4),
+                    permissions: serde_json::from_value(perms_val).unwrap_or_default(),
+                    billing_mode: row.get(6),
+                    grantee_cost_pct: u8::try_from(pct_i16.clamp(0, 100)).unwrap_or(0),
+                    created_at_ms: to_u64(row.get(8))?,
+                    updated_at_ms: to_u64(row.get(9))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete a tag-based default sharing rule by `rule_id`.
+    pub async fn delete_tag_share_rule(&self, rule_id: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM session_tag_share_rules WHERE rule_id = $1",
+                &[&rule_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(affected > 0)
+    }
+
     /// Insert or update a consent-gated session share record in `session_shares`.
     pub async fn upsert_session_share(&self, rec: &SessionShareRecord) -> Result<(), StorageError> {
         let perms_json = serde_json::to_value(&rec.permissions)?;
@@ -3909,6 +4035,8 @@ fn row_to_llm_provider_model(row: &Row) -> Result<LlmProviderModelRecord, Storag
 }
 
 fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
+    let tags_val: Value = row.get(15);
+    let tags: BTreeSet<String> = serde_json::from_value(tags_val).unwrap_or_default();
     Ok(SessionState {
         session_id: SessionId::new(row.get::<_, String>(0)),
         host_id: HostId::new(row.get::<_, String>(1)),
@@ -3927,6 +4055,7 @@ fn row_to_session(row: &Row) -> Result<SessionState, StorageError> {
         halted_reason: row.get(13),
         preferred_model: None,
         driver_lease: None,
+        tags,
         applied_steering_ids: BTreeSet::new(),
         deltas: Vec::new(),
     })

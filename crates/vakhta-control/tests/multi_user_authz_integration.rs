@@ -1,18 +1,18 @@
 use std::sync::{Arc, Mutex};
 
-use axum::Json;
-use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::post;
+use axum::Json;
+use axum::Router;
 use http_body_util::BodyExt;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use vakhta_control::{
-    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzRequest, ControlPlane,
-    ControlPlaneOptions, RecordingNotifier, build_router,
+    build_router, Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzRequest,
+    ControlPlane, ControlPlaneOptions, RecordingNotifier,
 };
 use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
 use vakhta_storage::snapshot::MemorySnapshotStore;
@@ -867,4 +867,308 @@ async fn fractional_cost_split_and_personal_runner_collaborator_guard() {
         seen_auth.lock().expect("lock").last().map(String::as_str),
         Some("Bearer sk-bob-split")
     );
+}
+
+#[tokio::test]
+async fn session_tags_default_sharing_tab_llm_authz_and_auto_restack() {
+    let (_cp, app) = build_test_app(ControlPlaneOptions::default());
+
+    // 1. Alice creates default tag-sharing rules: `foo` -> Bob (read_only), `bar` -> Carol (collaborative 0% cost).
+    let (st, rule_foo) = send_json(
+        &app,
+        Method::POST,
+        "/v1/shares/tag-rules",
+        ALICE,
+        &[],
+        Some(json!({
+            "tag": "Foo",
+            "grantee_spiffe_id": BOB,
+            "mode": "read_only"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(rule_foo["rule"]["tag"], "foo");
+    let foo_rule_id = rule_foo["rule"]["rule_id"]
+        .as_str()
+        .expect("rule_id")
+        .to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/shares/tag-rules",
+        ALICE,
+        &[],
+        Some(json!({
+            "tag": "bar",
+            "grantee_spiffe_id": CAROL,
+            "mode": "collaborative",
+            "grantee_cost_pct": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Alice creates a session tagged `foo`: Bob immediately sees & reads it, Carol does not.
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions",
+        ALICE,
+        &[],
+        Some(json!({
+            "session_id": "sess-tagged-1",
+            "host_id": "host-pool",
+            "tags": ["foo"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["session"]["tags"], json!(["foo"]));
+
+    let (st, bob_view) = send_json(
+        &app,
+        Method::GET,
+        "/v1/sessions/sess-tagged-1",
+        BOB,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bob_view["session"]["session_id"], "sess-tagged-1");
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/v1/sessions/sess-tagged-1",
+        CAROL,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Alice adds `bar` and removes `foo`: Carol gains access, Bob's auto-share is revoked.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions/sess-tagged-1/tags",
+        ALICE,
+        &[],
+        Some(json!({
+            "add": ["bar"],
+            "remove": ["foo"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/v1/sessions/sess-tagged-1",
+        CAROL,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/v1/sessions/sess-tagged-1",
+        BOB,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Filter sessions by tag.
+    let (st, bar_list) =
+        send_json(&app, Method::GET, "/v1/sessions?tag=bar", CAROL, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bar_list.as_array().map(Vec::len), Some(1));
+
+    // Delete `foo` rule cleanly.
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/shares/tag-rules/{foo_rule_id}"),
+        ALICE,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Tab grant WITHOUT `session:create` cannot create sessions OR call unscoped `/v1/llm/...`.
+    let (st, knock) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tab-requests",
+        ALICE,
+        &[],
+        Some(json!({
+            "requester_name": "Phone RO+Steer",
+            "reason": "test llm authz",
+            "requested_permissions": ["session:list", "session:read_metadata", "session:steer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tab_req_id = knock["request"]["request_id"].as_str().expect("req_id");
+    let (st, approved) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/tab-requests/{tab_req_id}/approve"),
+        ALICE,
+        &[],
+        Some(json!({ "approver_spiffe_id": ALICE })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tab_spiffe = approved["request"]["grant_spiffe_id"]
+        .as_str()
+        .expect("tab spiffe");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/llm/anthropic/v1/messages",
+        tab_spiffe,
+        &[("x-vakhta-session-id", "llm-gateway")],
+        Some(json!({ "model": "claude-sonnet-5-5", "messages": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions",
+        tab_spiffe,
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Tab grant WITH `session:create` + `session:steer` creates a session owned by Alice,
+    //    acquires a driver lease, checkpoints an unfinished user turn, and revoking the tab
+    //    auto-releases & restacks the session onto a pool runner!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/runners/register",
+        ALICE,
+        &[],
+        Some(json!({
+            "host_id": "runner-restack-1",
+            "capabilities": ["pty", "mcp", "steer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, knock2) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tab-requests",
+        ALICE,
+        &[],
+        Some(json!({
+            "requester_name": "Phone Managed",
+            "reason": "create managed omp session",
+            "requested_permissions": ["session:list", "session:read_metadata", "session:read_transcript", "session:create", "session:steer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tab2_id = knock2["request"]["request_id"].as_str().expect("req2");
+    let (st, approved2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/tab-requests/{tab2_id}/approve"),
+        ALICE,
+        &[],
+        Some(json!({ "approver_spiffe_id": ALICE })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tab2_spiffe = approved2["request"]["grant_spiffe_id"]
+        .as_str()
+        .expect("tab2 spiffe");
+
+    let (st, tab_sess) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions",
+        tab2_spiffe,
+        &[],
+        Some(json!({ "session_id": "sess-tab-managed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(tab_sess["session"]["owner_spiffe_id"], ALICE);
+
+    let (st, acq) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions/sess-tab-managed/driver/acquire",
+        tab2_spiffe,
+        &[],
+        Some(json!({ "driver_id": "omp-tab-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lease_epoch = acq["lease"]["epoch"].as_u64().expect("epoch");
+
+    let unfinished_jsonl = format!(
+        "{}\n{}\n",
+        json!({"type": "session", "version": 3, "id": "sess-tab-managed"}),
+        json!({"type": "message", "id": "m1", "message": {"role": "user", "content": [{"type": "text", "text": "Finish this after I close my phone"}]}})
+    );
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/sessions/sess-tab-managed/driver/checkpoint",
+        tab2_spiffe,
+        &[],
+        Some(json!({
+            "driver_id": "omp-tab-1",
+            "epoch": lease_epoch,
+            "checkpoint_text": unfinished_jsonl
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Revoke tab (simulating abrupt tab close): lease is released and runner gets restack work!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/tab-requests/{tab2_id}/revoke"),
+        ALICE,
+        &[],
+        Some(json!({ "reason": "tab closed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, poll) = send_json(
+        &app,
+        Method::POST,
+        "/v1/runners/poll",
+        ALICE,
+        &[],
+        Some(json!({ "host_id": "runner-restack-1", "timeout_ms": 50 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(poll["work"]["kind"], "steer");
+    assert_eq!(poll["work"]["session_id"], "sess-tab-managed");
+    assert!(poll["work"]["checkpoint_cas_digest"].as_str().is_some());
 }

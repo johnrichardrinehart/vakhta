@@ -18,6 +18,7 @@ import {
   spawnMcpBridge,
   steerSession,
   unpinSession,
+  updateSessionTags,
 } from "./client.mjs";
 import {
   buildProviderConfig,
@@ -62,6 +63,7 @@ const SUBCOMMANDS = [
   "runners",
   "pin",
   "unpin",
+  "tag",
   "rm",
   "watch-url",
   "tab-requests",
@@ -79,8 +81,10 @@ const HELP_TEXT = [
   "  /vakhta switch [id] [...]     Switch native view/driver to another vakhta session",
   "  /vakhta detach                Checkpoint, release driver lease, and restore local omp",
   "  /vakhta tools <remote|local>  Switch active tool execution locality while driving",
-  "  /vakhta new [--host <h>] [--pin] [--group <g>] [--facet <f>] [--no-attach] [prompt...]",
+  "  /vakhta new [--host <h>] [--pin] [--group <g>] [--facet <f>] [--tag <t>...] [--no-attach] [prompt...]",
   "                                Create a new vakhta session and attach immediately",
+  "  /vakhta tag [id] [--add <t>...] [--remove <t>...] [--set <a,b>]",
+  "                                Update session tags (applies default tag-based sharing rules)",
   "  /vakhta steer [id] <prompt>   Send a one-shot steering prompt",
   "  /vakhta status                Show attached session, driver lease, and server info",
   "  /vakhta runners               List registered vakhta runners",
@@ -607,7 +611,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       try {
         await driverRelease(
           drv.sessionId,
-          { driverId: drv.driverId, epoch: drv.epoch },
+          {
+            driverId: drv.driverId,
+            epoch: drv.epoch,
+            resumeOnRunner: Boolean(options.shuttingDown && drv.turnInFlight),
+          },
           cliOptions,
         );
       } catch {
@@ -676,6 +684,9 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   const syncDriverCheckpointFromState = async (drv, ctx = currentCtx) => {
     if (!drv?.switchConfirmed) return false;
     const activeFile = ctx?.sessionManager?.getSessionFile?.() || null;
+    if (!drv.sessionFile && activeFile && drv.autoManaged) {
+      drv.sessionFile = activeFile;
+    }
     if (
       activeFile &&
       drv.sessionFile &&
@@ -929,8 +940,9 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     }
 
     const sinceSeq = options.sinceSeq !== undefined ? options.sinceSeq : 0;
+    const preserveCurrent = Boolean(options.preserveCurrentSession);
     const useDriverTakeover =
-      useNative && !options.readOnly && !options.steerOnly;
+      (useNative || preserveCurrent) && !options.readOnly && !options.steerOnly;
 
     if (useDriverTakeover) {
       const toolLocality = resolveDefaultToolsLocality(
@@ -1078,6 +1090,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           acq?.preferred_model ||
           sessionObj.preferred_model ||
           deltaModel ||
+          (preserveCurrent ? ctx.model?.id : null) ||
           null;
         chosenModel = selectPreferredOmpModel(
           ctx.modelRegistry,
@@ -1093,31 +1106,42 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         );
       }
 
-      const driverFile = writeDriverCheckpointFile(
-        sessionId,
-        attachedMeta,
-        acq?.checkpoint_text ?? null,
-        Array.from(mirrorRecords.values()),
-        {
-          ...mirrorOptions,
-          cwd: ctx.cwd || process.cwd(),
-          provider: chosenModel?.provider ?? ctx.model?.provider,
-          model: chosenModel?.id ?? ctx.model?.id,
-          api: chosenModel?.api ?? ctx.model?.api,
-        },
-      );
+      const shouldPreserveLocal =
+        preserveCurrent && !acq?.checkpoint_text;
+      let driverFilePath = null;
+      let initialText = "";
+      if (shouldPreserveLocal) {
+        driverFilePath = ctx?.sessionManager?.getSessionFile?.() ?? null;
+      } else {
+        const driverFile = writeDriverCheckpointFile(
+          sessionId,
+          attachedMeta,
+          acq?.checkpoint_text ?? null,
+          Array.from(mirrorRecords.values()),
+          {
+            ...mirrorOptions,
+            cwd: ctx.cwd || process.cwd(),
+            provider: chosenModel?.provider ?? ctx.model?.provider,
+            model: chosenModel?.id ?? ctx.model?.id,
+            api: chosenModel?.api ?? ctx.model?.api,
+          },
+        );
+        driverFilePath = driverFile.filePath;
+        initialText = existsSync(driverFilePath)
+          ? readFileSync(driverFilePath, "utf8")
+          : "";
+      }
 
-      const initialText = existsSync(driverFile.filePath)
-        ? readFileSync(driverFile.filePath, "utf8")
-        : "";
       const drv = {
         sessionId,
         driverId,
         epoch: leaseEpoch,
         hostId,
         toolLocality,
-        sessionFile: driverFile.filePath,
-        switchConfirmed: false,
+        sessionFile: driverFilePath,
+        switchConfirmed: shouldPreserveLocal,
+        autoManaged: shouldPreserveLocal,
+        turnInFlight: false,
         shimHandle,
         mcpBridge: null,
         heartbeatTimer: null,
@@ -1130,18 +1154,20 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       };
       driverState = drv;
 
-      const switchRes = await runInternalSwitch(() =>
-        ctx.switchSession(driverFile.filePath),
-      );
-      if (driverState !== drv) return;
-      if (switchRes?.cancelled) {
-        notify(
-          ctx,
-          `Warning: omp did not switch to ${driverFile.filePath}; checkpoint upload disabled to protect remote history.`,
-          "warning",
+      if (!shouldPreserveLocal) {
+        const switchRes = await runInternalSwitch(() =>
+          ctx.switchSession(driverFilePath),
         );
-      } else {
-        drv.switchConfirmed = true;
+        if (driverState !== drv) return;
+        if (switchRes?.cancelled) {
+          notify(
+            ctx,
+            `Warning: omp did not switch to ${driverFilePath}; checkpoint upload disabled to protect remote history.`,
+            "warning",
+          );
+        } else {
+          drv.switchConfirmed = true;
+        }
       }
 
       if (chosenModel && typeof pi.setModel === "function") {
@@ -1471,6 +1497,10 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             else if (tok === "--pin") params.pin = true;
             else if (tok === "--group") params.group = rest[++i];
             else if (tok === "--facet") params.facet = rest[++i];
+            else if (tok === "--tag") {
+              params.tags = params.tags || [];
+              params.tags.push(rest[++i]);
+            }
             else if (tok === "--id") params.id = rest[++i];
             else if (tok === "--no-attach") autoAttach = false;
             else promptParts.push(tok);
@@ -1561,6 +1591,61 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             syncUI(ctx);
           }
           notify(ctx, `Unpinned ${targetId}`, "info");
+          return;
+        }
+
+        case "tag": {
+          let targetId = attachedState?.sessionId ?? null;
+          const add = [];
+          const remove = [];
+          let setTags = null;
+          const positional = [];
+          for (let i = 0; i < rest.length; i += 1) {
+            const tok = rest[i];
+            if (tok === "--add" && rest[i + 1]) add.push(rest[++i]);
+            else if (tok === "--remove" && rest[i + 1]) remove.push(rest[++i]);
+            else if (tok === "--set" && rest[i + 1]) {
+              setTags = rest[++i]
+                .split(",")
+                .map((t) => t.trim())
+                .filter(Boolean);
+            } else {
+              positional.push(tok);
+            }
+          }
+          if (positional.length > 0) {
+            if (
+              positional[0].startsWith("sess-") ||
+              cachedSessions.some((e) => e?.session?.session_id === positional[0])
+            ) {
+              targetId = positional.shift();
+            }
+            for (const tok of positional) {
+              if (tok.startsWith("-")) remove.push(tok.slice(1));
+              else add.push(tok.startsWith("+") ? tok.slice(1) : tok);
+            }
+          }
+          if (!targetId) {
+            throw new Error(
+              "Usage: /vakhta tag [session-id] [--add <tag>...] [--remove <tag>...] [--set <a,b>]",
+            );
+          }
+          const updated = await updateSessionTags(
+            targetId,
+            { add, remove, set: setTags },
+            cliOptions,
+          );
+          const tags = Array.isArray(updated?.session?.tags)
+            ? updated.session.tags
+            : [];
+          const applied = Array.isArray(updated?.applied_tag_shares)
+            ? updated.applied_tag_shares.length
+            : 0;
+          notify(
+            ctx,
+            `Tags for ${targetId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
+            "info",
+          );
           return;
         }
 
@@ -1801,6 +1886,61 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             details: { sessionId: targetId },
           };
         }
+        case "tag": {
+          let targetId = attachedState?.sessionId ?? null;
+          const add = [];
+          const remove = [];
+          let setTags = null;
+          const positional = [];
+          for (let i = 0; i < rest.length; i += 1) {
+            const tok = rest[i];
+            if (tok === "--add" && rest[i + 1]) add.push(rest[++i]);
+            else if (tok === "--remove" && rest[i + 1]) remove.push(rest[++i]);
+            else if (tok === "--set" && rest[i + 1]) {
+              setTags = rest[++i]
+                .split(",")
+                .map((t) => t.trim())
+                .filter(Boolean);
+            } else {
+              positional.push(tok);
+            }
+          }
+          if (positional.length > 0) {
+            if (
+              positional[0].startsWith("sess-") ||
+              cachedSessions.some((e) => e?.session?.session_id === positional[0])
+            ) {
+              targetId = positional.shift();
+            }
+            for (const tok of positional) {
+              if (tok.startsWith("-")) remove.push(tok.slice(1));
+              else add.push(tok.startsWith("+") ? tok.slice(1) : tok);
+            }
+          }
+          if (!targetId) {
+            throw new Error(
+              "Usage: /vakhta tag [session-id] [--add <tag>...] [--remove <tag>...] [--set <a,b>]",
+            );
+          }
+          const updated = await updateSessionTags(
+            targetId,
+            { add, remove, set: setTags },
+            cliOptions,
+          );
+          const tags = Array.isArray(updated?.session?.tags)
+            ? updated.session.tags
+            : [];
+          const applied = Array.isArray(updated?.applied_tag_shares)
+            ? updated.applied_tag_shares.length
+            : 0;
+          notify(
+            ctx,
+            `Tags for ${targetId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
+            "info",
+          );
+          return;
+        }
+
         case "rm": {
           if (!params.session_id)
             throw new Error("vakhta rm requires session_id");
@@ -1816,9 +1956,18 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     },
   });
 
+  const isAutoManagedMode = () => {
+    if (testOptions.autoManageSessions !== undefined) {
+      return Boolean(testOptions.autoManageSessions);
+    }
+    const envObj = cliOptions.env ?? process.env;
+    return Boolean(
+      envObj?.VAKHTA_TAB_GRANT_ID || envObj?.VAKHTA_AUTO_SESSION === "1",
+    );
+  };
+
   pi.on("input", async (event, ctx) => {
     currentCtx = ctx;
-    if (!attachedState) return undefined;
     if (event.source === "extension") return undefined;
 
     const text = String(event.text ?? "");
@@ -1827,6 +1976,42 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
 
     // Keep slash commands local so /vakhta detach, /vakhta switch, /quit, etc. always work.
     if (trimmed.startsWith("/")) return undefined;
+
+    // In managed environments (e.g. tabnet browser shell), automatically turn any
+    // new omp conversation into a vakhta-managed session before the first LLM turn.
+    // This enforces `session:create` and guarantees durability + runner restack on exit/tab close.
+    if (!attachedState) {
+      if (!isAutoManagedMode()) return undefined;
+      try {
+        const created = await createSession({}, cliOptions);
+        const createdId = created?.session?.session_id;
+        if (!createdId) {
+          throw new Error("vakhta new response did not include session_id");
+        }
+        await attachToSession(
+          createdId,
+          { readOnly: false, preserveCurrentSession: true },
+          ctx,
+        );
+        if (!driverState) {
+          notify(
+            ctx,
+            `Created ${createdId} but could not acquire driver lease; run /vakhta attach ${createdId}.`,
+            "warning",
+          );
+          return { handled: true };
+        }
+        return undefined;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        notify(
+          ctx,
+          `Cannot start a new vakhta session: ${msg}. Use /vakhta attach <id> to attach to an existing authorized session.`,
+          "error",
+        );
+        return { handled: true };
+      }
+    }
 
     // In exclusive driver mode, local omp runs the agent turn natively
     // (preserving image paste, thinking, model calls via vakhta llm-shim, and
@@ -1882,8 +2067,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     };
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     if (!driverState) return undefined;
+    driverState.turnInFlight = true;
+    // Best-effort early checkpoint so even an abrupt tab close preserves the user's prompt.
+    void syncDriverCheckpoint(ctx || currentCtx).catch(() => {});
     const localityNote =
       driverState.toolLocality === "remote"
         ? `Remote host MCP tools (${driverState.remoteToolNames.join(", ") || "none"}) execute on ${driverState.hostId} over mTLS.`
@@ -1895,9 +2083,20 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     return undefined;
   });
 
+  pi.on("turn_end", async (_event, ctx) => {
+    currentCtx = ctx;
+    if (!driverState) return;
+    try {
+      await syncDriverCheckpoint(ctx);
+    } catch {
+      // Final agent_end or shutdown will retry checkpoint upload.
+    }
+  });
+
   pi.on("agent_end", async (_event, ctx) => {
     currentCtx = ctx;
     if (!driverState) return;
+    driverState.turnInFlight = false;
     try {
       await syncDriverCheckpoint(ctx);
     } catch (err) {

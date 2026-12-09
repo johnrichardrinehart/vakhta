@@ -212,6 +212,23 @@ impl DriverLease {
     }
 }
 
+/// Normalize an arbitrary user-assigned session tag (trimmed, lowercase, `[a-z0-9._:/-]`, max 64 chars).
+#[must_use]
+pub fn normalize_session_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 /// Extract unique 64-hex SHA-256 digests referenced via canonical `blob:sha256:<64-hex>` tokens.
 #[must_use]
 pub fn extract_blob_sha256_digests(text: &str) -> Vec<String> {
@@ -257,7 +274,9 @@ pub enum SessionError {
     EmptyPrompt,
     #[error("session {0} is terminated")]
     Terminated(SessionId),
-    #[error("session {session_id} is pinned to host {pinned_host} and cannot run on {target_host}")]
+    #[error(
+        "session {session_id} is pinned to host {pinned_host} and cannot run on {target_host}"
+    )]
     PinnedToHost {
         session_id: SessionId,
         pinned_host: HostId,
@@ -271,7 +290,9 @@ pub enum SessionError {
         current_host: HostId,
         target_host: HostId,
     },
-    #[error("session {session_id} is already driven by {current_driver} (pass force to take over)")]
+    #[error(
+        "session {session_id} is already driven by {current_driver} (pass force to take over)"
+    )]
     DriverLeaseConflict {
         session_id: SessionId,
         current_driver: String,
@@ -313,6 +334,8 @@ pub struct SessionState {
     pub preferred_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_lease: Option<DriverLease>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tags: BTreeSet<String>,
     #[serde(default)]
     pub applied_steering_ids: BTreeSet<String>,
     #[serde(default)]
@@ -345,6 +368,7 @@ impl SessionState {
             checkpoint_cas_digest: None,
             preferred_model: None,
             driver_lease: None,
+            tags: BTreeSet::new(),
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }
@@ -371,6 +395,7 @@ impl SessionState {
             checkpoint_cas_digest: None,
             preferred_model: None,
             driver_lease: None,
+            tags: BTreeSet::new(),
             applied_steering_ids: BTreeSet::new(),
             deltas: Vec::new(),
         }

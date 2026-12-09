@@ -133,7 +133,34 @@ export async function createSession(params = {}, options = {}) {
   if (params.pin) args.push("--pin");
   if (params.group) args.push("--group", params.group);
   if (params.facet) args.push("--facet", params.facet);
+  if (Array.isArray(params.tags)) {
+    for (const tag of params.tags) {
+      if (tag) args.push("--tag", String(tag));
+    }
+  }
   if (params.prompt) args.push(params.prompt);
+  return runVakhtaJson(args, options);
+}
+
+export async function updateSessionTags(
+  sessionId,
+  params = {},
+  options = {},
+) {
+  const args = ["tag", sessionId, "--json"];
+  if (Array.isArray(params.add)) {
+    for (const tag of params.add) {
+      if (tag) args.push("--add", String(tag));
+    }
+  }
+  if (Array.isArray(params.remove)) {
+    for (const tag of params.remove) {
+      if (tag) args.push("--remove", String(tag));
+    }
+  }
+  if (Array.isArray(params.set)) {
+    args.push("--set", params.set.join(","));
+  }
   return runVakhtaJson(args, options);
 }
 
@@ -347,6 +374,18 @@ export async function driverRelease(sessionId, params = {}, options = {}) {
     "--epoch",
     String(params.epoch),
   ];
+  if (params.checkpointFile) {
+    args.push("--checkpoint-file", params.checkpointFile);
+  }
+  if (params.summary) {
+    args.push("--summary", params.summary);
+  }
+  if (params.resumeOnRunner) {
+    args.push("--resume-on-runner");
+  }
+  if (params.continuationPrompt) {
+    args.push("--continuation-prompt", params.continuationPrompt);
+  }
   return runVakhtaJson(args, options);
 }
 

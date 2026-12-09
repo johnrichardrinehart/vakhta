@@ -37,11 +37,11 @@ use vakhta_core::memory::{
     QuarantineStatus, RankedMemory, Scope, ScrubResult,
 };
 use vakhta_core::now_ms;
-use vakhta_core::pubsub::{PubSubError, TopicMessage, TopicSubscription, validate_topic_name};
+use vakhta_core::pubsub::{validate_topic_name, PubSubError, TopicMessage, TopicSubscription};
 use vakhta_core::session::{
-    DeltaKind, DriverLease, Epoch, HostId, SemanticDelta, SessionError, SessionId, SessionState,
-    SessionStatus, SessionStreamChunk, SteeringIntent, SteeringReceipt, StreamChunkKind,
-    ToolLocality, extract_blob_sha256_digests,
+    extract_blob_sha256_digests, normalize_session_tag, DeltaKind, DriverLease, Epoch, HostId,
+    SemanticDelta, SessionError, SessionId, SessionState, SessionStatus, SessionStreamChunk,
+    SteeringIntent, SteeringReceipt, StreamChunkKind, ToolLocality,
 };
 use vakhta_core::stepup::{
     StepUpAction, StepUpChallenge, StepUpError, StepUpGrant, StepUpVerificationMethod,
@@ -49,20 +49,20 @@ use vakhta_core::stepup::{
 use vakhta_storage::cas::{MultiBackendCas, StorageError};
 use vakhta_storage::pg::{
     CedarPolicyRecord, PermissionBundleRecord, PgProjectionStore, PrincipalGrantRecord,
-    RunnerRegistryRecord, SessionShareRecord, TurnDigestSearchHit,
+    RunnerRegistryRecord, SessionShareRecord, TagShareRuleRecord, TurnDigestSearchHit,
 };
 use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
 
 use crate::authz::{
-    Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal, AuthzRequest,
-    AuthzResource, CedarAuthorizer, VakhtaAction, validate_cedar_policy,
+    validate_cedar_policy, Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal,
+    AuthzRequest, AuthzResource, CedarAuthorizer, VakhtaAction,
 };
 use crate::classifier_worker::{
     ClassifierRulesView, ClassifierTrigger, EventDrivenClassifier, LlmClassifierConfig,
 };
 use crate::cloud::{
-    CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp, CloudTeardownReq,
-    CloudTeardownResp, build_compute_host_for_instance,
+    build_compute_host_for_instance, CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp,
+    CloudTeardownReq, CloudTeardownResp,
 };
 use crate::compute::ComputeFabric;
 use crate::llm_plugins::OAuthStartSpec;
@@ -84,8 +84,8 @@ use crate::openbao::{
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
 use crate::tab_access::{
-    ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS, TabAccessRegistry,
-    TabAccessRequestView, TabShellCredentials, TabStatusEvent,
+    ApproveTabRequestInput, CreateTabRequestInput, TabAccessRegistry, TabAccessRequestView,
+    TabShellCredentials, TabStatusEvent, DEFAULT_RECONNECT_GRACE_SECS,
 };
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
@@ -297,6 +297,7 @@ impl ControlPlane {
         let grants = pg.list_principal_grants().await?;
         let policies = pg.list_cedar_policies().await?;
         let shares = pg.list_session_shares(None).await?;
+        let tag_rules = pg.list_tag_share_rules(None).await?;
 
         let mut guard = self.authz_state.write().expect("authz lock poisoned");
         guard.principals = principals
@@ -316,7 +317,113 @@ impl ControlPlane {
             .into_iter()
             .map(|r| (r.share_id.clone(), r))
             .collect();
+        guard.tag_share_rules = tag_rules
+            .into_iter()
+            .map(|r| (r.rule_id.clone(), r))
+            .collect();
         Ok(())
+    }
+
+    /// Reconcile automatic tag-based default shares for `session` against its owner's tag rules.
+    async fn reconcile_tag_shares_for_session(
+        &self,
+        session: &SessionState,
+    ) -> Result<Vec<SessionShareRecord>, ApiError> {
+        if session.owner_spiffe_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ts = now_ms();
+        let sid_str = session.session_id.as_str().to_string();
+        let owner = session.owner_spiffe_id.clone();
+
+        let (to_upsert, to_revoke): (Vec<SessionShareRecord>, Vec<SessionShareRecord>) = {
+            let mut guard = self.authz_state.write().expect("authz lock poisoned");
+            let matching_rules: Vec<TagShareRuleRecord> = guard
+                .tag_share_rules
+                .values()
+                .filter(|rule| {
+                    rule.owner_spiffe_id == owner
+                        && rule.grantee_spiffe_id != owner
+                        && session.tags.contains(&rule.tag)
+                })
+                .cloned()
+                .collect();
+
+            let mut matched_share_ids = BTreeSet::new();
+            let mut upserts = Vec::new();
+
+            for rule in matching_rules {
+                let share_id = format!("tagrule:{}:{}", rule.rule_id, sid_str);
+                matched_share_ids.insert(share_id.clone());
+
+                let existing = guard.session_shares.get(&share_id).cloned();
+                let auto_accept = rule.mode == "read_only"
+                    || (rule.mode == "collaborative" && rule.grantee_cost_pct == 0);
+                let (status, accepted_at_ms, join_turn_seq, created_at_ms) = match existing {
+                    Some(prev) if prev.revoked_at_ms.is_none() => (
+                        prev.status,
+                        prev.accepted_at_ms,
+                        prev.join_turn_seq,
+                        prev.created_at_ms,
+                    ),
+                    _ => {
+                        if auto_accept {
+                            ("accepted".to_string(), Some(ts), Some(session.next_seq), ts)
+                        } else {
+                            ("pending".to_string(), None, None, ts)
+                        }
+                    }
+                };
+
+                let rec = SessionShareRecord {
+                    share_id: share_id.clone(),
+                    session_id: sid_str.clone(),
+                    owner_spiffe_id: owner.clone(),
+                    grantee_spiffe_id: rule.grantee_spiffe_id.clone(),
+                    mode: rule.mode.clone(),
+                    permissions: rule.permissions.clone(),
+                    invite_brief: Some(format!("auto-shared via tag '{}'", rule.tag)),
+                    invite_goal: None,
+                    billing_mode: rule.billing_mode.clone(),
+                    grantee_cost_pct: rule.grantee_cost_pct,
+                    sunk_cost_usd_at_invite: 0.0,
+                    join_turn_seq,
+                    status,
+                    accepted_at_ms,
+                    revoked_at_ms: None,
+                    revoked_by: None,
+                    revoke_reason: None,
+                    created_at_ms,
+                    updated_at_ms: ts,
+                };
+                guard.session_shares.insert(share_id, rec.clone());
+                upserts.push(rec);
+            }
+
+            let mut revokes = Vec::new();
+            for share in guard.session_shares.values_mut() {
+                if share.session_id == sid_str
+                    && share.share_id.starts_with("tagrule:")
+                    && share.revoked_at_ms.is_none()
+                    && !matched_share_ids.contains(&share.share_id)
+                {
+                    share.status = "revoked".to_string();
+                    share.revoked_at_ms = Some(ts);
+                    share.revoked_by = Some(owner.clone());
+                    share.revoke_reason = Some("tag share rule no longer matched".to_string());
+                    share.updated_at_ms = ts;
+                    revokes.push(share.clone());
+                }
+            }
+            (upserts, revokes)
+        };
+
+        if let Some(ref pg) = self.pg {
+            for rec in to_upsert.iter().chain(to_revoke.iter()) {
+                pg.upsert_session_share(rec).await?;
+            }
+        }
+        Ok(to_upsert)
     }
 
     #[must_use]
@@ -835,6 +942,15 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         )
         .route("/v1/shares/incoming", get(list_incoming_shares))
         .route(
+            "/v1/shares/tag-rules",
+            get(list_tag_share_rules).post(upsert_tag_share_rule),
+        )
+        .route(
+            "/v1/shares/tag-rules/{rule_id}",
+            delete(delete_tag_share_rule),
+        )
+        .route("/v1/sessions/{id}/tags", post(update_session_tags))
+        .route(
             "/v1/authz/bundles",
             get(list_authz_bundles).post(upsert_authz_bundle),
         )
@@ -1317,6 +1433,38 @@ pub struct CreateSessionReq {
     pub repo_locator: Option<String>,
     #[serde(default)]
     pub initial_paths: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListSessionsQuery {
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateSessionTagsReq {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+    #[serde(default)]
+    pub replace: Option<Vec<String>>,
+}
+
+fn parse_session_tags(raw_tags: &[String]) -> Result<BTreeSet<String>, ApiError> {
+    let mut out = BTreeSet::new();
+    for raw in raw_tags {
+        let Some(norm) = normalize_session_tag(raw) else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid session tag '{raw}' (expected 1..=64 chars in [a-z0-9._:/-])"),
+            ));
+        };
+        out.insert(norm);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1407,6 +1555,16 @@ async fn create_session(
         .map(str::to_string);
     let has_explicit_cls = req.classification.is_some();
 
+    let normalized_tags = parse_session_tags(&req.tags)?;
+    let effective_owner_spiffe_id = if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+        cp.tab_access
+            .resolve_active_grant(&principal.spiffe_id, ts)
+            .map(|grant| grant.approver_spiffe_id)
+            .unwrap_or_else(|_| principal.spiffe_id.clone())
+    } else {
+        principal.spiffe_id.clone()
+    };
+
     let (mut view, llm_candidate, initial_steer) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         if guard.sessions.contains_key(&sid) {
@@ -1420,8 +1578,9 @@ async fn create_session(
             None => SessionState::new_pending(sid.clone(), ts),
         };
         session.pinned_host_id = explicit_pin;
-        session.owner_spiffe_id = principal.spiffe_id.clone();
-        session.origin_owner_spiffe_id = principal.spiffe_id.clone();
+        session.owner_spiffe_id = effective_owner_spiffe_id.clone();
+        session.origin_owner_spiffe_id = effective_owner_spiffe_id;
+        session.tags = normalized_tags;
         let initial_steer = if let Some(ref prompt) = initial_prompt {
             let intent = SteeringIntent {
                 request_id: format!("init-{ts}"),
@@ -1502,6 +1661,10 @@ async fn create_session(
         }
     }
 
+    if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+        cp.tab_access
+            .allow_created_session(&principal.spiffe_id, view.session.session_id.as_str());
+    }
     let _ = cp.channel_for(&view.session.session_id);
     if let Some(ref pg) = cp.pg {
         let emb = {
@@ -1515,18 +1678,113 @@ async fn create_session(
         };
         let _ = pg.upsert_session(&view.session, &emb).await;
     }
+    let _ = cp.reconcile_tag_shares_for_session(&view.session).await?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn update_session_tags(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSessionTagsReq>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let sid = SessionId::new(id);
+    let existing = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard.sessions.get(&sid).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?
+    };
+    let res = cp.session_authz_resource(&existing);
+    if !cp.is_authorized(&principal, VakhtaAction::SessionOverride, res.clone())
+        && !cp.is_authorized(&principal, VakhtaAction::SessionShare, res.clone())
+    {
+        cp.authorize(&principal, VakhtaAction::SessionOverride, res)?;
+    }
+
+    let replace_tags = match req.replace {
+        Some(ref list) => Some(parse_session_tags(list)?),
+        None => None,
+    };
+    let add_tags = parse_session_tags(&req.add)?;
+    let remove_tags = parse_session_tags(&req.remove)?;
+
+    let ts = now_ms();
+    let (view, emb) = {
+        let mut guard = cp.inner.write().expect("lock poisoned");
+        let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        if let Some(replacement) = replace_tags {
+            session.tags = replacement;
+        }
+        for tag in add_tags {
+            session.tags.insert(tag);
+        }
+        for tag in remove_tags {
+            session.tags.remove(&tag);
+        }
+        session.updated_at_ms = ts;
+        let snapshot = session.clone();
+        cp.persist_locked(&mut guard)?;
+        let emb = guard
+            .memory
+            .session_profiles
+            .get(&sid)
+            .map(|p| p.embedding.clone())
+            .unwrap_or_default();
+        let view = SessionSummaryView {
+            session: snapshot,
+            classification: guard.classifier.effective(&sid),
+            has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
+        };
+        (view, emb)
+    };
+
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.upsert_session(&view.session, &emb).await;
+    }
+    let applied_shares = cp.reconcile_tag_shares_for_session(&view.session).await?;
+
+    Ok(Json(serde_json::json!({
+        "session": view.session,
+        "classification": view.classification,
+        "has_human_overrides": view.has_human_overrides,
+        "applied_tag_shares": applied_shares,
+    })))
 }
 
 async fn list_sessions(
     State(cp): State<Arc<ControlPlane>>,
     peer: Option<Extension<MtlsPeerIdentity>>,
     headers: HeaderMap,
+    Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<Vec<SessionSummaryView>>, ApiError> {
     let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let filter_tag = match query
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_session_tag(raw).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid tag filter '{raw}'"),
+            )
+        })?),
+        None => None,
+    };
     let guard = cp.inner.read().expect("lock poisoned");
     let mut views: Vec<SessionSummaryView> = Vec::new();
     for (sid, session) in &guard.sessions {
+        if let Some(ref wanted_tag) = filter_tag {
+            if !session.tags.contains(wanted_tag) {
+                continue;
+            }
+        }
         let res = cp.session_authz_resource(session);
         if !cp.is_authorized(&principal, VakhtaAction::SessionList, res.clone())
             && !cp.is_authorized(&principal, VakhtaAction::SessionReadMetadata, res.clone())
@@ -2557,6 +2815,54 @@ struct DriverReleaseReq {
     checkpoint_text: Option<String>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    resume_on_runner: bool,
+    #[serde(default)]
+    continuation_prompt: Option<String>,
+}
+
+/// Inspect a JSONL checkpoint and return a continuation prompt if the last conversational
+/// message represents an unfinished turn (e.g., an unanswered user prompt or pending tool result).
+fn checkpoint_unfinished_turn_prompt(checkpoint_text: &str) -> Option<String> {
+    for raw_line in checkpoint_text.lines().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(msg) = entry.get("message") else {
+            continue;
+        };
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "user" {
+            return Some(
+                "Continue and complete the pending user request from the replayed session checkpoint."
+                    .to_string(),
+            );
+        }
+        if role == "toolResult" || role == "tool_result" {
+            return Some(
+                "Continue executing from the latest tool result in the replayed session checkpoint."
+                    .to_string(),
+            );
+        }
+        if role == "assistant" {
+            let stop_reason = msg.get("stopReason").and_then(Value::as_str).unwrap_or("");
+            if matches!(stop_reason, "toolUse" | "aborted" | "interrupted") {
+                return Some(
+                    "Continue and complete the interrupted assistant turn from the replayed session checkpoint."
+                        .to_string(),
+                );
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn authorize_session_driver(
@@ -2850,7 +3156,8 @@ async fn driver_release(
         None
     };
 
-    let delta = {
+    let now = now_ms();
+    let (delta, restack_steer, effective_digest) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let session = guard.sessions.get_mut(&sid).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
@@ -2860,16 +3167,79 @@ async fn driver_release(
             req.epoch,
             checkpoint_digest.clone(),
             req.summary,
-            now_ms(),
+            now,
         )?;
+        let effective_digest = session.checkpoint_cas_digest.clone();
+        // Ensure the session can be claimed by an alive runner host when its current host is
+        // unassigned or offline (unless pinned to a different host).
+        let current_host_alive = !session.host_id.is_unassigned()
+            && cp.runner_pool.is_runner_alive(&session.host_id, now);
+        if !current_host_alive && session.pinned_host_id.is_none() {
+            session.host_id = HostId::unassigned();
+            session.status = SessionStatus::Pending;
+        }
+
+        let explicit_prompt = req
+            .continuation_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let inferred_prompt = req
+            .checkpoint_text
+            .as_deref()
+            .and_then(checkpoint_unfinished_turn_prompt)
+            .or_else(|| {
+                effective_digest.as_deref().and_then(|d| {
+                    cp.cas
+                        .get(d)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .and_then(|text| checkpoint_unfinished_turn_prompt(&text))
+                })
+            });
+        let restack_prompt = if req.resume_on_runner {
+            explicit_prompt.or(inferred_prompt).or_else(|| {
+                Some("Continue the restacked session from the latest checkpoint.".to_string())
+            })
+        } else {
+            inferred_prompt
+        };
+
+        let restack_steer = if let Some(prompt) = restack_prompt {
+            let intent = SteeringIntent {
+                request_id: format!("restack-{now}"),
+                session_id: sid.clone(),
+                prompt: prompt.clone(),
+                requested_by: "vakhta:restack".to_string(),
+                timestamp_ms: now,
+            };
+            match session.apply_steering(&intent) {
+                Ok(receipt) => Some((intent.request_id, prompt, receipt.delta)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         cp.persist_locked(&mut guard)?;
-        delta
+        (delta, restack_steer, effective_digest)
     };
 
     cp.publish_delta(&delta);
+    let mut restacked = false;
+    if let Some((request_id, prompt, steer_delta)) = restack_steer {
+        if let Some(ref sd) = steer_delta {
+            cp.publish_delta(sd);
+        }
+        cp.runner_pool
+            .enqueue_steer(sid.clone(), request_id, prompt);
+        restacked = true;
+    }
+    cp.runner_pool.notify();
     Ok(Json(serde_json::json!({
         "ok": true,
-        "checkpoint_cas_digest": checkpoint_digest,
+        "checkpoint_cas_digest": effective_digest,
+        "restacked": restacked,
         "delta": delta,
     })))
 }
@@ -4366,11 +4736,13 @@ async fn revoke_tab_request(
         .map_err(|msg| ApiError::new(StatusCode::NOT_FOUND, msg))?;
 
     // Immediately release any driver leases held by this revoked tab's SPIFFE identity
-    // so another driver can attach without waiting for lease TTL expiration.
+    // so another driver can attach without waiting for lease TTL expiration, and automatically
+    // restack any interrupted turn onto an eligible runner host in the pool.
     if let Some(ref spiffe_id) = revoked.grant_spiffe_id {
-        let released_deltas = {
+        let (released_deltas, restack_jobs) = {
             let mut guard = cp.inner.write().expect("lock poisoned");
             let mut deltas = Vec::new();
+            let mut jobs: Vec<(SessionId, String, String, Option<SemanticDelta>)> = Vec::new();
             for session in guard.sessions.values_mut() {
                 if let Some(ref lease) = session.driver_lease {
                     if lease.driver_spiffe_id == *spiffe_id {
@@ -4384,18 +4756,55 @@ async fn revoke_tab_request(
                             now,
                         ) {
                             deltas.push(delta);
+                            let current_host_alive = !session.host_id.is_unassigned()
+                                && cp.runner_pool.is_runner_alive(&session.host_id, now);
+                            if !current_host_alive && session.pinned_host_id.is_none() {
+                                session.host_id = HostId::unassigned();
+                                session.status = SessionStatus::Pending;
+                            }
+                            if let Some(prompt) =
+                                session.checkpoint_cas_digest.as_deref().and_then(|d| {
+                                    cp.cas
+                                        .get(d)
+                                        .ok()
+                                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                                        .and_then(|text| checkpoint_unfinished_turn_prompt(&text))
+                                })
+                            {
+                                let intent = SteeringIntent {
+                                    request_id: format!("restack-tab-{now}-{}", session.next_seq),
+                                    session_id: session.session_id.clone(),
+                                    prompt: prompt.clone(),
+                                    requested_by: "vakhta:restack".to_string(),
+                                    timestamp_ms: now,
+                                };
+                                if let Ok(receipt) = session.apply_steering(&intent) {
+                                    jobs.push((
+                                        session.session_id.clone(),
+                                        intent.request_id,
+                                        prompt,
+                                        receipt.delta,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
             }
-            if !deltas.is_empty() {
+            if !deltas.is_empty() || !jobs.is_empty() {
                 let _ = cp.persist_locked(&mut guard);
             }
-            deltas
+            (deltas, jobs)
         };
-        if !released_deltas.is_empty() {
+        if !released_deltas.is_empty() || !restack_jobs.is_empty() {
             for delta in &released_deltas {
                 cp.publish_delta(delta);
+            }
+            for (sid, req_id, prompt, steer_delta) in restack_jobs {
+                if let Some(ref sd) = steer_delta {
+                    cp.publish_delta(sd);
+                }
+                cp.runner_pool.enqueue_steer(sid, req_id, prompt);
             }
             cp.runner_pool.notify();
         }
@@ -6210,6 +6619,7 @@ async fn proxy_llm_request(
     )?;
 
     let caller_spiffe = resolve_caller_spiffe(peer.as_deref(), &parts.headers, cp.mtls_enforced)?;
+    let principal = AuthzPrincipal::from_spiffe(caller_spiffe.as_ref());
     let header_session_id = parts
         .headers
         .get("x-vakhta-session-id")
@@ -6217,6 +6627,45 @@ async fn proxy_llm_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    // Enforce session-bound authorization on LLM inference:
+    // - Runner host/session identities execute turns for their assigned sessions.
+    // - When bound to a registered session, require `session:steer` on that session.
+    // - Ephemeral tab grants CANNOT issue unscoped `llm-gateway` inference; they must bind
+    //   to an authorized existing session or create a managed session via `session:create`.
+    // - Non-tab callers issuing unscoped gateway requests require `session:create`.
+    let is_runner_session = matches!(
+        caller_spiffe.as_ref(),
+        Some(SpiffeIdentity {
+            principal: SpiffePrincipal::Session { .. },
+            ..
+        })
+    );
+    if !is_runner_session {
+        let explicit_session = header_session_id
+            .as_deref()
+            .filter(|sid| *sid != "llm-gateway")
+            .and_then(|sid| {
+                let guard = cp.inner.read().expect("lock poisoned");
+                guard.sessions.get(&SessionId::new(sid)).cloned()
+            });
+        if let Some(session) = explicit_session {
+            let res = cp.session_authz_resource(&session);
+            cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
+        } else if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "ephemeral tab grants cannot call the LLM proxy without an active vakhta session; attach to an authorized session or request 'session:create'",
+            ));
+        } else {
+            cp.authorize(
+                &principal,
+                VakhtaAction::SessionCreate,
+                AuthzResource::Global,
+            )?;
+        }
+    }
+
     let query = parts.uri.query().map(str::to_string);
     let method_str = parts.method.as_str().to_string();
 
@@ -6820,6 +7269,286 @@ async fn list_session_shares(
         .cloned()
         .collect();
     Ok(Json(shares))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertTagShareRuleReq {
+    pub tag: String,
+    pub grantee_spiffe_id: String,
+    #[serde(default = "default_read_only_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub billing_mode: Option<String>,
+    #[serde(default)]
+    pub grantee_cost_pct: u8,
+    #[serde(default = "default_true")]
+    pub apply_existing: bool,
+}
+
+fn default_read_only_mode() -> String {
+    "read_only".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn resolve_rule_owner_spiffe(
+    cp: &ControlPlane,
+    principal: &AuthzPrincipal,
+) -> Result<String, ApiError> {
+    if TabAccessRegistry::is_tab_principal(&principal.spiffe_id) {
+        let grant = cp
+            .tab_access
+            .resolve_active_grant(&principal.spiffe_id, now_ms())
+            .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, reason))?;
+        if !grant
+            .granted_permissions
+            .contains(VakhtaAction::SessionShare.as_str())
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "ephemeral tab grant '{}' does not include privilege 'session:share'",
+                    grant.request_id
+                ),
+            ));
+        }
+        return Ok(grant.approver_spiffe_id);
+    }
+    if principal.kind == "guest" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "guest principals cannot manage default tag share rules",
+        ));
+    }
+    Ok(principal.spiffe_id.clone())
+}
+
+async fn list_tag_share_rules(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TagShareRuleRecord>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let owner = resolve_rule_owner_spiffe(&cp, &principal)?;
+    let guard = cp.authz_state.read().expect("authz lock poisoned");
+    let rules: Vec<TagShareRuleRecord> = guard
+        .tag_share_rules
+        .values()
+        .filter(|r| r.owner_spiffe_id == owner)
+        .cloned()
+        .collect();
+    Ok(Json(rules))
+}
+
+async fn upsert_tag_share_rule(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertTagShareRuleReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let owner = resolve_rule_owner_spiffe(&cp, &principal)?;
+    let Some(tag) = normalize_session_tag(&req.tag) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid session tag '{}' (expected 1..=64 chars in [a-z0-9._:/-])",
+                req.tag
+            ),
+        ));
+    };
+    let grantee = req.grantee_spiffe_id.trim();
+    if grantee.is_empty() || !grantee.starts_with("spiffe://") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grantee_spiffe_id must be a valid spiffe:// URI",
+        ));
+    }
+    if grantee == owner {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grantee_spiffe_id cannot equal the rule owner",
+        ));
+    }
+    let mode = req.mode.trim();
+    if !matches!(mode, "read_only" | "collaborative") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "mode must be 'read_only' or 'collaborative'",
+        ));
+    }
+    if req.grantee_cost_pct > 100 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "grantee_cost_pct must be between 0 and 100 inclusive",
+        ));
+    }
+    let billing_mode = match (mode, req.billing_mode.as_deref().map(str::trim)) {
+        ("read_only", None | Some("none")) => "none".to_string(),
+        ("read_only", Some(other)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("read_only rules cannot set billing_mode '{other}'"),
+            ));
+        }
+        ("collaborative", None) => "marginal_split".to_string(),
+        (
+            "collaborative",
+            Some(m @ ("entire_session_split" | "marginal_split" | "per_turn_actor")),
+        ) => m.to_string(),
+        ("collaborative", Some(other)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid collaborative billing_mode '{other}'"),
+            ));
+        }
+        _ => unreachable!(),
+    };
+    let permissions = if !req.permissions.is_empty() {
+        for p in &req.permissions {
+            if VakhtaAction::parse(p).is_none() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown permission action '{p}'"),
+                ));
+            }
+        }
+        req.permissions
+    } else if mode == "read_only" {
+        vec![
+            VakhtaAction::SessionList.as_str().to_string(),
+            VakhtaAction::SessionReadMetadata.as_str().to_string(),
+            VakhtaAction::SessionReadTranscript.as_str().to_string(),
+        ]
+    } else {
+        vec![
+            VakhtaAction::SessionList.as_str().to_string(),
+            VakhtaAction::SessionReadMetadata.as_str().to_string(),
+            VakhtaAction::SessionReadTranscript.as_str().to_string(),
+            VakhtaAction::SessionSteer.as_str().to_string(),
+            VakhtaAction::SessionAttachPty.as_str().to_string(),
+            VakhtaAction::SessionFork.as_str().to_string(),
+        ]
+    };
+
+    let ts = now_ms();
+    let rec = {
+        let mut guard = cp.authz_state.write().expect("authz lock poisoned");
+        let existing_id = guard
+            .tag_share_rules
+            .values()
+            .find(|r| r.owner_spiffe_id == owner && r.tag == tag && r.grantee_spiffe_id == grantee)
+            .map(|r| (r.rule_id.clone(), r.created_at_ms));
+        let (rule_id, created_at_ms) = match existing_id {
+            Some(pair) => pair,
+            None => {
+                let seq = GENERATED_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+                (format!("tagrule-{ts:x}-{seq:x}"), ts)
+            }
+        };
+        let rec = TagShareRuleRecord {
+            rule_id: rule_id.clone(),
+            owner_spiffe_id: owner.clone(),
+            tag: tag.clone(),
+            grantee_spiffe_id: grantee.to_string(),
+            mode: mode.to_string(),
+            permissions,
+            billing_mode,
+            grantee_cost_pct: req.grantee_cost_pct,
+            created_at_ms,
+            updated_at_ms: ts,
+        };
+        guard.tag_share_rules.insert(rule_id, rec.clone());
+        rec
+    };
+
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_tag_share_rule(&rec).await?;
+    }
+
+    let mut applied_sessions = Vec::new();
+    if req.apply_existing {
+        let matching_sessions: Vec<SessionState> = {
+            let guard = cp.inner.read().expect("lock poisoned");
+            guard
+                .sessions
+                .values()
+                .filter(|s| s.owner_spiffe_id == owner && s.tags.contains(&tag))
+                .cloned()
+                .collect()
+        };
+        for session in matching_sessions {
+            let _ = cp.reconcile_tag_shares_for_session(&session).await?;
+            applied_sessions.push(session.session_id.as_str().to_string());
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "rule": rec,
+            "applied_sessions": applied_sessions,
+        })),
+    ))
+}
+
+async fn delete_tag_share_rule(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let owner = resolve_rule_owner_spiffe(&cp, &principal)?;
+    let removed = {
+        let mut guard = cp.authz_state.write().expect("authz lock poisoned");
+        let existing = guard
+            .tag_share_rules
+            .get(&rule_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("tag share rule '{rule_id}' not found"),
+                )
+            })?;
+        if existing.owner_spiffe_id != owner {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "cannot delete another user's tag share rule",
+            ));
+        }
+        guard
+            .tag_share_rules
+            .remove(&rule_id)
+            .expect("checked above")
+    };
+
+    if let Some(ref pg) = cp.pg {
+        let _ = pg.delete_tag_share_rule(&rule_id).await?;
+    }
+
+    let owned_sessions: Vec<SessionState> = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        guard
+            .sessions
+            .values()
+            .filter(|s| s.owner_spiffe_id == removed.owner_spiffe_id)
+            .cloned()
+            .collect()
+    };
+    for session in owned_sessions {
+        let _ = cp.reconcile_tag_shares_for_session(&session).await?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "rule": removed,
+    })))
 }
 
 async fn list_incoming_shares(

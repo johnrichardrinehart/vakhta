@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read as _;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -466,7 +466,11 @@ impl TabAccessRegistry {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                if clean.is_empty() { None } else { Some(clean) }
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(clean)
+                }
             }
             (None, req_ids) => req_ids,
         };
@@ -631,6 +635,29 @@ impl TabAccessRegistry {
     #[must_use]
     pub fn is_tab_principal(spiffe_id: &str) -> bool {
         spiffe_id.contains("/guest/tab-")
+    }
+
+    /// When a tab grant with a restricted `granted_session_ids` scope creates a new session,
+    /// include that newly created session ID in its scope so the tab can immediately drive it.
+    pub fn allow_created_session(&self, spiffe_id: &str, session_id: &str) {
+        let request_id = {
+            let map = self
+                .by_spiffe
+                .read()
+                .expect("tab_access by_spiffe poisoned");
+            map.get(spiffe_id).cloned()
+        };
+        let Some(request_id) = request_id else {
+            return;
+        };
+        let mut guard = self.records.write().expect("tab_access lock poisoned");
+        if let Some(rec) = guard.get_mut(&request_id) {
+            if let Some(ref mut allowed) = rec.view.granted_session_ids {
+                if !allowed.iter().any(|id| id == session_id) {
+                    allowed.push(session_id.to_string());
+                }
+            }
+        }
     }
 
     /// Resolve an active approved grant for an ephemeral tab SPIFFE ID.
@@ -853,16 +880,12 @@ mod tests {
             )
             .expect("create ro");
         assert_eq!(ro_req.sas_code.len(), 7);
-        assert!(
-            ro_req
-                .requested_permissions
-                .contains(&"session:list".to_string())
-        );
-        assert!(
-            !ro_req
-                .requested_permissions
-                .contains(&"session:steer".to_string())
-        );
+        assert!(ro_req
+            .requested_permissions
+            .contains(&"session:list".to_string()));
+        assert!(!ro_req
+            .requested_permissions
+            .contains(&"session:steer".to_string()));
 
         // Request with non-delegatable + unheld privilege produces a partial-grant warning.
         let (req, secret) = reg
@@ -929,18 +952,16 @@ mod tests {
             .get_request(&req.request_id, Some(&secret), 3_100)
             .unwrap();
         let tok = tok.expect("grant token");
-        assert!(
-            reg.fetch_shell_credentials(&req.request_id, &tok, 3_200)
-                .is_ok()
-        );
+        assert!(reg
+            .fetch_shell_credentials(&req.request_id, &tok, 3_200)
+            .is_ok());
 
         // Revoking immediately invalidates active grant and wipes credentials.
         reg.revoke_request(&req.request_id, Some("done".into()), 3_300)
             .expect("revoke");
         assert!(reg.resolve_active_grant(&spiffe, 3_400).is_err());
-        assert!(
-            reg.fetch_shell_credentials(&req.request_id, &tok, 3_400)
-                .is_err()
-        );
+        assert!(reg
+            .fetch_shell_credentials(&req.request_id, &tok, 3_400)
+            .is_err());
     }
 }

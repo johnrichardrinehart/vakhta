@@ -14,21 +14,21 @@ use std::time::Duration;
 use base64::Engine as _;
 use clap::Parser;
 use reqwest::Method;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{mpsc, Semaphore};
 use vakhta_client::{
-    CliError, ClientConnectionConfig, LlmLoopbackShim, ModelRecommendation, VakhtaClient,
     build_auth_headers, fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
-    post_raw_bytes_with_headers, send_json_request_with_headers,
+    post_raw_bytes_with_headers, send_json_request_with_headers, CliError, ClientConnectionConfig,
+    LlmLoopbackShim, ModelRecommendation, VakhtaClient,
 };
 use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
 use crate::mcp::{ExternalMcpServerSpec, HostMcpRouter};
 use crate::pty::PtyManager;
 use crate::stream::{
-    NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,
+    ensure_psi_stream_extension, turn_stream_path, NdjsonTailer, TurnStreamPublisher,
 };
 use crate::worker::SessionWorkerPool;
 
@@ -772,8 +772,19 @@ async fn handle_steer(
         changed
     }
 
+    let digest_sidecar_path = jsonl_path.with_extension("checkpoint.digest");
+    let local_checkpoint_digest = tokio::fs::read_to_string(&digest_sidecar_path)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     if let Some(ref digest) = checkpoint_cas_digest {
-        if !jsonl_path.exists() || evicted_stale_epoch {
+        let digest_changed = local_checkpoint_digest.as_deref() != Some(digest.as_str());
+        if !jsonl_path.exists() || evicted_stale_epoch || digest_changed {
+            if digest_changed && !evicted_stale_epoch {
+                cfg.worker_pool.evict_session(&session_id).await;
+            }
             match get_raw_bytes_with_headers(&client, &format!("/v1/cas/{digest}"), &auth_headers)
                 .await
             {
@@ -785,6 +796,7 @@ async fn handle_steer(
                         Err(err) => err.into_bytes(),
                     };
                     tokio::fs::write(&jsonl_path, &hydrated).await?;
+                    let _ = tokio::fs::write(&digest_sidecar_path, digest.as_bytes()).await;
                 }
                 Err(err) => {
                     eprintln!(
@@ -1048,7 +1060,14 @@ async fn handle_steer(
     if let Err(CliError::Server { status: 404, .. }) = &post_res {
         cfg.worker_pool.evict_session(&session_id).await;
     }
-    post_res?;
+    let post_val = post_res?;
+    if let Some(new_digest) = post_val
+        .get("checkpoint_cas_digest")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = tokio::fs::write(&digest_sidecar_path, new_digest.as_bytes()).await;
+    }
 
     Ok(())
 }

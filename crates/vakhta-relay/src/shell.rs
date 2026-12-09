@@ -121,7 +121,7 @@ impl PtyProcess {
                 let _ = libc::kill(-self.child_pid, libc::SIGTERM);
                 let mut status: libc::c_int = 0;
                 let mut exited = false;
-                for _ in 0..20 {
+                for _ in 0..60 {
                     let res = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
                     if res != 0 {
                         exited = true;
@@ -277,6 +277,7 @@ impl TabShellManager {
                 self.config.control_plane_url.clone(),
             ),
             ("VAKHTA_TAB_GRANT_ID".to_string(), req_id.clone()),
+            ("VAKHTA_AUTO_SESSION".to_string(), "1".to_string()),
         ];
 
         if let Some(ref ca_path) = self.config.tls_ca {

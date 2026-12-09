@@ -1311,4 +1311,177 @@ if (cmd === "attach") {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-creates a vakhta-managed session in tabnet mode, blocks when session:create is denied, and requests runner restack on mid-turn shutdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-managed-"));
+    const logPath = join(dir, "invocations.jsonl");
+    const mockBin = join(dir, "mock-vakhta");
+    writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + "\\n");
+const cmd = args[0];
+if (cmd === "new") {
+  if (process.env.MOCK_DENY_CREATE === "1") {
+    console.error("error: server returned HTTP 403: ephemeral tab grant does not include privilege 'session:create'");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    session: { session_id: "sess-auto-1", host_id: "uz801-0", epoch: 1, status: "active", deltas: [] },
+    classification: { group: "ungrouped", facet: "general" }
+  }));
+  process.exit(0);
+}
+if (cmd === "sessions") {
+  console.log(JSON.stringify([]));
+  process.exit(0);
+}
+if (cmd === "driver" && args[1] === "acquire") {
+  console.log(JSON.stringify({
+    session: { session_id: args[2], host_id: "uz801-0", epoch: 1, status: "active" },
+    lease: { driver_id: "omp-managed", epoch: 1, tool_locality: "remote" },
+    checkpoint_text: null
+  }));
+  process.exit(0);
+}
+if (cmd === "driver") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (cmd === "llm-shim") {
+  const sid = args[1];
+  console.log(JSON.stringify({
+    bind_addr: "127.0.0.1:41239",
+    port: 41239,
+    local_token: "tok-" + sid,
+    session_id: sid,
+    routes: [{ name: "claude-pro-max", api_kind: "anthropic", base_url: "http://127.0.0.1:41239/s/" + sid + "/r/claude-pro-max", models: ["claude-fable-5"] }]
+  }));
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
+}
+if (cmd === "mcp") {
+  process.exit(1);
+}
+`,
+      "utf8",
+    );
+    chmodSync(mockBin, 0o755);
+
+    try {
+      // 1. Without session:create, managed mode blocks unmanaged chat cleanly.
+      const deniedHarness = createHarness();
+      await vakhtaExtension(deniedHarness.pi, {
+        bin: mockBin,
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+          VAKHTA_TAB_GRANT_ID: "tab-000001",
+          MOCK_DENY_CREATE: "1",
+        },
+        homeDir: dir,
+      });
+      const deniedRes = await deniedHarness.emit("input", {
+        type: "input",
+        text: "hello without create",
+        source: "interactive",
+      });
+      assert.deepEqual(deniedRes, { handled: true });
+      assert.ok(
+        deniedHarness.notifications.some(
+          (n) => n.type === "error" && /session:create/i.test(n.message),
+        ),
+      );
+      await deniedHarness.emit("session_shutdown", {});
+
+      // 2. With session:create, first prompt auto-creates sess-auto-1, binds shim, and
+      //    mid-turn session_shutdown releases with --resume-on-runner!
+      const harness = createHarness();
+      const localFile = join(dir, "managed-turn.jsonl");
+      writeFileSync(
+        localFile,
+        JSON.stringify({ type: "session", version: 3, id: "local" }) +
+          "\n" +
+          JSON.stringify({
+            type: "message",
+            id: "m1",
+            message: { role: "user", content: [{ type: "text", text: "build feature" }] },
+          }) +
+          "\n",
+      );
+      harness.ctx.sessionManager = { getSessionFile: () => localFile };
+      const registeredProviders = [];
+      const setModels = [];
+      harness.pi.registerProvider = (name, cfg) => {
+        registeredProviders.push({ name, cfg });
+      };
+      harness.ctx.model = { provider: "vakhta", id: "claude-fable-5" };
+      harness.ctx.modelRegistry = {
+        getAll: () =>
+          registeredProviders.slice(-1).flatMap(({ name, cfg }) =>
+            (cfg.models || []).map((m) => ({
+              provider: name,
+              id: m.id,
+              baseUrl: m.baseUrl,
+            })),
+          ),
+      };
+      harness.pi.setModel = async (m) => {
+        setModels.push(m);
+      };
+
+      await vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+          VAKHTA_TAB_GRANT_ID: "tab-000002",
+        },
+        homeDir: dir,
+        driverHeartbeatIntervalMs: 60_000,
+      });
+
+      try {
+        const inputRes = await harness.emit("input", {
+          type: "input",
+          text: "build feature",
+          source: "interactive",
+        });
+        // Passed through to omp so omp runs the turn natively under the new vakhta session!
+        assert.equal(inputRes, undefined);
+        assert.ok(
+          setModels.some(
+            (m) =>
+              m.provider === "vakhta" &&
+              m.id === "claude-fable-5" &&
+              String(m.baseUrl).includes("/s/sess-auto-1/"),
+          ),
+        );
+
+        // Start turn, then simulate abrupt tab close (session_shutdown before agent_end).
+        await harness.emit("before_agent_start", { systemPrompt: "sys" });
+      } finally {
+        await harness.emit("session_shutdown", {});
+      }
+
+      const calls = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.args[0] === "driver" &&
+            c.args[1] === "release" &&
+            c.args[2] === "sess-auto-1" &&
+            c.args.includes("--resume-on-runner"),
+        ),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
