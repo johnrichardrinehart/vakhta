@@ -30,6 +30,12 @@ private constructor(
     private val listener: Listener,
     private val maxFrameSize: Int,
 ) {
+    class HandshakeRejectedException(
+        val statusCode: Int,
+        val responseBody: String,
+        message: String,
+    ) : IOException(message)
+
     interface Listener {
         fun onOpen(ws: Rfc6455WebSocket) {}
 
@@ -402,6 +408,7 @@ private constructor(
                 val statusCode = parseStatusCode(statusLine)
 
                 var acceptHeader: String? = null
+                var contentLength = 0
                 for (i in 1 until lines.size) {
                     val line = lines[i]
                     val colon = line.indexOf(':')
@@ -410,12 +417,31 @@ private constructor(
                         val value = line.substring(colon + 1).trim()
                         if (name == "sec-websocket-accept") {
                             acceptHeader = value
+                        } else if (name == "content-length") {
+                            contentLength = value.toIntOrNull()?.coerceIn(0, 16 * 1024) ?: 0
                         }
                     }
                 }
 
                 if (statusCode != 101) {
-                    throw IOException("WebSocket upgrade rejected: HTTP $statusCode ($statusLine)")
+                    val errBody =
+                        if (contentLength > 0) {
+                            val buf = ByteArray(contentLength)
+                            var got = 0
+                            while (got < contentLength) {
+                                val n = buffered.read(buf, got, contentLength - got)
+                                if (n <= 0) break
+                                got += n
+                            }
+                            String(buf, 0, got, StandardCharsets.UTF_8)
+                        } else {
+                            ""
+                        }
+                    throw HandshakeRejectedException(
+                        statusCode = statusCode,
+                        responseBody = errBody,
+                        message = "WebSocket upgrade rejected: HTTP $statusCode ($statusLine)",
+                    )
                 }
                 if (acceptHeader != expectedAccept) {
                     throw IOException(

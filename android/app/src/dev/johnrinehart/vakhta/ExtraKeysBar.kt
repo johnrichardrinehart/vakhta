@@ -2,78 +2,289 @@ package dev.johnrinehart.vakhta
 
 import android.content.Context
 import android.graphics.Typeface
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.johnrinehart.vakhta.core.TerminalKey
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Compact mobile terminal shortcut strip docked directly above the soft keyboard. Provides sticky
- * CTRL/ALT modifiers, arrow keys, navigation keys, common control signals, clipboard paste, and
- * terminal font size controls.
+ * Mobile terminal extra-keys bar docked directly above the soft keyboard.
+ *
+ * Supports two layouts toggled without any header button:
+ * - **Single-row horizontal scroll** (compact, fading horizontal edges)
+ * - **Stacked multi-row grid** (3 full-width rows, zero horizontal scroll)
+ *
+ * Toggle by tapping the top drag-pill handle, or by swiping up to expand into stacked rows and
+ * swiping down to collapse back to a single row.
  */
 class ExtraKeysBar(
     context: Context,
+    initialStacked: Boolean,
     private val onSpecialKey: (TerminalKey) -> Unit,
     private val onRawSeq: (String) -> Unit,
     private val onPaste: () -> Unit,
     private val onFontStep: (Float) -> Unit,
-) : HorizontalScrollView(context) {
+    private val onLayoutModeChanged: (Boolean) -> Unit,
+) : LinearLayout(context) {
+    private sealed class KeyAction {
+        data class Special(val key: TerminalKey) : KeyAction()
+
+        data class Raw(val seq: String) : KeyAction()
+
+        data object ToggleCtrl : KeyAction()
+
+        data object ToggleAlt : KeyAction()
+
+        data object Paste : KeyAction()
+
+        data class FontStep(val delta: Float) : KeyAction()
+    }
+
+    private enum class KeyTone {
+        NORMAL,
+        MODIFIER,
+        ACCENT,
+        ARROW,
+    }
+
+    private data class KeyDef(
+        val label: String,
+        val action: KeyAction,
+        val tone: KeyTone = KeyTone.NORMAL,
+    )
+
     var ctrlArmed: Boolean = false
         private set
 
     var altArmed: Boolean = false
         private set
 
-    private val ctrlBtn: TextView
-    private val altBtn: TextView
+    var isStacked: Boolean = initialStacked
+        private set
+
+    private val handlePill: View
+    private val handleHint: TextView
+    private val scrollModeView: HorizontalScrollView
+    private val stackedModeView: LinearLayout
+    private val ctrlButtons = ArrayList<TextView>(2)
+    private val altButtons = ArrayList<TextView>(2)
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var verticalSwipeHandled = false
+
+    private val stackedRows: List<List<KeyDef>> =
+        listOf(
+            listOf(
+                KeyDef("ESC", KeyAction.Special(TerminalKey.ESCAPE)),
+                KeyDef("TAB", KeyAction.Special(TerminalKey.TAB)),
+                KeyDef("CTRL", KeyAction.ToggleCtrl, KeyTone.MODIFIER),
+                KeyDef("ALT", KeyAction.ToggleAlt, KeyTone.MODIFIER),
+                KeyDef("^C", KeyAction.Raw("\u0003"), KeyTone.ACCENT),
+                KeyDef("^D", KeyAction.Raw("\u0004"), KeyTone.ACCENT),
+                KeyDef("^L", KeyAction.Raw("\u000C"), KeyTone.ACCENT),
+            ),
+            listOf(
+                KeyDef("←", KeyAction.Special(TerminalKey.LEFT), KeyTone.ARROW),
+                KeyDef("↓", KeyAction.Special(TerminalKey.DOWN), KeyTone.ARROW),
+                KeyDef("↑", KeyAction.Special(TerminalKey.UP), KeyTone.ARROW),
+                KeyDef("→", KeyAction.Special(TerminalKey.RIGHT), KeyTone.ARROW),
+                KeyDef("HOME", KeyAction.Special(TerminalKey.HOME)),
+                KeyDef("END", KeyAction.Special(TerminalKey.END)),
+            ),
+            listOf(
+                KeyDef("PGUP", KeyAction.Special(TerminalKey.PAGE_UP)),
+                KeyDef("PGDN", KeyAction.Special(TerminalKey.PAGE_DOWN)),
+                KeyDef("^]", KeyAction.Raw("\u001D"), KeyTone.ACCENT),
+                KeyDef("PASTE", KeyAction.Paste),
+                KeyDef("A-", KeyAction.FontStep(-1.0f)),
+                KeyDef("A+", KeyAction.FontStep(1.0f)),
+            ),
+        )
+
+    private val singleRowKeys: List<KeyDef> =
+        listOf(
+            KeyDef("ESC", KeyAction.Special(TerminalKey.ESCAPE)),
+            KeyDef("TAB", KeyAction.Special(TerminalKey.TAB)),
+            KeyDef("CTRL", KeyAction.ToggleCtrl, KeyTone.MODIFIER),
+            KeyDef("ALT", KeyAction.ToggleAlt, KeyTone.MODIFIER),
+            KeyDef("←", KeyAction.Special(TerminalKey.LEFT), KeyTone.ARROW),
+            KeyDef("↓", KeyAction.Special(TerminalKey.DOWN), KeyTone.ARROW),
+            KeyDef("↑", KeyAction.Special(TerminalKey.UP), KeyTone.ARROW),
+            KeyDef("→", KeyAction.Special(TerminalKey.RIGHT), KeyTone.ARROW),
+            KeyDef("^C", KeyAction.Raw("\u0003"), KeyTone.ACCENT),
+            KeyDef("^D", KeyAction.Raw("\u0004"), KeyTone.ACCENT),
+            KeyDef("^L", KeyAction.Raw("\u000C"), KeyTone.ACCENT),
+            KeyDef("^]", KeyAction.Raw("\u001D"), KeyTone.ACCENT),
+            KeyDef("HOME", KeyAction.Special(TerminalKey.HOME)),
+            KeyDef("END", KeyAction.Special(TerminalKey.END)),
+            KeyDef("PGUP", KeyAction.Special(TerminalKey.PAGE_UP)),
+            KeyDef("PGDN", KeyAction.Special(TerminalKey.PAGE_DOWN)),
+            KeyDef("PASTE", KeyAction.Paste),
+            KeyDef("A-", KeyAction.FontStep(-1.0f)),
+            KeyDef("A+", KeyAction.FontStep(1.0f)),
+        )
 
     init {
-        isHorizontalScrollBarEnabled = false
+        orientation = VERTICAL
         setBackgroundColor(context.getColor(R.color.panel))
-        val row =
-            LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
+
+        // Tactile bottom-sheet-style drag handle strip: tap or swipe up/down to toggle layout.
+        handlePill =
+            View(context).apply {
+                setBackgroundResource(R.drawable.bg_grabber_pill)
+                layoutParams = FrameLayout.LayoutParams(dp(38f), dp(3.5f), Gravity.CENTER)
+            }
+        handleHint =
+            TextView(context).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 9.5f
+                setTextColor(context.getColor(R.color.muted))
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+                layoutParams =
+                    FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            Gravity.END or Gravity.CENTER_VERTICAL,
+                        )
+                        .apply { marginEnd = dp(10f) }
             }
-
-        row.addView(keyBtn("ESC") { onSpecialKey(TerminalKey.ESCAPE) })
-        row.addView(keyBtn("TAB") { onSpecialKey(TerminalKey.TAB) })
-        ctrlBtn =
-            keyBtn("CTRL") {
-                ctrlArmed = !ctrlArmed
-                refreshModifierVisuals()
+        val handleStrip =
+            FrameLayout(context).apply {
+                contentDescription = "Toggle extra keys between single-row scroll and stacked grid"
+                isClickable = true
+                isFocusable = false
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(18f))
+                addView(handlePill)
+                addView(handleHint)
+                setOnClickListener { setStacked(!isStacked, animate = true, notify = true) }
+                setOnTouchListener { v, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN ->
+                            handlePill.setBackgroundResource(R.drawable.bg_grabber_pill_active)
+                        MotionEvent.ACTION_UP,
+                        MotionEvent.ACTION_CANCEL ->
+                            handlePill.setBackgroundResource(R.drawable.bg_grabber_pill)
+                    }
+                    v.onTouchEvent(ev)
+                }
             }
-        row.addView(ctrlBtn)
-        altBtn =
-            keyBtn("ALT") {
-                altArmed = !altArmed
-                refreshModifierVisuals()
+        addView(handleStrip)
+
+        // Single-row horizontal scroll view with subtle fading edges.
+        val scrollRow =
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6f), dp(2f), dp(6f), dp(6f))
             }
-        row.addView(altBtn)
+        for (def in singleRowKeys) {
+            scrollRow.addView(buildKeyButton(def, fillWidth = false))
+        }
+        scrollModeView =
+            HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(24f))
+                addView(scrollRow)
+            }
+        addView(scrollModeView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        row.addView(keyBtn("←") { onSpecialKey(TerminalKey.LEFT) })
-        row.addView(keyBtn("↓") { onSpecialKey(TerminalKey.DOWN) })
-        row.addView(keyBtn("↑") { onSpecialKey(TerminalKey.UP) })
-        row.addView(keyBtn("→") { onSpecialKey(TerminalKey.RIGHT) })
+        // Stacked multi-row grid (no horizontal scroll).
+        stackedModeView =
+            LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(dp(6f), dp(2f), dp(6f), dp(6f))
+            }
+        for ((rowIdx, rowDefs) in stackedRows.withIndex()) {
+            val rowLayout =
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams =
+                        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            if (rowIdx > 0) topMargin = dp(4f)
+                        }
+                }
+            for ((colIdx, def) in rowDefs.withIndex()) {
+                val btn = buildKeyButton(def, fillWidth = true)
+                val lp = btn.layoutParams as LayoutParams
+                if (colIdx == rowDefs.lastIndex) {
+                    lp.marginEnd = 0
+                }
+                rowLayout.addView(btn)
+            }
+            stackedModeView.addView(rowLayout)
+        }
+        addView(stackedModeView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        row.addView(keyBtn("^C") { onRawSeq("\u0003") })
-        row.addView(keyBtn("^D") { onRawSeq("\u0004") })
-        row.addView(keyBtn("^L") { onRawSeq("\u000C") })
-        row.addView(keyBtn("^]") { onRawSeq("\u001D") })
+        applyLayoutMode(animate = false)
+        refreshModifierVisuals()
+    }
 
-        row.addView(keyBtn("HOME") { onSpecialKey(TerminalKey.HOME) })
-        row.addView(keyBtn("END") { onSpecialKey(TerminalKey.END) })
-        row.addView(keyBtn("PGUP") { onSpecialKey(TerminalKey.PAGE_UP) })
-        row.addView(keyBtn("PGDN") { onSpecialKey(TerminalKey.PAGE_DOWN) })
-        row.addView(keyBtn("PASTE") { onPaste() })
-        row.addView(keyBtn("A-") { onFontStep(-1.0f) })
-        row.addView(keyBtn("A+") { onFontStep(1.0f) })
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                downY = ev.y
+                verticalSwipeHandled = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!verticalSwipeHandled) {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dy) > touchSlop * 1.25f && abs(dy) > abs(dx) * 1.4f) {
+                        val wantsStacked = dy < 0f
+                        verticalSwipeHandled = true
+                        if (wantsStacked != isStacked) {
+                            setStacked(wantsStacked, animate = true, notify = true)
+                        }
+                        return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                verticalSwipeHandled = false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
 
-        addView(row)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (verticalSwipeHandled) {
+            if (
+                event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                verticalSwipeHandled = false
+                handlePill.setBackgroundResource(R.drawable.bg_grabber_pill)
+            }
+            return true
+        }
+        return super.onTouchEvent(event)
+    }
+
+    fun setStacked(stacked: Boolean, animate: Boolean = true, notify: Boolean = false) {
+        if (isStacked == stacked) return
+        isStacked = stacked
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        applyLayoutMode(animate = animate)
+        if (notify) {
+            onLayoutModeChanged(stacked)
+        }
     }
 
     fun consumeCtrl(): Boolean {
@@ -90,35 +301,92 @@ class ExtraKeysBar(
         return true
     }
 
-    private fun refreshModifierVisuals() {
-        ctrlBtn.setBackgroundResource(
-            if (ctrlArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
-        )
-        ctrlBtn.setTextColor(context.getColor(if (ctrlArmed) R.color.accent else R.color.text))
-        altBtn.setBackgroundResource(
-            if (altArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
-        )
-        altBtn.setTextColor(context.getColor(if (altArmed) R.color.accent else R.color.text))
+    private fun applyLayoutMode(animate: Boolean) {
+        if (animate) {
+            val transitionRoot = (parent as? ViewGroup) ?: this
+            TransitionManager.beginDelayedTransition(
+                transitionRoot,
+                AutoTransition().apply { duration = 160L },
+            )
+        }
+        scrollModeView.visibility = if (isStacked) View.GONE else View.VISIBLE
+        stackedModeView.visibility = if (isStacked) View.VISIBLE else View.GONE
+        handleHint.text = if (isStacked) "⌄" else "⌃"
     }
 
-    private fun keyBtn(label: String, onClick: () -> Unit): TextView =
-        TextView(context).apply {
-            text = label
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTextColor(context.getColor(R.color.text))
-            setBackgroundResource(R.drawable.bg_extra_key)
-            minWidth = dp(40f)
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-            layoutParams =
-                LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    )
-                    .apply { marginEnd = dp(5f) }
-            setOnClickListener { onClick() }
+    private fun buildKeyButton(def: KeyDef, fillWidth: Boolean): TextView {
+        val btn =
+            TextView(context).apply {
+                text = def.label
+                typeface =
+                    if (def.tone == KeyTone.ARROW) {
+                        Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    } else {
+                        Typeface.MONOSPACE
+                    }
+                textSize = if (def.tone == KeyTone.ARROW) 13.5f else 11.5f
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                setTextColor(
+                    context.getColor(if (def.tone == KeyTone.ACCENT) R.color.cyan else R.color.text)
+                )
+                setBackgroundResource(R.drawable.bg_extra_key)
+                if (fillWidth) {
+                    setPadding(dp(4f), dp(8f), dp(4f), dp(8f))
+                    layoutParams =
+                        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4f) }
+                } else {
+                    minWidth = dp(42f)
+                    setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                    layoutParams =
+                        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(5f)
+                        }
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    dispatchAction(def.action)
+                }
+            }
+        when (def.action) {
+            KeyAction.ToggleCtrl -> ctrlButtons.add(btn)
+            KeyAction.ToggleAlt -> altButtons.add(btn)
+            else -> Unit
         }
+        return btn
+    }
+
+    private fun dispatchAction(action: KeyAction) {
+        when (action) {
+            is KeyAction.Special -> onSpecialKey(action.key)
+            is KeyAction.Raw -> onRawSeq(action.seq)
+            KeyAction.ToggleCtrl -> {
+                ctrlArmed = !ctrlArmed
+                refreshModifierVisuals()
+            }
+            KeyAction.ToggleAlt -> {
+                altArmed = !altArmed
+                refreshModifierVisuals()
+            }
+            KeyAction.Paste -> onPaste()
+            is KeyAction.FontStep -> onFontStep(action.delta)
+        }
+    }
+
+    private fun refreshModifierVisuals() {
+        val ctrlBg = if (ctrlArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
+        val ctrlFg = context.getColor(if (ctrlArmed) R.color.accent else R.color.text)
+        for (btn in ctrlButtons) {
+            btn.setBackgroundResource(ctrlBg)
+            btn.setTextColor(ctrlFg)
+        }
+        val altBg = if (altArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
+        val altFg = context.getColor(if (altArmed) R.color.accent else R.color.text)
+        for (btn in altButtons) {
+            btn.setBackgroundResource(altBg)
+            btn.setTextColor(altFg)
+        }
+    }
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
 }

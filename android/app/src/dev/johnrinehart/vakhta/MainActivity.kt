@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -209,10 +210,14 @@ class MainActivity : Activity(), SessionController.Listener {
         hudTtl =
             TextView(this).apply {
                 typeface = Typeface.MONOSPACE
-                textSize = 13f
+                textSize = 12.5f
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
                 setTextColor(getColor(R.color.muted))
                 layoutParams =
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(6f)
+                    }
             }
 
         val kbBtn =
@@ -771,6 +776,7 @@ class MainActivity : Activity(), SessionController.Listener {
         extraKeysBar =
             ExtraKeysBar(
                 context = this,
+                initialStacked = store.isExtraKeysStacked(),
                 onSpecialKey = { key ->
                     val ctrl = extraKeysBar.consumeCtrl()
                     val alt = extraKeysBar.consumeAlt()
@@ -793,6 +799,7 @@ class MainActivity : Activity(), SessionController.Listener {
                     val next = (terminalView.getFontSizeSp() + delta).coerceIn(8f, 24f)
                     terminalView.setFontSizeSp(next, notify = true)
                 },
+                onLayoutModeChanged = { stacked -> store.setExtraKeysStacked(stacked) },
             )
 
         container.addView(
@@ -948,12 +955,19 @@ class MainActivity : Activity(), SessionController.Listener {
     }
 
     private fun showTerminalActionsDialog() {
+        val layoutToggleLabel =
+            if (extraKeysBar.isStacked) {
+                "Extra keys: switch to single-row scroll"
+            } else {
+                "Extra keys: switch to stacked rows"
+            }
         val items =
             arrayOf(
                 "Paste from clipboard",
                 "Copy visible screen",
                 "Copy full scrollback",
                 "Reset scroll to bottom",
+                layoutToggleLabel,
             )
         AlertDialog.Builder(this)
             .setTitle("Terminal")
@@ -975,6 +989,12 @@ class MainActivity : Activity(), SessionController.Listener {
                         Toast.makeText(this, "Copied scrollback", Toast.LENGTH_SHORT).show()
                     }
                     3 -> terminalView.scrollToBottom()
+                    4 ->
+                        extraKeysBar.setStacked(
+                            !extraKeysBar.isStacked,
+                            animate = true,
+                            notify = true,
+                        )
                 }
             }
             .show()

@@ -25,6 +25,7 @@ fun main() {
     testVt100Terminal()
     testKeyEncoder()
     testWebSocketLoopback()
+    testWebSocketHandshakeRejection()
     println("vakhta-android core tests: ALL PASSED")
 }
 
@@ -415,6 +416,59 @@ private fun testWebSocketLoopback() {
 
     ws.close(1000, "done")
     assertTrue(closed.await(5, TimeUnit.SECONDS))
+    serverThread.join(5000)
+}
+
+private fun testWebSocketHandshakeRejection() {
+    val server = ServerSocket(0)
+    val port = server.localPort
+    val errJson = """{"error":"tab access request 'tab-000001' not found"}"""
+    val serverThread = Thread {
+        server.use { ss ->
+            ss.accept().use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                var matched = 0
+                while (true) {
+                    val b = input.read()
+                    if (b < 0) return@use
+                    matched =
+                        when {
+                            matched == 0 && b == '\r'.code -> 1
+                            matched == 1 && b == '\n'.code -> 2
+                            matched == 2 && b == '\r'.code -> 3
+                            matched == 3 && b == '\n'.code -> 4
+                            b == '\r'.code -> 1
+                            else -> 0
+                        }
+                    if (matched == 4) break
+                }
+                val bodyBytes = errJson.toByteArray(StandardCharsets.UTF_8)
+                val resp =
+                    "HTTP/1.1 403 Forbidden\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${bodyBytes.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                val out = sock.getOutputStream()
+                out.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                out.write(bodyBytes)
+                out.flush()
+            }
+        }
+    }
+    serverThread.start()
+
+    val ex =
+        assertFailsWith<Rfc6455WebSocket.HandshakeRejectedException> {
+            Rfc6455WebSocket.connect(
+                url = "ws://127.0.0.1:$port/ws/tabnet/shell?request_id=tab-000001",
+                listener = object : Rfc6455WebSocket.Listener {},
+            )
+        }
+    assertEquals(403, ex.statusCode)
+    assertEquals(
+        "tab access request 'tab-000001' not found",
+        TabnetUrls.parseErrorBody(ex.responseBody, ex.statusCode),
+    )
     serverThread.join(5000)
 }
 

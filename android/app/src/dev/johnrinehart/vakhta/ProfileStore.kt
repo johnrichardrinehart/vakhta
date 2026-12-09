@@ -41,12 +41,19 @@ class ProfileStore(context: Context) {
         prefs.edit().putFloat(KEY_FONT_SIZE_SP, sp.coerceIn(8f, 24f)).apply()
     }
 
+    fun isExtraKeysStacked(): Boolean = prefs.getBoolean(KEY_EXTRA_KEYS_STACKED, false)
+
+    fun setExtraKeysStacked(stacked: Boolean) {
+        prefs.edit().putBoolean(KEY_EXTRA_KEYS_STACKED, stacked).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "vakhta_tabnet"
         private const val KEY_PROFILES = "vakhta.tabnet.profiles.v1"
         private const val KEY_LAST_PROFILE = "vakhta.tabnet.lastProfile.v1"
         private const val KEY_SERVER_URL = "vakhta.tabnet.serverUrl.v1"
         private const val KEY_FONT_SIZE_SP = "vakhta.tabnet.fontSizeSp.v1"
+        private const val KEY_EXTRA_KEYS_STACKED = "vakhta.tabnet.extraKeysStacked.v1"
         const val DEFAULT_FONT_SIZE_SP = 12.5f
     }
 }

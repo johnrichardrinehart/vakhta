@@ -8,7 +8,7 @@
 - Ephemeral shell access requests with lifetime selection, session scope, optional doorbell code, and privilege presets.
 - Live approval waiting screen with SAS code display, countdown timer, copyable `vakhta tab-requests approve` command, and Server-Sent Events streaming.
 - Native Canvas VT100/ANSI terminal emulator with alternate screen (`?1049h/l`), scrollback fling, SGR 16/256/truecolor colors, synchronized output (`?2026h/l`), bracketed paste, pinch-to-zoom, and automatic PTY resize.
-- Mobile terminal shortcut bar (`ESC`, `TAB`, sticky `CTRL`/`ALT`, arrows, `^C`, `^D`, `^L`, `^]`, `HOME`, `END`, `PGUP`, `PGDN`, `PASTE`, `A-`, `A+`).
+- Mobile terminal shortcut bar (`ESC`, `TAB`, sticky `CTRL`/`ALT`, arrows, `^C`, `^D`, `^L`, `^]`, `HOME`, `END`, `PGUP`, `PGDN`, `PASTE`, `A-`, `A+`) with a top drag-pill handle: tap the pill or swipe up/down on the bar to toggle between single-row horizontal scroll and a stacked 3-row grid.
 - Background foreground-service notification that keeps pending approvals and active shells alive during app switches.
 - Deep-link support for `https://vakhta.johnrinehart.dev/?session=<id>` and `vakhta://?session=<id>`.
 

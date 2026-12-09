@@ -88,6 +88,8 @@ class SessionController(private val appContext: Context) {
     private var shellWs: Rfc6455WebSocket? = null
     private var relayWs: Rfc6455WebSocket? = null
     private var shellExplicitClose: Boolean = false
+    private var shellAttemptGen: Long = 0L
+    private var disconnectedSinceMs: Long = 0L
     private var shellReconnectRunnable: Runnable? = null
     private var keepaliveRunnable: Runnable? = null
     private var tickerRunnable: Runnable? = null
@@ -291,6 +293,7 @@ class SessionController(private val appContext: Context) {
             )
         }
         lastNotifSec = -1L
+        disconnectedSinceMs = 0L
         SessionForegroundService.startOrUpdate(
             appContext,
             "vakhta shell active",
@@ -326,10 +329,11 @@ class SessionController(private val appContext: Context) {
     ) {
         closeShellWs(explicit = false)
         shellExplicitClose = false
+        val attemptGen = ++shellAttemptGen
         val cols = lastCols
         val rows = lastRows
         updateState {
-            copy(connState = ShellConnState.CONNECTING, connStatusText = "Connecting…")
+            copy(connState = ShellConnState.CONNECTING, connStatusText = "connecting…")
         }
 
         io.execute {
@@ -337,9 +341,11 @@ class SessionController(private val appContext: Context) {
                 object : Rfc6455WebSocket.Listener {
                     override fun onOpen(ws: Rfc6455WebSocket) {
                         mainHandler.post {
-                            if (shellWs !== ws) return@post
+                            if (attemptGen != shellAttemptGen || shellExplicitClose) return@post
+                            shellWs = ws
+                            disconnectedSinceMs = 0L
                             updateState {
-                                copy(connState = ShellConnState.LIVE, connStatusText = "Shell live")
+                                copy(connState = ShellConnState.LIVE, connStatusText = "live")
                             }
                             sendShellResize(lastCols, lastRows)
                             startKeepalive()
@@ -347,13 +353,16 @@ class SessionController(private val appContext: Context) {
                     }
 
                     override fun onText(ws: Rfc6455WebSocket, text: String) {
+                        if (attemptGen != shellAttemptGen) return
                         terminal.write(text)
                     }
 
                     override fun onClosed(ws: Rfc6455WebSocket, code: Int, reason: String) {
                         mainHandler.post {
-                            if (shellWs !== ws) return@post
-                            shellWs = null
+                            if (attemptGen != shellAttemptGen) return@post
+                            if (shellWs === ws) {
+                                shellWs = null
+                            }
                             stopKeepalive()
                             scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
                         }
@@ -372,7 +381,8 @@ class SessionController(private val appContext: Context) {
                     )
                 mainHandler.post {
                     if (
-                        state.phase != SessionPhase.ACTIVE_SHELL ||
+                        attemptGen != shellAttemptGen ||
+                            state.phase != SessionPhase.ACTIVE_SHELL ||
                             shellExplicitClose ||
                             activeRequestId != requestId
                     ) {
@@ -380,17 +390,28 @@ class SessionController(private val appContext: Context) {
                         return@post
                     }
                     shellWs = ws
-                    // onOpen may have already raced before shellWs assignment; sync state if open.
                     if (ws.isOpen && state.connState == ShellConnState.CONNECTING) {
+                        disconnectedSinceMs = 0L
                         updateState {
-                            copy(connState = ShellConnState.LIVE, connStatusText = "Shell live")
+                            copy(connState = ShellConnState.LIVE, connStatusText = "live")
                         }
                         sendShellResize(lastCols, lastRows)
                         startKeepalive()
                     }
                 }
+            } catch (e: Rfc6455WebSocket.HandshakeRejectedException) {
+                mainHandler.post {
+                    if (attemptGen != shellAttemptGen) return@post
+                    if (e.statusCode in setOf(400, 401, 403, 404, 410)) {
+                        val detail = TabnetUrls.parseErrorBody(e.responseBody, e.statusCode)
+                        disconnectSession("Shell session ended: $detail")
+                    } else {
+                        scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
+                    }
+                }
             } catch (_: Throwable) {
                 mainHandler.post {
+                    if (attemptGen != shellAttemptGen) return@post
                     scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
                 }
             }
@@ -409,17 +430,28 @@ class SessionController(private val appContext: Context) {
                 activeRequestId != requestId ||
                 activeGrantToken != grantToken
         ) {
-            updateState { copy(connState = ShellConnState.CLOSED, connStatusText = "Closed") }
+            updateState { copy(connState = ShellConnState.CLOSED, connStatusText = "closed") }
             return
         }
-        if (activeExpiresAtMs > 0L && System.currentTimeMillis() >= activeExpiresAtMs) {
+        val now = System.currentTimeMillis()
+        if (activeExpiresAtMs > 0L && now >= activeExpiresAtMs) {
             disconnectSession("Ephemeral shell grant expired.")
             return
         }
+        if (disconnectedSinceMs == 0L) {
+            disconnectedSinceMs = now
+        }
+        val elapsedMs = now - disconnectedSinceMs
+        val graceMs = graceSecs * 1_000L
+        if (elapsedMs >= graceMs + 2_000L) {
+            disconnectSession("Connection lost: reconnect grace (${graceSecs}s) expired.")
+            return
+        }
+        val remGraceSecs = ((graceMs - elapsedMs) / 1_000L).coerceAtLeast(1L)
         updateState {
             copy(
                 connState = ShellConnState.RECONNECTING,
-                connStatusText = "Reconnecting (${graceSecs}s grace)…",
+                connStatusText = "retry ${remGraceSecs}s",
             )
         }
         cancelShellReconnect()
@@ -474,6 +506,8 @@ class SessionController(private val appContext: Context) {
         activeClaimSecret = null
         activeGrantToken = null
         activeExpiresAtMs = 0L
+        disconnectedSinceMs = 0L
+        shellAttemptGen++
 
         if (!reqId.isNullOrBlank() && !secret.isNullOrBlank()) {
             io.execute { TabnetClient.sendDisconnectBeacon(server, reqId, secret) }
