@@ -81,6 +81,8 @@ class MainActivity : Activity(), SessionController.Listener {
     private lateinit var doorbellInput: EditText
     private val permCheckboxes = LinkedHashMap<String, CheckBox>()
     private lateinit var primaryActionBtn: Button
+    private lateinit var secondaryActionBtn: Button
+    private lateinit var escalationBanner: TextView
     private lateinit var errorBanner: TextView
     private var hardwareIdentity: HardwareKeyIdentity? = null
     private var hardwareKeyError: String? = null
@@ -503,7 +505,8 @@ class MainActivity : Activity(), SessionController.Listener {
             }
         card.addView(profileStatus, matchWrap())
 
-        // Single primary action: Sign In (hardware key) when enrolled, else Request Approval.
+        // Single primary action: Sign In (hardware key) when enrolled, Request Escalation when
+        // selected permissions exceed the enrolled ceiling, or Enroll Device before enrollment.
         primaryActionBtn =
             Button(this).apply {
                 text = getString(R.string.request_approval)
@@ -520,17 +523,61 @@ class MainActivity : Activity(), SessionController.Listener {
                         )
                         .apply {
                             topMargin = dp(8f)
-                            bottomMargin = dp(8f)
+                            bottomMargin = dp(6f)
                         }
                 setOnClickListener {
-                    if (controller.state.hardwareEnrolled && hardwareIdentity != null) {
-                        handleHardwareSignIn()
+                    val state = controller.state
+                    val enrolled = state.hardwareEnrolled && hardwareIdentity != null
+                    if (enrolled) {
+                        val missing = missingEnrolledPermissions(state)
+                        if (missing.isNotEmpty()) {
+                            handleRequestEscalation(missing)
+                        } else {
+                            handleHardwareSignIn(filterToEnrolled = false)
+                        }
                     } else {
                         handleSubmitKnock()
                     }
                 }
             }
         card.addView(primaryActionBtn)
+
+        secondaryActionBtn =
+            Button(this).apply {
+                visibility = View.GONE
+                text = getString(R.string.signin_without_escalation_btn)
+                isAllCaps = false
+                typeface = Typeface.MONOSPACE
+                textSize = 12.5f
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(R.drawable.bg_btn)
+                setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { bottomMargin = dp(8f) }
+                setOnClickListener { handleHardwareSignIn(filterToEnrolled = true) }
+            }
+        card.addView(secondaryActionBtn)
+
+        escalationBanner =
+            TextView(this).apply {
+                visibility = View.GONE
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(getColor(R.color.amber))
+                setBackgroundResource(R.drawable.bg_warning)
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { bottomMargin = dp(8f) }
+            }
+        card.addView(escalationBanner)
 
         errorBanner =
             TextView(this).apply {
@@ -647,6 +694,7 @@ class MainActivity : Activity(), SessionController.Listener {
                     textSize = 12f
                     setTextColor(getColor(R.color.text))
                     setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
+                    setOnCheckedChangeListener { _, _ -> updateEscalationUi(controller.state) }
                 }
             permCheckboxes[spec.id] = cb
             permBox.addView(cb, matchWrap())
@@ -877,16 +925,7 @@ class MainActivity : Activity(), SessionController.Listener {
                         else -> getString(R.string.request_title)
                     }
                 nameWrap.visibility = if (enrolled) View.GONE else View.VISIBLE
-                primaryActionBtn.isEnabled = !state.submitting
-                primaryActionBtn.text =
-                    when {
-                        state.submitting && enrolled -> "Signing in…"
-                        state.submitting && willEnrollHw -> "Enrolling…"
-                        state.submitting -> "Submitting…"
-                        enrolled -> getString(R.string.hw_signin_btn)
-                        willEnrollHw -> getString(R.string.enroll_device_btn)
-                        else -> getString(R.string.request_approval)
-                    }
+                updateEscalationUi(state)
                 if (!state.errorMessage.isNullOrBlank()) {
                     errorBanner.visibility = View.VISIBLE
                     errorBanner.text = state.errorMessage
@@ -904,7 +943,11 @@ class MainActivity : Activity(), SessionController.Listener {
                 waitingCountdown.text = state.waitingCountdownText
                 waitingSas.text = state.sasCode
                 waitingReqDesc.text =
-                    "Request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches, then authorize with:"
+                    if (state.escalationRequested) {
+                        "Escalation request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches. Approve once without --enroll-device, or save permanently to this device with:"
+                    } else {
+                        "Request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches, then authorize with:"
+                    }
                 waitingApproveCmd.text =
                     if (state.enrollDeviceRequested) {
                         "vakhta tab-requests approve ${state.requestId} --enroll-device"
@@ -1004,7 +1047,111 @@ class MainActivity : Activity(), SessionController.Listener {
         )
     }
 
-    private fun handleHardwareSignIn() {
+    private fun missingEnrolledPermissions(state: SessionUiState): List<String> {
+        if (!state.hardwareEnrolled || state.hardwareDefaultPermissions.isEmpty()) {
+            return emptyList()
+        }
+        return getSelectedPermissions().filter { it !in state.hardwareDefaultPermissions }
+    }
+
+    private fun updateEscalationUi(state: SessionUiState) {
+        val enrolled = state.hardwareEnrolled && hardwareIdentity != null
+        val willEnrollHw = hardwareIdentity != null && store.isEnrollOnKnockEnabled()
+        val ceiling = if (enrolled) state.hardwareDefaultPermissions else emptySet()
+
+        for (spec in TabnetPermissions.ALL) {
+            val cb = permCheckboxes[spec.id] ?: continue
+            val needsEsc = ceiling.isNotEmpty() && spec.id !in ceiling
+            cb.text =
+                if (needsEsc) {
+                    "${spec.displayLabel}  [escalation]"
+                } else {
+                    spec.displayLabel
+                }
+            cb.setTextColor(getColor(if (needsEsc) R.color.amber else R.color.text))
+        }
+
+        val missing = if (enrolled) missingEnrolledPermissions(state) else emptyList()
+        primaryActionBtn.isEnabled = !state.submitting
+        secondaryActionBtn.isEnabled = !state.submitting
+
+        if (enrolled && missing.isNotEmpty()) {
+            primaryActionBtn.text =
+                if (state.submitting) "Requesting escalation…" else getString(R.string.request_escalation_btn)
+            secondaryActionBtn.visibility = View.VISIBLE
+            escalationBanner.visibility = View.VISIBLE
+            escalationBanner.text =
+                "⚠ Not enrolled on this device: ${missing.joinToString(", ")}. Request escalation for approver review (approve with --enroll-device to save permanently), or sign in without them."
+        } else {
+            secondaryActionBtn.visibility = View.GONE
+            escalationBanner.visibility = View.GONE
+            primaryActionBtn.text =
+                when {
+                    state.submitting && enrolled -> "Signing in…"
+                    state.submitting && willEnrollHw -> "Enrolling…"
+                    state.submitting -> "Submitting…"
+                    enrolled -> getString(R.string.hw_signin_btn)
+                    willEnrollHw -> getString(R.string.enroll_device_btn)
+                    else -> getString(R.string.request_approval)
+                }
+        }
+    }
+
+    private fun handleRequestEscalation(missingPerms: List<String>) {
+        val selectedPerms = getSelectedPermissions()
+        if (selectedPerms.isEmpty()) {
+            errorBanner.visibility = View.VISIBLE
+            errorBanner.text = "Select at least one privilege."
+            return
+        }
+        val state = controller.state
+        val requesterName =
+            state.hardwareDeviceLabel.ifBlank {
+                nameInput.text.toString().trim().ifEmpty { "Mobile Device" }
+            }
+        val ttlIdx =
+            ttlSpinner.selectedItemPosition.coerceIn(0, TabnetPermissions.TTL_OPTIONS.lastIndex)
+        val ttlSecs = TabnetPermissions.TTL_OPTIONS[ttlIdx].first
+        val userReason = reasonInput.text.toString().trim()
+        val reason =
+            if (userReason.isNotEmpty()) {
+                "$userReason (escalation: ${missingPerms.joinToString(", ")})"
+            } else {
+                "Permission escalation: ${missingPerms.joinToString(", ")}"
+            }
+        val sessions = KnockRequest.parseSessionScope(sessionsInput.text.toString())
+        val doorbell = doorbellInput.text.toString().trim().takeIf { it.isNotEmpty() }
+        val serverUrl = currentServerUrl()
+        store.setServerUrl(serverUrl)
+        requestNotificationPermissionIfNeeded()
+
+        val enrollment =
+            try {
+                val id = hardwareIdentity ?: HardwareKeyAuth.ensureIdentity().also {
+                    hardwareIdentity = it
+                }
+                id.toEnrollmentPayload(requesterName)
+            } catch (_: Throwable) {
+                null
+            }
+
+        controller.submitKnock(
+            serverUrl = serverUrl,
+            request =
+                KnockRequest(
+                    requesterName = requesterName,
+                    reason = reason,
+                    requestedTtlSecs = ttlSecs,
+                    requestedSessionIds = sessions,
+                    requestedPermissions = selectedPerms,
+                    doorbellCode = doorbell,
+                    deviceEnrollment = enrollment,
+                ),
+            isEscalation = true,
+        )
+    }
+
+    private fun handleHardwareSignIn(filterToEnrolled: Boolean = false) {
         val hw = hardwareIdentity
         if (hw != null && hw.pinEnforced && Build.VERSION.SDK_INT >= 30) {
             errorBanner.visibility = View.GONE
@@ -1022,7 +1169,7 @@ class MainActivity : Activity(), SessionController.Listener {
                         override fun onAuthenticationSucceeded(
                             result: BiometricPrompt.AuthenticationResult
                         ) {
-                            runHardwareSignIn()
+                            runHardwareSignIn(filterToEnrolled)
                         }
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -1037,11 +1184,23 @@ class MainActivity : Activity(), SessionController.Listener {
             }
             return
         }
-        runHardwareSignIn()
+        runHardwareSignIn(filterToEnrolled)
     }
 
-    private fun runHardwareSignIn() {
-        val selectedPerms = getSelectedPermissions()
+    private fun runHardwareSignIn(filterToEnrolled: Boolean = false) {
+        val rawSelected = getSelectedPermissions()
+        val ceiling = controller.state.hardwareDefaultPermissions
+        val selectedPerms =
+            if (filterToEnrolled && ceiling.isNotEmpty()) {
+                rawSelected.filter { it in ceiling }
+            } else {
+                rawSelected
+            }
+        if (selectedPerms.isEmpty()) {
+            errorBanner.visibility = View.VISIBLE
+            errorBanner.text = "No enrolled permissions selected. Use Request Escalation instead."
+            return
+        }
         val ttlIdx =
             ttlSpinner.selectedItemPosition.coerceIn(0, TabnetPermissions.TTL_OPTIONS.lastIndex)
         val ttlSecs = TabnetPermissions.TTL_OPTIONS[ttlIdx].first
@@ -1456,6 +1615,7 @@ class MainActivity : Activity(), SessionController.Listener {
         for ((id, cb) in permCheckboxes) {
             cb.isChecked = set.contains(id)
         }
+        updateEscalationUi(controller.state)
     }
 
     private fun currentServerUrl(): String =

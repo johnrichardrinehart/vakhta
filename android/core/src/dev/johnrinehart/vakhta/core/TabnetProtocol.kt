@@ -148,6 +148,8 @@ data class DeviceChallengeResponse(
     val nonce: String,
     val signingPayload: String,
     val expiresAtMs: Long,
+    val deviceLabel: String = "",
+    val defaultPermissions: List<String> = emptyList(),
 ) {
     companion object {
         fun fromJson(raw: String): DeviceChallengeResponse {
@@ -164,6 +166,8 @@ data class DeviceChallengeResponse(
                     map.str("signing_payload")
                         ?: throw MiniJson.ParseException("missing 'signing_payload'"),
                 expiresAtMs = map.long("expires_at_ms") ?: 0L,
+                deviceLabel = map.str("device_label").orEmpty(),
+                defaultPermissions = map.stringList("default_permissions").orEmpty(),
             )
         }
     }
@@ -253,6 +257,11 @@ data class KnockRequest(
     }
 }
 
+data class WithheldPermission(
+    val permission: String,
+    val reason: String,
+)
+
 data class TabRequestView(
     val requestId: String,
     val status: String,
@@ -262,12 +271,23 @@ data class TabRequestView(
     val grantedPermissions: List<String>,
     val grantedSessionIds: List<String>?,
     val partialGrantWarning: String?,
+    val withheldPermissions: List<WithheldPermission> = emptyList(),
     val reconnectGraceSecs: Long,
     val deniedReason: String?,
 ) {
     companion object {
-        fun fromMap(map: Map<String, Any?>): TabRequestView =
-            TabRequestView(
+        fun fromMap(map: Map<String, Any?>): TabRequestView {
+            val rawWithheld = map["withheld_permissions"] as? List<*>
+            val withheld =
+                rawWithheld
+                    ?.mapNotNull { entry ->
+                        val obj = entry as? Map<*, *> ?: return@mapNotNull null
+                        val perm = obj["permission"] as? String ?: return@mapNotNull null
+                        val reason = (obj["reason"] as? String).orEmpty()
+                        WithheldPermission(perm, reason)
+                    }
+                    .orEmpty()
+            return TabRequestView(
                 requestId = map.str("request_id").orEmpty(),
                 status = map.str("status").orEmpty(),
                 sasCode = map.str("sas_code").orEmpty(),
@@ -276,9 +296,11 @@ data class TabRequestView(
                 grantedPermissions = map.stringList("granted_permissions").orEmpty(),
                 grantedSessionIds = map.stringList("granted_session_ids"),
                 partialGrantWarning = map.str("partial_grant_warning"),
+                withheldPermissions = withheld,
                 reconnectGraceSecs = map.long("reconnect_grace_secs") ?: 30L,
                 deniedReason = map.str("denied_reason"),
             )
+        }
     }
 }
 

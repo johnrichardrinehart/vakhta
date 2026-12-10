@@ -36,6 +36,8 @@ data class SessionUiState(
     val serverUrl: String = TabnetUrls.DEFAULT_SERVER_URL,
     val doorbellRequired: Boolean = false,
     val hardwareEnrolled: Boolean = false,
+    val hardwareDeviceLabel: String = "",
+    val hardwareDefaultPermissions: Set<String> = emptySet(),
     val submitting: Boolean = false,
     val errorMessage: String? = null,
     // Waiting state
@@ -44,6 +46,7 @@ data class SessionUiState(
     val waitingExpiresAtMs: Long = 0L,
     val waitingCountdownText: String = "",
     val enrollDeviceRequested: Boolean = false,
+    val escalationRequested: Boolean = false,
     // Active shell state
     val grantExpiresAtMs: Long = 0L,
     val ttlText: String = "",
@@ -139,28 +142,37 @@ class SessionController(private val appContext: Context) {
             } catch (_: Throwable) {
                 return
             }
-        if (profileStore.isHardwareEnrolled(norm, fingerprint)) {
-            updateState { copy(hardwareEnrolled = true) }
-            return
-        }
-        updateState { copy(hardwareEnrolled = false) }
+        val cachedEnrolled = profileStore.isHardwareEnrolled(norm, fingerprint)
+        updateState { copy(hardwareEnrolled = cachedEnrolled) }
         io.execute {
             try {
-                TabnetClient.requestDeviceChallenge(norm, fingerprint)
+                val ch = TabnetClient.requestDeviceChallenge(norm, fingerprint)
                 profileStore.setHardwareEnrolled(norm, fingerprint, true)
-                updateState { copy(hardwareEnrolled = true) }
+                updateState {
+                    copy(
+                        hardwareEnrolled = true,
+                        hardwareDeviceLabel = ch.deviceLabel,
+                        hardwareDefaultPermissions = ch.defaultPermissions.toSet(),
+                    )
+                }
             } catch (e: ApiException) {
-                if (e.statusCode == 404) {
+                if (e.statusCode == 404 || e.statusCode == 403) {
                     profileStore.setHardwareEnrolled(norm, fingerprint, false)
-                    updateState { copy(hardwareEnrolled = false) }
+                    updateState {
+                        copy(
+                            hardwareEnrolled = false,
+                            hardwareDeviceLabel = "",
+                            hardwareDefaultPermissions = emptySet(),
+                        )
+                    }
                 }
             } catch (_: Throwable) {
-                // Keep current state when server is temporarily unreachable.
+                // Keep cached state when server is temporarily unreachable.
             }
         }
     }
 
-    fun submitKnock(serverUrl: String, request: KnockRequest) {
+    fun submitKnock(serverUrl: String, request: KnockRequest, isEscalation: Boolean = false) {
         val norm =
             try {
                 TabnetUrls.normalizeBaseUrl(serverUrl)
@@ -174,6 +186,7 @@ class SessionController(private val appContext: Context) {
                 submitting = true,
                 errorMessage = null,
                 enrollDeviceRequested = request.deviceEnrollment != null,
+                escalationRequested = isEscalation,
             )
         }
         io.execute {
@@ -353,7 +366,7 @@ class SessionController(private val appContext: Context) {
                         try {
                             val id = HardwareKeyAuth.ensureIdentity()
                             profileStore.setHardwareEnrolled(activeServerUrl, id.fingerprint, true)
-                            updateState { copy(hardwareEnrolled = true) }
+                            refreshHardwareEnrollment(activeServerUrl, id.fingerprint)
                         } catch (_: Throwable) {}
                     }
                 }
@@ -412,6 +425,18 @@ class SessionController(private val appContext: Context) {
                 ""
             }
 
+        val effectiveWarning =
+            view.partialGrantWarning?.takeIf { it.isNotBlank() }
+                ?: if (view.withheldPermissions.isNotEmpty()) {
+                    val items =
+                        view.withheldPermissions.joinToString(", ") {
+                            "${it.permission} (${it.reason})"
+                        }
+                    "Withheld permissions: $items"
+                } else {
+                    null
+                }
+
         updateState {
             copy(
                 phase = SessionPhase.ACTIVE_SHELL,
@@ -421,7 +446,7 @@ class SessionController(private val appContext: Context) {
                 ttlText = ttlText,
                 grantedPermissions = view.grantedPermissions,
                 grantedSessionIds = view.grantedSessionIds,
-                partialGrantWarning = view.partialGrantWarning,
+                partialGrantWarning = effectiveWarning,
                 connState = ShellConnState.CONNECTING,
                 connStatusText = "Connecting…",
             )

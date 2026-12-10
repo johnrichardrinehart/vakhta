@@ -26,6 +26,8 @@
   <string name="preset_read_only">Read-Only</string>
   <string name="preset_control_all">View + Control All</string>
   <string name="hw_signin_btn">Sign In</string>
+  <string name="request_escalation_btn">Request Escalation</string>
+  <string name="signin_without_escalation_btn">Sign In Without Escalated Perms</string>
   <string name="enroll_device_btn">Enroll Device &amp; Sign In</string>
   <string name="hw_enroll_checkbox">Enroll hardware key on approval</string>
   <string name="manual_approval_btn">Manual Approval…</string>
