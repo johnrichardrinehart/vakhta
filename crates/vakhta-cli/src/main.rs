@@ -724,6 +724,12 @@ enum AuthCommands {
         /// Optional explicit TCTI string (defaults to `device:/dev/tpmrm0`).
         #[arg(long)]
         tcti: Option<String>,
+        /// Bind the TPM 2.0 signing key to a hardware `PolicyPCR` selection (for example `sha256:7`).
+        #[arg(long)]
+        pcr_list: Option<String>,
+        /// Write system-wide config and wrapped TPM key blobs under `/etc/xdg/vakhta/` so any local user with TPM access can authenticate.
+        #[arg(long)]
+        system: bool,
         /// Regenerate the local TPM 2.0 sealed key even if one already exists.
         #[arg(long)]
         force: bool,
@@ -2556,6 +2562,7 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                     "key_priv": t.key_priv.display().to_string(),
                     "cert_ttl_secs": t.cert_ttl_secs,
                     "cache_ttl_secs": t.cache_ttl_secs,
+                    "pcr_list": t.pcr_list,
                 })),
                 "cached_cert": cached.as_ref().map(|(c, rem)| json!({
                     "spiffe_id": c.spiffe_id,
@@ -2577,10 +2584,11 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                 }
                 if let Some(ref t) = cfg.tpm2 {
                     println!(
-                        "Device:     {} (label={}, alg={}, cert_ttl={}s, cache_ttl={}s)",
+                        "Device:     {} (label={}, alg={}, pcr={}, cert_ttl={}s, cache_ttl={}s)",
                         t.device_id,
                         t.label.as_deref().unwrap_or("-"),
                         t.algorithm,
+                        t.pcr_list.as_deref().unwrap_or("none"),
                         t.cert_ttl_secs,
                         t.cache_ttl_secs
                     );
@@ -2634,9 +2642,21 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
             cert_ttl_secs,
             cache_ttl_secs,
             tcti,
+            pcr_list,
+            system,
             force,
             json: as_json,
         } => {
+            let target_cfg_path = if *system {
+                tpm_auth::system_config_path()
+            } else if std::env::var("VAKHTA_CONFIG")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                cfg_path.clone()
+            } else {
+                tpm_auth::user_config_path()
+            };
             let fallback = fallback_local_vm_pki_paths();
             let server = cli
                 .server
@@ -2650,8 +2670,6 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                 .or(cfg.tls_ca.clone())
                 .or_else(|| fallback.as_ref().map(|(_, ca, _, _)| ca.clone()));
 
-            // Build an authenticated bootstrap client using explicit flags/env, existing TPM auth,
-            // or the local vakhta-vm bootstrap operator cert so enrollment works in one command.
             let (boot_cert, boot_key) = if cli.tls_cert.is_some() || cli.tls_key.is_some() {
                 (cli.tls_cert.clone(), cli.tls_key.clone())
             } else if let Some(ref existing_tpm) = cfg.tpm2 {
@@ -2678,7 +2696,7 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
             let auth_headers =
                 build_auth_headers(cli.spiffe_id.as_deref(), cli.step_up_token.as_deref());
 
-            let cfg_dir = cfg_path
+            let cfg_dir = target_cfg_path
                 .parent()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
@@ -2686,21 +2704,41 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
             let existing_pub = key_dir.join("device.pub");
             let existing_priv = key_dir.join("device.priv");
             let existing_pem = key_dir.join("device.pub.pem");
+            let clean_pcr = pcr_list.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
             let generated = if !*force
+                && clean_pcr.is_none()
                 && existing_pub.is_file()
                 && existing_priv.is_file()
                 && existing_pem.is_file()
             {
                 let public_key_pem = fs::read_to_string(&existing_pem)?;
+                let attestation = tpm_auth::certify_tpm2_key(
+                    &existing_pub,
+                    &existing_priv,
+                    tcti.as_deref(),
+                    None,
+                )
+                .ok();
                 tpm_auth::GeneratedTpmKey {
                     key_pub: existing_pub,
                     key_priv: existing_priv,
                     public_key_pem_path: existing_pem,
                     public_key_pem,
+                    attestation,
                 }
             } else {
-                tpm_auth::generate_tpm2_signing_key(&key_dir, tcti.as_deref())?
+                tpm_auth::generate_tpm2_signing_key(&key_dir, tcti.as_deref(), clean_pcr, *system)?
+            };
+
+            let resolved_tcti = tpm_auth::resolve_tcti(tcti.as_deref());
+            let attestation_json = match generated.attestation {
+                Some(ref bundle) => bundle.to_json(&resolved_tcti),
+                None => json!({
+                    "source": "tpm2_createprimary_owner_ecc256",
+                    "tcti": resolved_tcti,
+                    "pcr_list": clean_pcr,
+                }),
             };
 
             let dev_label = label.clone().unwrap_or_else(default_host_label);
@@ -2713,10 +2751,7 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                     "key_kind": "tpm2",
                     "algorithm": "ecdsa_p256_sha256",
                     "public_key_pem": generated.public_key_pem,
-                    "attestation": {
-                        "source": "tpm2_createprimary_owner_ecc256",
-                        "tcti": tpm_auth::resolve_tcti(tcti.as_deref()),
-                    },
+                    "attestation": attestation_json,
                     "max_cert_ttl_secs": (*cert_ttl_secs).max(3600),
                 })),
                 &auth_headers,
@@ -2728,12 +2763,15 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                 .ok_or_else(|| CliError::Http("enroll response missing device_id".into()))?
                 .to_string();
 
-            // Copy the server CA bundle into `~/.config/vakhta/ca.pem` so config is self-contained.
             let final_ca = if let Some(ref src_ca) = source_ca {
                 fs::create_dir_all(&cfg_dir)?;
                 let dst_ca = cfg_dir.join("ca.pem");
                 if src_ca != &dst_ca {
                     fs::copy(src_ca, &dst_ca)?;
+                }
+                if *system {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&dst_ca, fs::Permissions::from_mode(0o644));
                 }
                 Some(dst_ca)
             } else {
@@ -2750,15 +2788,16 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                 cert_ttl_secs: *cert_ttl_secs,
                 cache_ttl_secs: *cache_ttl_secs,
                 tcti: tcti.clone(),
+                pcr_list: clean_pcr.map(ToString::to_string),
             };
             tpm_auth::write_cli_config_with_tpm2(
-                &cfg_path,
+                &target_cfg_path,
                 &server,
                 final_ca.as_deref(),
                 &tpm_cfg,
+                *system,
             )?;
 
-            // Immediately run a live TPM 2.0 challenge-response to verify hardware signing + mTLS!
             let verified =
                 tpm_auth::authenticate_with_tpm2(&server, final_ca.as_deref(), &tpm_cfg, true)
                     .await?;
@@ -2768,19 +2807,28 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "enrolled": enrolled,
-                        "config_path": cfg_path.display().to_string(),
+                        "config_path": target_cfg_path.display().to_string(),
                         "verified_spiffe_id": verified.spiffe_id,
                         "not_after_unix": verified.not_after_unix,
                     }))?
                 );
             } else {
+                let att_ok = enrolled["attestation"]["verification"]["verified"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let pcr_ok = enrolled["attestation"]["verification"]["pcr_policy_bound"]
+                    .as_bool()
+                    .unwrap_or(false);
                 println!("Enrolled TPM 2.0 device: {device_id} (label={dev_label})");
-                println!("Wrote CLI config:        {}", cfg_path.display());
+                println!(
+                    "Hardware attestation:    verified={att_ok}, pcr_policy_bound={pcr_ok}, pcr_list={}",
+                    clean_pcr.unwrap_or("none")
+                );
+                println!("Wrote CLI config:        {}", target_cfg_path.display());
                 println!(
                     "Verified TPM challenge:  {} (ephemeral P-384 cert cached in RAM)",
                     verified.spiffe_id
                 );
-                println!("You no longer need to source env.sh to run `vakhta` commands.");
             }
             Ok(())
         }

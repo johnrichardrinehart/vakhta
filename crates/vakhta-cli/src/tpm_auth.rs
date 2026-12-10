@@ -17,7 +17,10 @@ pub const DEFAULT_TPM_CERT_TTL_SECS: u64 = 900;
 /// Default RAM-cache duration (5 minutes) for the ephemeral TPM-minted client certificate.
 pub const DEFAULT_TPM_CACHE_TTL_SECS: u64 = 300;
 
-/// Parsed `~/.config/vakhta/config.toml` settings relevant to CLI connection and TPM 2.0 auth.
+/// Default system-wide XDG config directory for machine-scoped `vakhta` configuration.
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/xdg/vakhta";
+
+/// Parsed `config.toml` settings relevant to CLI connection and TPM 2.0 auth.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VakhtaCliConfig {
     pub server: Option<String>,
@@ -27,7 +30,7 @@ pub struct VakhtaCliConfig {
     pub tpm2: Option<Tpm2AuthConfig>,
 }
 
-/// `[auth.tpm2]` section of `~/.config/vakhta/config.toml`.
+/// `[auth.tpm2]` section of `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tpm2AuthConfig {
     pub device_id: String,
@@ -39,6 +42,35 @@ pub struct Tpm2AuthConfig {
     pub cert_ttl_secs: u64,
     pub cache_ttl_secs: u64,
     pub tcti: Option<String>,
+    /// Optional TPM 2.0 PCR selection bound via `PolicyPCR` (for example `"sha256:7"`).
+    pub pcr_list: Option<String>,
+}
+
+/// TPM 2.0 `tpm2_certify` attestation bundle produced during key generation.
+#[derive(Debug, Clone)]
+pub struct Tpm2AttestationBundle {
+    pub ak_pub_pem: String,
+    pub key_pub_b64: String,
+    pub tpms_attest_b64: String,
+    pub attest_sig_b64: String,
+    pub ek_cert_pem: Option<String>,
+    pub pcr_list: Option<String>,
+}
+
+impl Tpm2AttestationBundle {
+    #[must_use]
+    pub fn to_json(&self, tcti: &str) -> Value {
+        json!({
+            "source": "tpm2_createprimary_owner_ecc256",
+            "tcti": tcti,
+            "ak_pub_pem": self.ak_pub_pem,
+            "key_pub_b64": self.key_pub_b64,
+            "tpms_attest_b64": self.tpms_attest_b64,
+            "attest_sig_b64": self.attest_sig_b64,
+            "ek_cert_pem": self.ek_cert_pem,
+            "pcr_list": self.pcr_list,
+        })
+    }
 }
 
 /// Generated TPM 2.0 sealed key artifacts.
@@ -48,6 +80,7 @@ pub struct GeneratedTpmKey {
     pub key_priv: PathBuf,
     pub public_key_pem_path: PathBuf,
     pub public_key_pem: String,
+    pub attestation: Option<Tpm2AttestationBundle>,
 }
 
 /// Active short-lived mTLS client certificate material stored in RAM (`$XDG_RUNTIME_DIR`).
@@ -76,16 +109,10 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve the user's `vakhta` config file path (`$VAKHTA_CONFIG`, `$XDG_CONFIG_HOME/vakhta/config.toml`,
-/// or `$HOME/.config/vakhta/config.toml`).
+/// Return the per-user config file path (`$XDG_CONFIG_HOME/vakhta/config.toml` or
+/// `$HOME/.config/vakhta/config.toml`).
 #[must_use]
-pub fn default_config_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("VAKHTA_CONFIG") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
+pub fn user_config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
@@ -99,17 +126,101 @@ pub fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
+/// Return the system-wide XDG config file path (`/etc/xdg/vakhta/config.toml`).
+#[must_use]
+pub fn system_config_path() -> PathBuf {
+    PathBuf::from(SYSTEM_CONFIG_DIR).join("config.toml")
+}
+
+/// Build the ordered config search candidate list:
+/// `$VAKHTA_CONFIG` -> `$XDG_CONFIG_DIRS/vakhta/config.toml` -> `$XDG_CONFIG_HOME/vakhta/config.toml`.
+#[must_use]
+pub fn config_search_candidates(
+    vakhta_config_env: Option<&str>,
+    xdg_config_dirs_env: Option<&str>,
+    xdg_config_home_env: Option<&str>,
+    home_env: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = vakhta_config_env.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(explicit));
+        return candidates;
+    }
+
+    let dirs_str = xdg_config_dirs_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/etc/xdg");
+    for dir in dirs_str.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(dir).join("vakhta").join("config.toml");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    let etc_fallback = PathBuf::from("/etc/vakhta/config.toml");
+    if !candidates.contains(&etc_fallback) {
+        candidates.push(etc_fallback);
+    }
+
+    let user_path = match xdg_config_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg).join("vakhta").join("config.toml"),
+        None => PathBuf::from(home_env.unwrap_or("."))
+            .join(".config")
+            .join("vakhta")
+            .join("config.toml"),
+    };
+    if !candidates.contains(&user_path) {
+        candidates.push(user_path);
+    }
+    candidates
+}
+
+/// Resolve the active `vakhta` config file path using the ordered search precedence:
+/// `$VAKHTA_CONFIG` -> `$XDG_CONFIG_DIRS/vakhta/config.toml` -> `$XDG_CONFIG_HOME/vakhta/config.toml`.
+/// Falls back to the per-user path if none of the candidates currently exist on disk.
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    let explicit = std::env::var("VAKHTA_CONFIG").ok();
+    let xdg_dirs = std::env::var("XDG_CONFIG_DIRS").ok();
+    let xdg_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let candidates = config_search_candidates(
+        explicit.as_deref(),
+        xdg_dirs.as_deref(),
+        xdg_home.as_deref(),
+        home.as_deref(),
+    );
+    if explicit.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(user_config_path);
+    }
+    for path in &candidates {
+        if path.is_file() {
+            return path.clone();
+        }
+    }
+    user_config_path()
+}
+
 /// Directory for RAM-backed ephemeral session certificates (`$XDG_RUNTIME_DIR/vakhta`).
 #[must_use]
 pub fn runtime_cache_dir() -> PathBuf {
+    // SAFETY: `getuid` has no preconditions or side effects.
+    let uid = unsafe { libc::getuid() };
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = rt.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("vakhta");
+            // Avoid writing into another user's XDG_RUNTIME_DIR under `sudo -E`.
+            if let Ok(meta) = fs::metadata(trimmed) {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.uid() == uid {
+                    return PathBuf::from(trimmed).join("vakhta");
+                }
+            }
         }
     }
-    // SAFETY: `getuid` has no preconditions or side effects.
-    let uid = unsafe { libc::getuid() };
     std::env::temp_dir().join(format!("vakhta-runtime-{uid}"))
 }
 
@@ -198,7 +309,7 @@ fn escape_toml_string(val: &str) -> String {
     out
 }
 
-/// Parse `~/.config/vakhta/config.toml` content into [`VakhtaCliConfig`].
+/// Parse `config.toml` content into [`VakhtaCliConfig`].
 #[must_use]
 pub fn parse_cli_config_toml(contents: &str) -> VakhtaCliConfig {
     let mut section = String::new();
@@ -254,6 +365,7 @@ pub fn parse_cli_config_toml(contents: &str) -> VakhtaCliConfig {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_TPM_CACHE_TTL_SECS),
             tcti: tpm.get("tcti").filter(|s| !s.is_empty()).cloned(),
+            pcr_list: tpm.get("pcr_list").filter(|s| !s.is_empty()).cloned(),
         }),
         _ => None,
     };
@@ -273,7 +385,7 @@ pub fn parse_cli_config_toml(contents: &str) -> VakhtaCliConfig {
     }
 }
 
-/// Load `~/.config/vakhta/config.toml` if it exists; returns defaults when absent.
+/// Load the first existing `config.toml` according to XDG search precedence.
 #[must_use]
 pub fn load_cli_config() -> (PathBuf, VakhtaCliConfig) {
     let path = default_config_path();
@@ -284,12 +396,14 @@ pub fn load_cli_config() -> (PathBuf, VakhtaCliConfig) {
 }
 
 /// Persist connection settings and `[auth.tpm2]` into `config_path`, preserving unrelated sections
-/// (such as `[attach]`).
+/// (such as `[attach]`). When `world_readable` is true (system-wide install), files use mode
+/// `0644` so any local user with `/dev/tpmrm0` access can authenticate; otherwise `0600`.
 pub fn write_cli_config_with_tpm2(
     config_path: &Path,
     server: &str,
     tls_ca: Option<&Path>,
     tpm: &Tpm2AuthConfig,
+    world_readable: bool,
 ) -> Result<(), CliError> {
     let existing = fs::read_to_string(config_path).unwrap_or_default();
     let mut preserved_sections = Vec::new();
@@ -331,7 +445,6 @@ pub fn write_cli_config_with_tpm2(
         ));
     }
 
-    // Preserve any other top-level keys before sections.
     let mut deferred_sections = Vec::new();
     let mut in_section = false;
     for line in preserved_sections {
@@ -376,6 +489,9 @@ pub fn write_cli_config_with_tpm2(
     ));
     out.push_str(&format!("cert_ttl_secs = {}\n", tpm.cert_ttl_secs));
     out.push_str(&format!("cache_ttl_secs = {}\n", tpm.cache_ttl_secs));
+    if let Some(ref pcr_list) = tpm.pcr_list {
+        out.push_str(&format!("pcr_list = {}\n", escape_toml_string(pcr_list)));
+    }
     if let Some(ref tcti) = tpm.tcti {
         out.push_str(&format!("tcti = {}\n", escape_toml_string(tcti)));
     }
@@ -390,9 +506,13 @@ pub fn write_cli_config_with_tpm2(
 
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
+        if world_readable {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+        }
     }
     fs::write(config_path, out)?;
-    let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    let mode = if world_readable { 0o644 } else { 0o600 };
+    let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(mode));
     Ok(())
 }
 
@@ -459,41 +579,92 @@ fn run_tpm2_cmd(bin: &str, args: &[&str], tcti: &str) -> Result<Vec<u8>, CliErro
     Ok(output.stdout)
 }
 
-fn best_effort_flush_transient(tcti: &str) {
+fn best_effort_flush_tpm(tcti: &str) {
     let _ = Command::new("tpm2_flushcontext")
         .arg("-t")
         .env("TPM2TOOLS_TCTI", tcti)
         .output();
+    let _ = Command::new("tpm2_flushcontext")
+        .arg("-s")
+        .env("TPM2TOOLS_TCTI", tcti)
+        .output();
 }
 
-/// Generate a non-exportable TPM 2.0 ECDSA P-256 signing key wrapped under the owner storage
-/// primary seed and write `device.pub`, `device.priv`, and `device.pub.pem` into `key_dir`.
-pub fn generate_tpm2_signing_key(
-    key_dir: &Path,
+fn der_cert_to_pem(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            pem.push_str(line);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn read_factory_ek_cert_pem(tmp_dir: &Path, tcti: &str) -> Option<String> {
+    // TCG PC Client standard ECC P-256 EK cert (0x1C0000A) and RSA-2048 EK cert (0x1C00002).
+    for nv_idx in ["0x1C0000A", "0x1C00002"] {
+        let out_path = tmp_dir.join(format!("ek_{nv_idx}.der"));
+        let out_str = out_path.to_string_lossy().to_string();
+        if run_tpm2_cmd(
+            "tpm2_nvread",
+            &["-Q", "-C", "o", nv_idx, "-o", &out_str],
+            tcti,
+        )
+        .is_ok()
+            || run_tpm2_cmd("tpm2_nvread", &["-Q", nv_idx, "-o", &out_str], tcti).is_ok()
+        {
+            if let Ok(der) = fs::read(&out_path) {
+                if der.first() == Some(&0x30) && der.len() > 100 {
+                    return Some(der_cert_to_pem(&der));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Produce a fresh TPM 2.0 `tpm2_certify` attestation bundle for an existing or newly generated
+/// TPM-wrapped signing key, certifying its `TPMT_PUBLIC` under a hardware Attestation Key (AK).
+pub fn certify_tpm2_key(
+    key_pub: &Path,
+    key_priv: &Path,
     configured_tcti: Option<&str>,
-) -> Result<GeneratedTpmKey, CliError> {
+    pcr_list: Option<&str>,
+) -> Result<Tpm2AttestationBundle, CliError> {
     let tcti = resolve_tcti(configured_tcti);
     check_tpm2_device_access(&tcti)?;
-    fs::create_dir_all(key_dir)?;
-    let _ = fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700));
-
     let tmp = tempfile::Builder::new()
-        .prefix("vakhta-tpm-init-")
+        .prefix("vakhta-tpm-certify-")
         .tempdir()
         .map_err(CliError::Io)?;
     let primary_ctx = tmp.path().join("primary.ctx");
     let key_ctx = tmp.path().join("key.ctx");
-    let key_pub = key_dir.join("device.pub");
-    let key_priv = key_dir.join("device.priv");
-    let pub_pem_path = key_dir.join("device.pub.pem");
+    let ek_ctx = tmp.path().join("ek.ctx");
+    let ek_pub = tmp.path().join("ek.pub");
+    let ak_ctx = tmp.path().join("ak.ctx");
+    let ak_pub = tmp.path().join("ak.pub");
+    let ak_name = tmp.path().join("ak.name");
+    let ak_pem = tmp.path().join("ak.pub.pem");
+    let attest_bin = tmp.path().join("attest.bin");
+    let attest_sig = tmp.path().join("attest.sig");
 
     let primary_str = primary_ctx.to_string_lossy().to_string();
     let key_ctx_str = key_ctx.to_string_lossy().to_string();
     let key_pub_str = key_pub.to_string_lossy().to_string();
     let key_priv_str = key_priv.to_string_lossy().to_string();
-    let pub_pem_str = pub_pem_path.to_string_lossy().to_string();
+    let ek_ctx_str = ek_ctx.to_string_lossy().to_string();
+    let ek_pub_str = ek_pub.to_string_lossy().to_string();
+    let ak_ctx_str = ak_ctx.to_string_lossy().to_string();
+    let ak_pub_str = ak_pub.to_string_lossy().to_string();
+    let ak_name_str = ak_name.to_string_lossy().to_string();
+    let ak_pem_str = ak_pem.to_string_lossy().to_string();
+    let attest_bin_str = attest_bin.to_string_lossy().to_string();
+    let attest_sig_str = attest_sig.to_string_lossy().to_string();
 
-    let res = (|| -> Result<GeneratedTpmKey, CliError> {
+    let res = (|| -> Result<Tpm2AttestationBundle, CliError> {
         run_tpm2_cmd(
             "tpm2_createprimary",
             &[
@@ -510,23 +681,209 @@ pub fn generate_tpm2_signing_key(
             &tcti,
         )?;
         run_tpm2_cmd(
-            "tpm2_create",
+            "tpm2_load",
             &[
                 "-Q",
                 "-C",
                 &primary_str,
-                "-g",
-                "sha256",
-                "-G",
-                "ecc256:ecdsa",
                 "-u",
                 &key_pub_str,
                 "-r",
                 &key_priv_str,
+                "-c",
+                &key_ctx_str,
             ],
             &tcti,
         )?;
-        let _ = fs::set_permissions(&key_priv, fs::Permissions::from_mode(0o600));
+        run_tpm2_cmd(
+            "tpm2_createek",
+            &["-Q", "-c", &ek_ctx_str, "-G", "ecc", "-u", &ek_pub_str],
+            &tcti,
+        )?;
+        run_tpm2_cmd(
+            "tpm2_createak",
+            &[
+                "-Q",
+                "-C",
+                &ek_ctx_str,
+                "-c",
+                &ak_ctx_str,
+                "-G",
+                "ecc",
+                "-g",
+                "sha256",
+                "-s",
+                "ecdsa",
+                "-u",
+                &ak_pub_str,
+                "-n",
+                &ak_name_str,
+            ],
+            &tcti,
+        )?;
+        run_tpm2_cmd(
+            "tpm2_readpublic",
+            &["-Q", "-c", &ak_ctx_str, "-f", "pem", "-o", &ak_pem_str],
+            &tcti,
+        )?;
+        run_tpm2_cmd(
+            "tpm2_certify",
+            &[
+                "-Q",
+                "-c",
+                &key_ctx_str,
+                "-C",
+                &ak_ctx_str,
+                "-g",
+                "sha256",
+                "-f",
+                "plain",
+                "-o",
+                &attest_bin_str,
+                "-s",
+                &attest_sig_str,
+            ],
+            &tcti,
+        )?;
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let ak_pub_pem = fs::read_to_string(&ak_pem)?;
+        let key_pub_bytes = fs::read(key_pub)?;
+        let attest_bytes = fs::read(&attest_bin)?;
+        let sig_bytes = fs::read(&attest_sig)?;
+        let sig_der = if sig_bytes.first() == Some(&0x30) {
+            sig_bytes
+        } else {
+            raw_ecdsa_rs_to_der(&sig_bytes)?
+        };
+        let ek_cert_pem = read_factory_ek_cert_pem(tmp.path(), &tcti);
+
+        Ok(Tpm2AttestationBundle {
+            ak_pub_pem,
+            key_pub_b64: b64.encode(key_pub_bytes),
+            tpms_attest_b64: b64.encode(attest_bytes),
+            attest_sig_b64: b64.encode(sig_der),
+            ek_cert_pem,
+            pcr_list: pcr_list.map(ToString::to_string),
+        })
+    })();
+
+    best_effort_flush_tpm(&tcti);
+    res
+}
+
+/// Generate a non-exportable TPM 2.0 ECDSA P-256 signing key wrapped under the owner storage
+/// primary seed and write `device.pub`, `device.priv`, and `device.pub.pem` into `key_dir`.
+///
+/// When `pcr_list` is `Some` (for example `"sha256:7"`), binds the key to a hardware `PolicyPCR`
+/// digest and omits `userwithauth` so the TPM refuses to sign unless those PCRs match.
+pub fn generate_tpm2_signing_key(
+    key_dir: &Path,
+    configured_tcti: Option<&str>,
+    pcr_list: Option<&str>,
+    world_readable: bool,
+) -> Result<GeneratedTpmKey, CliError> {
+    let tcti = resolve_tcti(configured_tcti);
+    check_tpm2_device_access(&tcti)?;
+    fs::create_dir_all(key_dir)?;
+    let dir_mode = if world_readable { 0o755 } else { 0o700 };
+    let _ = fs::set_permissions(key_dir, fs::Permissions::from_mode(dir_mode));
+
+    let tmp = tempfile::Builder::new()
+        .prefix("vakhta-tpm-init-")
+        .tempdir()
+        .map_err(CliError::Io)?;
+    let primary_ctx = tmp.path().join("primary.ctx");
+    let key_ctx = tmp.path().join("key.ctx");
+    let trial_ctx = tmp.path().join("trial.ctx");
+    let policy_digest = tmp.path().join("pcr.policy");
+    let key_pub = key_dir.join("device.pub");
+    let key_priv = key_dir.join("device.priv");
+    let pub_pem_path = key_dir.join("device.pub.pem");
+
+    let primary_str = primary_ctx.to_string_lossy().to_string();
+    let key_ctx_str = key_ctx.to_string_lossy().to_string();
+    let trial_str = trial_ctx.to_string_lossy().to_string();
+    let policy_str = policy_digest.to_string_lossy().to_string();
+    let key_pub_str = key_pub.to_string_lossy().to_string();
+    let key_priv_str = key_priv.to_string_lossy().to_string();
+    let pub_pem_str = pub_pem_path.to_string_lossy().to_string();
+
+    let clean_pcr = pcr_list.map(str::trim).filter(|s| !s.is_empty());
+
+    let create_res = (|| -> Result<String, CliError> {
+        run_tpm2_cmd(
+            "tpm2_createprimary",
+            &[
+                "-Q",
+                "-C",
+                "o",
+                "-g",
+                "sha256",
+                "-G",
+                "ecc256",
+                "-c",
+                &primary_str,
+            ],
+            &tcti,
+        )?;
+        if let Some(pcrs) = clean_pcr {
+            run_tpm2_cmd(
+                "tpm2_startauthsession",
+                &["-Q", "-g", "sha256", "-S", &trial_str],
+                &tcti,
+            )?;
+            run_tpm2_cmd(
+                "tpm2_policypcr",
+                &["-Q", "-S", &trial_str, "-l", pcrs, "-L", &policy_str],
+                &tcti,
+            )?;
+            let _ = run_tpm2_cmd("tpm2_flushcontext", &[&trial_str], &tcti);
+            run_tpm2_cmd(
+                "tpm2_create",
+                &[
+                    "-Q",
+                    "-C",
+                    &primary_str,
+                    "-g",
+                    "sha256",
+                    "-G",
+                    "ecc256:ecdsa",
+                    "-a",
+                    "fixedtpm|fixedparent|sensitivedataorigin|sign",
+                    "-L",
+                    &policy_str,
+                    "-u",
+                    &key_pub_str,
+                    "-r",
+                    &key_priv_str,
+                ],
+                &tcti,
+            )?;
+        } else {
+            run_tpm2_cmd(
+                "tpm2_create",
+                &[
+                    "-Q",
+                    "-C",
+                    &primary_str,
+                    "-g",
+                    "sha256",
+                    "-G",
+                    "ecc256:ecdsa",
+                    "-a",
+                    "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign",
+                    "-u",
+                    &key_pub_str,
+                    "-r",
+                    &key_priv_str,
+                ],
+                &tcti,
+            )?;
+        }
+        let file_mode = if world_readable { 0o644 } else { 0o600 };
+        let _ = fs::set_permissions(&key_priv, fs::Permissions::from_mode(file_mode));
+        let _ = fs::set_permissions(&key_pub, fs::Permissions::from_mode(0o644));
         run_tpm2_cmd(
             "tpm2_load",
             &[
@@ -547,17 +904,21 @@ pub fn generate_tpm2_signing_key(
             &["-Q", "-c", &key_ctx_str, "-f", "pem", "-o", &pub_pem_str],
             &tcti,
         )?;
-        let public_key_pem = fs::read_to_string(&pub_pem_path)?;
-        Ok(GeneratedTpmKey {
-            key_pub,
-            key_priv,
-            public_key_pem_path: pub_pem_path,
-            public_key_pem,
-        })
+        let _ = fs::set_permissions(&pub_pem_path, fs::Permissions::from_mode(0o644));
+        Ok(fs::read_to_string(&pub_pem_path)?)
     })();
 
-    best_effort_flush_transient(&tcti);
-    res
+    best_effort_flush_tpm(&tcti);
+    let public_key_pem = create_res?;
+    let attestation = certify_tpm2_key(&key_pub, &key_priv, configured_tcti, clean_pcr).ok();
+
+    Ok(GeneratedTpmKey {
+        key_pub,
+        key_priv,
+        public_key_pem_path: pub_pem_path,
+        public_key_pem,
+        attestation,
+    })
 }
 
 /// Encode raw big-endian ECDSA `(r || s)` coordinates into ASN.1 DER `ECDSA-Sig-Value`.
@@ -600,11 +961,13 @@ pub fn raw_ecdsa_rs_to_der(raw: &[u8]) -> Result<Vec<u8>, CliError> {
 }
 
 /// Sign `payload` inside the physical TPM 2.0 using the sealed key blobs and return ASN.1 DER ECDSA.
+/// When `pcr_list` is `Some`, opens a real TPM 2.0 `PolicyPCR` session before invoking `tpm2_sign`.
 pub fn tpm2_sign_challenge(
     key_pub: &Path,
     key_priv: &Path,
     payload: &[u8],
     configured_tcti: Option<&str>,
+    pcr_list: Option<&str>,
 ) -> Result<Vec<u8>, CliError> {
     let tcti = resolve_tcti(configured_tcti);
     check_tpm2_device_access(&tcti)?;
@@ -622,16 +985,20 @@ pub fn tpm2_sign_challenge(
         .map_err(CliError::Io)?;
     let primary_ctx = tmp.path().join("primary.ctx");
     let key_ctx = tmp.path().join("key.ctx");
+    let policy_ctx = tmp.path().join("pol.ctx");
     let msg_path = tmp.path().join("challenge.msg");
     let sig_path = tmp.path().join("signature.bin");
     fs::write(&msg_path, payload)?;
 
     let primary_str = primary_ctx.to_string_lossy().to_string();
     let key_ctx_str = key_ctx.to_string_lossy().to_string();
+    let policy_str = policy_ctx.to_string_lossy().to_string();
     let key_pub_str = key_pub.to_string_lossy().to_string();
     let key_priv_str = key_priv.to_string_lossy().to_string();
     let msg_str = msg_path.to_string_lossy().to_string();
     let sig_str = sig_path.to_string_lossy().to_string();
+
+    let clean_pcr = pcr_list.map(str::trim).filter(|s| !s.is_empty());
 
     let res = (|| -> Result<Vec<u8>, CliError> {
         run_tpm2_cmd(
@@ -664,22 +1031,55 @@ pub fn tpm2_sign_challenge(
             ],
             &tcti,
         )?;
-        run_tpm2_cmd(
-            "tpm2_sign",
-            &[
-                "-Q",
-                "-c",
-                &key_ctx_str,
-                "-g",
-                "sha256",
-                "-f",
-                "plain",
-                "-o",
-                &sig_str,
-                &msg_str,
-            ],
-            &tcti,
-        )?;
+        if let Some(pcrs) = clean_pcr {
+            run_tpm2_cmd(
+                "tpm2_startauthsession",
+                &["-Q", "-g", "sha256", "--policy-session", "-S", &policy_str],
+                &tcti,
+            )?;
+            run_tpm2_cmd(
+                "tpm2_policypcr",
+                &["-Q", "-S", &policy_str, "-l", pcrs],
+                &tcti,
+            )?;
+            let session_arg = format!("session:{policy_str}");
+            run_tpm2_cmd(
+                "tpm2_sign",
+                &[
+                    "-Q",
+                    "-c",
+                    &key_ctx_str,
+                    "-g",
+                    "sha256",
+                    "-f",
+                    "plain",
+                    "-p",
+                    &session_arg,
+                    "-o",
+                    &sig_str,
+                    &msg_str,
+                ],
+                &tcti,
+            )?;
+            let _ = run_tpm2_cmd("tpm2_flushcontext", &[&policy_str], &tcti);
+        } else {
+            run_tpm2_cmd(
+                "tpm2_sign",
+                &[
+                    "-Q",
+                    "-c",
+                    &key_ctx_str,
+                    "-g",
+                    "sha256",
+                    "-f",
+                    "plain",
+                    "-o",
+                    &sig_str,
+                    &msg_str,
+                ],
+                &tcti,
+            )?;
+        }
         let raw_sig = fs::read(&sig_path)?;
         if raw_sig.first() == Some(&0x30) {
             Ok(raw_sig)
@@ -688,7 +1088,7 @@ pub fn tpm2_sign_challenge(
         }
     })();
 
-    best_effort_flush_transient(&tcti);
+    best_effort_flush_tpm(&tcti);
     res
 }
 
@@ -751,8 +1151,6 @@ pub async fn authenticate_with_tpm2(
         }
     }
 
-    // Connect over TLS (verifying the server CA) without a client certificate to perform
-    // the hardware-signed challenge-response exchange.
     let unauth_client = VakhtaClient::connect(&ClientConnectionConfig {
         server: server.to_string(),
         tls_ca: tls_ca.map(Path::to_path_buf),
@@ -786,17 +1184,15 @@ pub async fn authenticate_with_tpm2(
         .as_str()
         .ok_or_else(|| CliError::Http("challenge response missing signing_payload".into()))?;
 
-    // Sign the single-use server challenge inside the physical TPM 2.0.
     let sig_der = tpm2_sign_challenge(
         &tpm.key_pub,
         &tpm.key_priv,
         signing_payload.as_bytes(),
         tpm.tcti.as_deref(),
+        tpm.pcr_list.as_deref(),
     )?;
     let sig_b64 = base64::engine::general_purpose::STANDARD.encode(&sig_der);
 
-    // Generate a fresh ephemeral P-384 keypair and PKCS#10 CSR in memory so `vakhtad`'s
-    // strict P-384 mTLS policy is satisfied while the root of trust stays in the TPM 2.0.
     let eph_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
         .map_err(|err| CliError::InvalidArg(format!("generate ephemeral P-384 key: {err}")))?;
     let mut params = CertificateParams::default();
@@ -885,7 +1281,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_roundtrips_config_toml_preserving_other_sections() {
+    fn resolves_config_search_order_vakhta_config_then_xdg_dirs_then_xdg_home() {
+        let explicit = config_search_candidates(
+            Some("/custom/vakhta.toml"),
+            Some("/etc/xdg:/opt/xdg"),
+            Some("/home/john/.cfg"),
+            Some("/home/john"),
+        );
+        assert_eq!(explicit, vec![PathBuf::from("/custom/vakhta.toml")]);
+
+        let ordered = config_search_candidates(
+            None,
+            Some("/etc/xdg:/opt/xdg"),
+            Some("/home/john/.cfg"),
+            Some("/home/john"),
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                PathBuf::from("/etc/xdg/vakhta/config.toml"),
+                PathBuf::from("/opt/xdg/vakhta/config.toml"),
+                PathBuf::from("/etc/vakhta/config.toml"),
+                PathBuf::from("/home/john/.cfg/vakhta/config.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_and_roundtrips_config_toml_with_pcr_list_preserving_other_sections() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.toml");
         fs::write(
@@ -897,21 +1320,21 @@ mod tests {
         let tpm = Tpm2AuthConfig {
             device_id: "dev-tpm2-abcdef123456".to_string(),
             label: Some("framie".to_string()),
-            key_pub: PathBuf::from("/home/john/.config/vakhta/tpm2/device.pub"),
-            key_priv: PathBuf::from("/home/john/.config/vakhta/tpm2/device.priv"),
-            public_key_pem: Some(PathBuf::from(
-                "/home/john/.config/vakhta/tpm2/device.pub.pem",
-            )),
+            key_pub: PathBuf::from("/etc/xdg/vakhta/tpm2/device.pub"),
+            key_priv: PathBuf::from("/etc/xdg/vakhta/tpm2/device.priv"),
+            public_key_pem: Some(PathBuf::from("/etc/xdg/vakhta/tpm2/device.pub.pem")),
             algorithm: "ecdsa_p256_sha256".to_string(),
             cert_ttl_secs: 900,
             cache_ttl_secs: 300,
             tcti: None,
+            pcr_list: Some("sha256:7".to_string()),
         };
         write_cli_config_with_tpm2(
             &cfg_path,
             "https://127.0.0.1:8443",
-            Some(Path::new("/home/john/.config/vakhta/ca.pem")),
+            Some(Path::new("/etc/xdg/vakhta/ca.pem")),
             &tpm,
+            true,
         )
         .expect("write config");
 
@@ -924,12 +1347,13 @@ mod tests {
             text.contains("default_tools = \"remote\""),
             "preserved attach key: {text}"
         );
+        assert!(text.contains("pcr_list = \"sha256:7\""));
 
         let parsed = parse_cli_config_toml(&text);
         assert_eq!(parsed.server.as_deref(), Some("https://127.0.0.1:8443"));
         assert_eq!(
             parsed.tls_ca.as_deref(),
-            Some(Path::new("/home/john/.config/vakhta/ca.pem"))
+            Some(Path::new("/etc/xdg/vakhta/ca.pem"))
         );
         assert_eq!(parsed.tpm2, Some(tpm));
     }
@@ -937,14 +1361,14 @@ mod tests {
     #[test]
     fn converts_raw_64_byte_ecdsa_rs_to_valid_asn1_der() {
         let mut raw = [0u8; 64];
-        raw[0] = 0x80; // needs leading 0x00 positive-sign pad
+        raw[0] = 0x80;
         raw[31] = 0x01;
-        raw[32] = 0x00; // leading zero trimmed
+        raw[32] = 0x00;
         raw[33] = 0x7f;
         let der = raw_ecdsa_rs_to_der(&raw).expect("der");
         assert_eq!(der[0], 0x30);
         assert_eq!(der[2], 0x02);
-        assert_eq!(der[3], 33); // 32 + 1 sign pad
+        assert_eq!(der[3], 33);
         assert_eq!(der[4], 0x00);
         assert_eq!(der[5], 0x80);
     }

@@ -64,14 +64,26 @@ export function resolveVakhtaEnv(baseEnv = process.env, options = {}) {
   const envFile = explicitEnvFile || join(homeDir, DEFAULT_ENV_REL_PATH);
   const env = { ...baseEnv };
 
+  const xdgDirs = String(baseEnv.XDG_CONFIG_DIRS ?? "/etc/xdg")
+    .split(":")
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .map((d) => join(d, "vakhta", "config.toml"));
   const xdgConfig = baseEnv.XDG_CONFIG_HOME;
-  const configPath =
-    options.configPath ??
-    baseEnv.VAKHTA_CONFIG ??
-    join(xdgConfig || join(homeDir, ".config"), "vakhta", "config.toml");
+  const userConfigPath = join(
+    xdgConfig || join(homeDir, ".config"),
+    "vakhta",
+    "config.toml",
+  );
+  const configCandidates = options.configPath
+    ? [options.configPath]
+    : baseEnv.VAKHTA_CONFIG
+      ? [baseEnv.VAKHTA_CONFIG]
+      : [...xdgDirs, "/etc/vakhta/config.toml", userConfigPath];
+  const configPath = configCandidates.find((p) => existsSync(p));
   const hasTpmConfig =
     !explicitEnvFile &&
-    existsSync(configPath) &&
+    Boolean(configPath) &&
     (() => {
       try {
         return readFileSync(configPath, "utf8").includes("[auth.tpm2]");

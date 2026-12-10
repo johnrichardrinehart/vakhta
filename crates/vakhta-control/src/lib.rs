@@ -1,4 +1,5 @@
 pub mod api;
+pub mod attestation;
 pub mod authz;
 pub mod classifier_worker;
 pub mod cloud;

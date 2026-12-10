@@ -226,6 +226,11 @@ impl DeviceAuthRegistry {
             ));
         }
         let (_, alg, fingerprint) = parse_ec_spki_pem(&input.public_key_pem, input.algorithm)?;
+        let verified_attestation = crate::attestation::verify_and_annotate_attestation(
+            input.key_kind,
+            &input.public_key_pem,
+            input.attestation,
+        )?;
 
         let mut guard = self.devices.write().expect("device_auth lock poisoned");
         let existing_by_fp = guard
@@ -297,7 +302,7 @@ impl DeviceAuthRegistry {
             algorithm: alg.as_str().to_string(),
             public_key_pem: input.public_key_pem.trim().to_string(),
             public_key_fingerprint: fingerprint,
-            attestation: input.attestation,
+            attestation: verified_attestation,
             default_permissions: input.default_permissions,
             max_cert_ttl_secs,
             enabled: true,
