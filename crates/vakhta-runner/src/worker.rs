@@ -10,8 +10,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
+use crate::repo_shim::{RunnerToolShim, dispatch_session_question};
 use crate::stream::{ParsedPsiEvent, TurnStreamPublisher};
-use vakhta_client::{LlmLoopbackShim, ModelRecommendation};
+use vakhta_client::{LlmLoopbackShim, ModelRecommendation, VakhtaClient};
 
 /// Sentinel prefix separating structured harness events from arbitrary stdout prints.
 pub const HARNESS_EVENT_PREFIX: &str = "\x1eVAKHTA:";
@@ -96,6 +97,171 @@ if persisted_model and psi.agent and psi.agent.configure then
   psi.agent.configure({ model = persisted_model })
 end
 
+local current_request_id = ""
+local asked_user_in_turn = false
+
+local function register_vakhta_tools()
+  if not (psi.tools and psi.tools.register and psi.records and psi.records.new_tool and psi.records.new_tool_result) then
+    return
+  end
+
+  psi.tools.register(psi.records.new_tool(
+    "ask_user",
+    "Ask the human user a clarifying question and send an immediate push notification via Vakhta (ntfy). Use this whenever you need a decision, missing credential/input, or confirmation before continuing.",
+    "Ask the user a question and alert them via Vakhta notification: input { question: string, options?: string[] }",
+    {
+      "Call ask_user when you are blocked on a user decision or missing requirement, then state your question concisely and stop to wait for the user's reply.",
+    },
+    {
+      type = "object",
+      properties = {
+        question = {
+          type = "string",
+          description = "Clear, concise question for the human user.",
+        },
+        options = {
+          type = "array",
+          items = { type = "string" },
+          description = "Optional list of concrete choices for the user.",
+        },
+      },
+      required = { "question" },
+    },
+    function(input)
+      local q = type(input) == "table" and tostring(input.question or "") or ""
+      q = q:match("^%s*(.-)%s*$") or ""
+      if q == "" then
+        return psi.records.new_tool_result(false, "ask_user", "question must not be empty", {})
+      end
+      local opts = {}
+      if type(input) == "table" and type(input.options) == "table" then
+        for _, v in ipairs(input.options) do
+          local s = tostring(v or ""):match("^%s*(.-)%s*$") or ""
+          if s ~= "" then
+            table.insert(opts, s)
+          end
+        end
+      end
+      asked_user_in_turn = true
+      emit({
+        event = "agent_question",
+        request_id = current_request_id,
+        data = {
+          question = q,
+          options = opts,
+          source = "ask_user",
+        },
+      })
+      return psi.records.new_tool_result(true, "ask_user", nil, {
+        notified = true,
+        question = q,
+        options = opts,
+        instruction = "Question notification dispatched to the user. Repeat the question briefly in your reply and end the turn to wait for their response.",
+      })
+    end
+  ))
+
+  local shim_url = os.getenv("VAKHTA_TOOL_SHIM_URL") or ""
+  local shim_tok = os.getenv("VAKHTA_TOOL_SHIM_TOKEN") or ""
+  local session_id = os.getenv("VAKHTA_SESSION_ID") or ""
+  if shim_url ~= "" and shim_tok ~= "" then
+    psi.tools.register(psi.records.new_tool(
+      "resolve_repo",
+      "Resolve and unpack a GitHub (github.com/owner/repo) or SourceHut (git.sr.ht/~user/repo) repository into the local session workspace using Vakhta's OpenBao-backed SSH broker.",
+      "Resolve a GitHub or SourceHut repository into the workspace: input { repo: string, ref?: string, subpath?: string, dest?: string }",
+      {
+        "Use resolve_repo instead of raw git clone when fetching GitHub or SourceHut repositories on Vakhta runner hosts.",
+      },
+      {
+        type = "object",
+        properties = {
+          repo = {
+            type = "string",
+            description = "Repository locator such as github.com/owner/repo or git.sr.ht/~user/repo",
+          },
+          ref = {
+            type = "string",
+            description = "Optional branch, tag, or 40-char commit SHA",
+          },
+          subpath = {
+            type = "string",
+            description = "Optional relative subdirectory or file within the repository",
+          },
+          dest = {
+            type = "string",
+            description = "Optional relative destination directory inside the session workspace",
+          },
+        },
+        required = { "repo" },
+      },
+      function(input)
+        if type(input) ~= "table" or type(input.repo) ~= "string" or input.repo:match("^%s*$") then
+          return psi.records.new_tool_result(false, "resolve_repo", "repo is required", {})
+        end
+        local payload = {
+          session_id = session_id,
+          repo = input.repo,
+        }
+        if type(input.ref) == "string" and input.ref ~= "" then
+          payload.ref = input.ref
+        end
+        if type(input.subpath) == "string" and input.subpath ~= "" then
+          payload.subpath = input.subpath
+        end
+        if type(input.dest) == "string" and input.dest ~= "" then
+          payload.dest = input.dest
+        end
+        local enc_ok, body_json = pcall(psi.json_encode, payload)
+        if not enc_ok or not body_json then
+          return psi.records.new_tool_result(false, "resolve_repo", "failed to encode request", {})
+        end
+        local req_file = os.tmpname()
+        local hdr_file = os.tmpname()
+        local rf = io.open(req_file, "wb")
+        if not rf then
+          pcall(os.remove, req_file)
+          pcall(os.remove, hdr_file)
+          return psi.records.new_tool_result(false, "resolve_repo", "failed to open temp request file", {})
+        end
+        rf:write(body_json)
+        rf:close()
+        local hf = io.open(hdr_file, "wb")
+        if not hf then
+          pcall(os.remove, req_file)
+          pcall(os.remove, hdr_file)
+          return psi.records.new_tool_result(false, "resolve_repo", "failed to open temp header file", {})
+        end
+        hf:write('header = "Authorization: Bearer ' .. shim_tok .. '"\n')
+        hf:write('header = "Content-Type: application/json"\n')
+        hf:close()
+
+        local cmd = string.format(
+          "curl -sS -K %q -X POST --data-binary @%q %q 2>&1",
+          hdr_file,
+          req_file,
+          shim_url .. "/v1/tools/resolve-repo"
+        )
+        local p = io.popen(cmd, "r")
+        local raw = p and p:read("*a") or ""
+        if p then p:close() end
+        pcall(os.remove, req_file)
+        pcall(os.remove, hdr_file)
+
+        local dec_ok, resp = pcall(psi.json_decode, raw)
+        if not dec_ok or type(resp) ~= "table" then
+          return psi.records.new_tool_result(false, "resolve_repo", "invalid shim response: " .. tostring(raw), {})
+        end
+        if resp.ok ~= true then
+          return psi.records.new_tool_result(false, "resolve_repo", tostring(resp.error or "repo resolution failed"), resp)
+        end
+        return psi.records.new_tool_result(true, "resolve_repo", nil, resp)
+      end
+    ))
+  end
+end
+
+pcall(register_vakhta_tools)
+
 local function effective_model_str()
   if psi.agent and psi.agent.effective_model then
     local ok, m = pcall(psi.agent.effective_model, runtime.opts.model)
@@ -135,6 +301,8 @@ for line in io.stdin:lines() do
     elseif req.op == "turn" then
       local req_id = tostring(req.request_id or "")
       local prompt = tostring(req.prompt or "")
+      current_request_id = req_id
+      asked_user_in_turn = false
 
       -- Handle direct `/model <name>` and `/thinking <level>` steering commands cleanly in-process.
       local slash_model = prompt:match("^/model%s+(%S+)$")
@@ -218,6 +386,7 @@ for line in io.stdin:lines() do
           ok = turn_ok == true,
           reply = tostring(reply or ""),
           model = effective_model_str(),
+          asked_user = asked_user_in_turn,
         })
       end
     end
@@ -246,11 +415,18 @@ pub enum HarnessProtocolMessage {
         model: String,
     },
     PsiEvent(ParsedPsiEvent),
+    AgentQuestion {
+        request_id: String,
+        question: String,
+        options: Vec<String>,
+        source: String,
+    },
     TurnComplete {
         request_id: String,
         ok: bool,
         reply: String,
         model: String,
+        asked_user: bool,
     },
     Fatal(String),
     Bye,
@@ -274,6 +450,44 @@ pub fn parse_harness_stdout_line(line: &str) -> Option<HarnessProtocolMessage> {
                 .unwrap_or("")
                 .to_string(),
         }),
+        "agent_question" => {
+            let data = val.get("data").unwrap_or(&Value::Null);
+            let question = data
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if question.is_empty() {
+                return None;
+            }
+            let options = data
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let source = data
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("ask_user")
+                .to_string();
+            Some(HarnessProtocolMessage::AgentQuestion {
+                request_id: val
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                question,
+                options,
+                source,
+            })
+        }
         "turn_complete" => Some(HarnessProtocolMessage::TurnComplete {
             request_id: val
                 .get("request_id")
@@ -291,6 +505,10 @@ pub fn parse_harness_stdout_line(line: &str) -> Option<HarnessProtocolMessage> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            asked_user: val
+                .get("asked_user")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "fatal" => Some(HarnessProtocolMessage::Fatal(
             val.get("error")
@@ -309,6 +527,70 @@ pub struct PersistentTurnOutcome {
     pub exit_code: i32,
     pub effective_model: Option<String>,
     pub worker_pid: Option<u32>,
+    pub asked_user: bool,
+}
+
+/// Detect whether a completed assistant reply ends with a plain-text question for the user.
+///
+/// Strips fenced code blocks and ignores URL query strings so normal technical answers
+/// containing code or links do not trigger false alerts.
+pub fn extract_trailing_question(reply: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(reply.len());
+    let mut in_fence = false;
+    for line in reply.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            cleaned.push_str(line);
+            cleaned.push('\n');
+        }
+    }
+
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let last_para = trimmed
+        .rsplit("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())?;
+    let last_line = last_para
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+
+    let stripped_end =
+        last_line.trim_end_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | ')' | ']' | '`'));
+    if !stripped_end.ends_with('?') {
+        return None;
+    }
+
+    // Reject bare URLs ending with `?` or query-like tokens with no space.
+    let last_token = stripped_end.split_whitespace().last().unwrap_or("");
+    if last_token.starts_with("http://") || last_token.starts_with("https://") {
+        return None;
+    }
+
+    let summary: String = last_para
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut bounded: String = summary.chars().take(400).collect();
+    if summary.chars().count() > 400 {
+        bounded.push('…');
+    }
+    if bounded.trim().is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
 }
 
 pub struct PersistentPsiWorker {
@@ -333,6 +615,7 @@ impl PersistentPsiWorker {
         initial_thinking: Option<&str>,
         initial_max_tokens: Option<u32>,
         llm_shim: Option<&LlmLoopbackShim>,
+        tool_shim: Option<&RunnerToolShim>,
         recommended_model: Option<&ModelRecommendation>,
     ) -> Result<Self, String> {
         let harness_path = ensure_psi_harness_script(session_dir)
@@ -361,6 +644,9 @@ impl PersistentPsiWorker {
         if let Some(shim) = llm_shim {
             let _ = shim.refresh_routes().await;
             shim.apply_to_command(&mut cmd, session_id, recommended_model);
+        }
+        if let Some(tshim) = tool_shim {
+            tshim.apply_to_command(&mut cmd, session_id);
         }
 
         let mut child = cmd
@@ -429,8 +715,13 @@ impl PersistentPsiWorker {
         self.last_used.elapsed() >= ttl
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &mut self,
+        client: &VakhtaClient,
+        auth_headers: &[(&'static str, String)],
+        session_id: &str,
+        host_id: &str,
         request_id: &str,
         prompt: &str,
         publisher: &mut TurnStreamPublisher,
@@ -458,6 +749,7 @@ impl PersistentPsiWorker {
 
         let mut line = String::new();
         let mut flush_tick = tokio::time::interval(Duration::from_millis(50));
+        let mut saw_agent_question = false;
         loop {
             line.clear();
             tokio::select! {
@@ -473,7 +765,42 @@ impl PersistentPsiWorker {
                         Some(HarnessProtocolMessage::PsiEvent(ev)) => {
                             publisher.emit_psi_event(ev).await;
                         }
-                        Some(HarnessProtocolMessage::TurnComplete { ok, reply, model, .. }) => {
+                        Some(HarnessProtocolMessage::AgentQuestion {
+                            request_id: q_req_id,
+                            question,
+                            options,
+                            source,
+                        }) => {
+                            saw_agent_question = true;
+                            let effective_req = if q_req_id.trim().is_empty() {
+                                Some(request_id)
+                            } else {
+                                Some(q_req_id.as_str())
+                            };
+                            if let Err(err) = dispatch_session_question(
+                                client,
+                                auth_headers,
+                                session_id,
+                                host_id,
+                                effective_req,
+                                &question,
+                                &options,
+                                &source,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "vakhta-runner: failed to dispatch ask_user question for {session_id}: {err}"
+                                );
+                            }
+                        }
+                        Some(HarnessProtocolMessage::TurnComplete {
+                            ok,
+                            reply,
+                            model,
+                            asked_user,
+                            ..
+                        }) => {
                             self.last_used = Instant::now();
                             if !model.trim().is_empty() {
                                 self.effective_model = Some(model.clone());
@@ -489,6 +816,7 @@ impl PersistentPsiWorker {
                                 exit_code,
                                 effective_model: self.effective_model.clone(),
                                 worker_pid: self.pid,
+                                asked_user: asked_user || saw_agent_question,
                             });
                         }
                         Some(HarnessProtocolMessage::Fatal(err)) => {
@@ -530,6 +858,9 @@ impl SessionWorkerPool {
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_turn(
         &self,
+        client: &VakhtaClient,
+        auth_headers: &[(&'static str, String)],
+        host_id: &str,
         agent_cmd: &str,
         session_dir: &Path,
         session_id: &str,
@@ -539,6 +870,7 @@ impl SessionWorkerPool {
         initial_thinking: Option<&str>,
         initial_max_tokens: Option<u32>,
         llm_shim: Option<&LlmLoopbackShim>,
+        tool_shim: Option<&RunnerToolShim>,
         recommended_model: Option<&ModelRecommendation>,
         request_id: &str,
         prompt: &str,
@@ -565,7 +897,18 @@ impl SessionWorkerPool {
                 drop(worker);
                 self.evict_entry(session_id, &worker_arc).await;
             } else if worker.is_alive() {
-                match worker.run_turn(request_id, prompt, publisher).await {
+                match worker
+                    .run_turn(
+                        client,
+                        auth_headers,
+                        session_id,
+                        host_id,
+                        request_id,
+                        prompt,
+                        publisher,
+                    )
+                    .await
+                {
                     Ok(outcome) => return Ok(outcome),
                     Err(err) => {
                         eprintln!(
@@ -597,6 +940,7 @@ impl SessionWorkerPool {
             initial_thinking,
             initial_max_tokens,
             llm_shim,
+            tool_shim,
             recommended_model,
         )
         .await?;
@@ -607,7 +951,18 @@ impl SessionWorkerPool {
         }
 
         let mut worker = worker_arc.lock().await;
-        match worker.run_turn(request_id, prompt, publisher).await {
+        match worker
+            .run_turn(
+                client,
+                auth_headers,
+                session_id,
+                host_id,
+                request_id,
+                prompt,
+                publisher,
+            )
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 worker.shutdown().await;
@@ -778,7 +1133,43 @@ mod tests {
                 ok: true,
                 reply: "done".to_string(),
                 model: "claude-opus-5-5".to_string(),
+                asked_user: false,
             })
+        );
+
+        let q = parse_harness_stdout_line(&format!(
+            "{HARNESS_EVENT_PREFIX}{{\"event\":\"agent_question\",\"request_id\":\"r1\",\"data\":{{\"question\":\"Use Raft?\",\"options\":[\"Yes\",\"No\"],\"source\":\"ask_user\"}}}}"
+        ));
+        assert_eq!(
+            q,
+            Some(HarnessProtocolMessage::AgentQuestion {
+                request_id: "r1".to_string(),
+                question: "Use Raft?".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                source: "ask_user".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn trailing_question_detector_matches_real_questions_and_ignores_code_and_urls() {
+        assert_eq!(
+            extract_trailing_question("Done with setup.\n\nShould I deploy to uz801-1 now?"),
+            Some("Should I deploy to uz801-1 now?".to_string())
+        );
+        assert_eq!(
+            extract_trailing_question(
+                "Here is a block:\n```\nlet x = foo?;\n```\nAll tests passed."
+            ),
+            None
+        );
+        assert_eq!(
+            extract_trailing_question("See https://example.com/search?"),
+            None
+        );
+        assert_eq!(
+            extract_trailing_question("Which branch should I target: **main** or **dev**?"),
+            Some("Which branch should I target: **main** or **dev**?".to_string())
         );
     }
 
@@ -841,12 +1232,16 @@ done
         );
         let out1 = pool
             .execute_turn(
+                &client,
+                &headers,
+                "test-host",
                 fake_psi.to_str().unwrap(),
                 &tmp,
                 "sess-1",
                 1,
                 &jsonl,
                 Some("claude-sonnet-5-5"),
+                None,
                 None,
                 None,
                 None,
@@ -872,12 +1267,16 @@ done
         );
         let out2 = pool
             .execute_turn(
+                &client,
+                &headers,
+                "test-host",
                 fake_psi.to_str().unwrap(),
                 &tmp,
                 "sess-1",
                 1,
                 &jsonl,
                 Some("claude-sonnet-5-5"),
+                None,
                 None,
                 None,
                 None,
@@ -894,8 +1293,8 @@ done
 
         // Epoch change evicts old worker and spawns a fresh process.
         let mut pub3 = TurnStreamPublisher::new(
-            client,
-            headers,
+            client.clone(),
+            headers.clone(),
             "sess-1".to_string(),
             2,
             "req-3".to_string(),
@@ -903,12 +1302,16 @@ done
         );
         let out3 = pool
             .execute_turn(
+                &client,
+                &headers,
+                "test-host",
                 fake_psi.to_str().unwrap(),
                 &tmp,
                 "sess-1",
                 2,
                 &jsonl,
                 Some("claude-sonnet-5-5"),
+                None,
                 None,
                 None,
                 None,

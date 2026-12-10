@@ -1,5 +1,6 @@
 mod mcp;
 mod pty;
+mod repo_shim;
 mod stream;
 mod worker;
 
@@ -14,23 +15,24 @@ use std::time::Duration;
 use base64::Engine as _;
 use clap::Parser;
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
 use vakhta_client::{
+    CliError, ClientConnectionConfig, LlmLoopbackShim, ModelRecommendation, VakhtaClient,
     build_auth_headers, fetch_public_routes, format_routes_summary, get_raw_bytes_with_headers,
-    post_raw_bytes_with_headers, send_json_request_with_headers, CliError, ClientConnectionConfig,
-    LlmLoopbackShim, ModelRecommendation, VakhtaClient,
+    post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::session::{DeltaKind, StreamChunkKind};
 
 use crate::mcp::{ExternalMcpServerSpec, HostMcpRouter};
 use crate::pty::PtyManager;
+use crate::repo_shim::{RunnerToolShim, dispatch_session_question};
 use crate::stream::{
-    ensure_psi_stream_extension, turn_stream_path, NdjsonTailer, TurnStreamPublisher,
+    NdjsonTailer, TurnStreamPublisher, ensure_psi_stream_extension, turn_stream_path,
 };
-use crate::worker::SessionWorkerPool;
+use crate::worker::{SessionWorkerPool, extract_trailing_question};
 
 const MAX_SUMMARY_CHARS: usize = 240;
 
@@ -144,6 +146,7 @@ struct RunnerConfig {
     max_concurrency: usize,
     capabilities: Vec<String>,
     llm_shim: Option<Arc<LlmLoopbackShim>>,
+    tool_shim: Arc<RunnerToolShim>,
     pty_manager: Arc<PtyManager>,
     mcp_router: HostMcpRouter,
     worker_pool: SessionWorkerPool,
@@ -340,7 +343,7 @@ async fn handle_pty_op(
         json!({ "ok": true, "rpc": response })
     } else {
         let (env_removals, extra_envs) = if request["op"].as_str() == Some("pty_open") {
-            if let Some(ref shim) = cfg.llm_shim {
+            let (removals, mut envs) = if let Some(ref shim) = cfg.llm_shim {
                 let _ = shim.refresh_routes().await;
                 (
                     shim.env_removals(),
@@ -348,7 +351,9 @@ async fn handle_pty_op(
                 )
             } else {
                 (Vec::new(), Vec::new())
-            }
+            };
+            envs.extend(cfg.tool_shim.local_env_for_session(&session_id));
+            (removals, envs)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -822,11 +827,15 @@ async fn handle_steer(
 
     let mut effective_model_override: Option<String> = None;
     let mut worker_pid: Option<u32> = None;
+    let mut asked_user_in_turn = false;
 
     let (stdout_str, stderr_str, exit_code) = if is_psi && !cfg.oneshot_psi {
         match cfg
             .worker_pool
             .execute_turn(
+                &client,
+                &auth_headers,
+                &cfg.host_id,
                 &cfg.agent_cmd,
                 &cfg.session_dir,
                 &session_id,
@@ -836,6 +845,7 @@ async fn handle_steer(
                 resolved_model.thinking,
                 resolved_model.max_tokens,
                 cfg.llm_shim.as_deref(),
+                Some(&cfg.tool_shim),
                 recommended_model.as_ref(),
                 &request_id,
                 &prompt,
@@ -846,6 +856,7 @@ async fn handle_steer(
             Ok(outcome) => {
                 effective_model_override = outcome.effective_model;
                 worker_pid = outcome.worker_pid;
+                asked_user_in_turn = outcome.asked_user;
                 (outcome.stdout, outcome.stderr, outcome.exit_code)
             }
             Err(err) => (String::new(), err, -1),
@@ -884,6 +895,7 @@ async fn handle_steer(
             let _ = shim.refresh_routes().await;
             shim.apply_to_command(&mut cmd, &session_id, recommended_model.as_ref());
         }
+        cfg.tool_shim.apply_to_command(&mut cmd, &session_id);
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1003,6 +1015,27 @@ async fn handle_steer(
     } else {
         stdout_str.as_str()
     };
+    // Plain-text question fallback on turn_complete when ask_user was not explicitly called.
+    if exit_code == 0 && !asked_user_in_turn {
+        if let Some(question_text) = extract_trailing_question(effective_stdout) {
+            if let Err(err) = dispatch_session_question(
+                &client,
+                &auth_headers,
+                &session_id,
+                &cfg.host_id,
+                Some(&request_id),
+                &question_text,
+                &[],
+                "turn_complete",
+            )
+            .await
+            {
+                eprintln!(
+                    "vakhta-runner: failed to dispatch turn_complete question alert for {session_id}: {err}"
+                );
+            }
+        }
+    }
     let summary = summarize_output(effective_stdout, &stderr_str, exit_code);
     let artifact_text = combine_artifact_text(effective_stdout, &stderr_str);
     let checkpoint_text = match tokio::fs::read_to_string(&jsonl_path).await {
@@ -1103,6 +1136,16 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     let pty_manager = Arc::new(PtyManager::new());
     let mcp_router = HostMcpRouter::new(host_id.clone(), external_mcp_specs);
     let worker_pool = SessionWorkerPool::new(Duration::from_secs(args.worker_idle_ttl_secs));
+    let tool_shim = Arc::new(
+        RunnerToolShim::start(
+            client.clone(),
+            auth_headers.clone(),
+            args.session_dir.clone(),
+            host_id.clone(),
+        )
+        .await
+        .map_err(CliError::InvalidArg)?,
+    );
 
     let cfg = RunnerConfig {
         host_id,
@@ -1114,6 +1157,7 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
         max_concurrency,
         capabilities,
         llm_shim,
+        tool_shim,
         pty_manager: Arc::clone(&pty_manager),
         mcp_router,
         worker_pool: worker_pool.clone(),

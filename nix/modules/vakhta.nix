@@ -25,20 +25,48 @@ let
       mkdir -p "$pki_dir"
       chmod 0750 "$pki_dir"
 
-      # Wait for OpenBao health endpoint
+      # Wait for OpenBao HTTP listener (any health status code including 501/503)
       for _ in $(seq 1 60); do
-        if curl -fsS "$BAO_ADDR/v1/sys/health" >/dev/null 2>&1; then
-          break
-        fi
+        code="$(curl -sS -o /dev/null -w '%{http_code}' "$BAO_ADDR/v1/sys/health" 2>/dev/null || true)"
+        case "$code" in
+          200|429|472|473|501|503) break ;;
+        esac
         sleep 0.25
       done
 
-      if [ ! -r "${cfg.openbao.tokenFile}" ]; then
-        echo "vakhta-bootstrap-pki: missing OpenBao token at ${cfg.openbao.tokenFile}" >&2
+      init_file="${cfg.openbao.storageDir}/init.json"
+      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+      if [ "$(printf '%s' "$health_json" | jq -r '.initialized // false')" != "true" ]; then
+        mkdir -p "${cfg.openbao.storageDir}"
+        umask 0177
+        bao operator init -key-shares=1 -key-threshold=1 -format=json > "$init_file"
+        chown vakhta:vakhta "$init_file"
+        chmod 0600 "$init_file"
+      fi
+
+      if [ ! -r "$init_file" ]; then
+        echo "vakhta-bootstrap-pki: missing OpenBao init state at $init_file" >&2
         exit 1
       fi
-      BAO_TOKEN="$(tr -d '\r\n' < "${cfg.openbao.tokenFile}")"
+
+      unseal_key="$(jq -r '.unseal_keys_b64[0]' "$init_file")"
+      root_token="$(jq -r '.root_token' "$init_file")"
+      umask 0177
+      printf '%s\n' "$root_token" > "${cfg.openbao.tokenFile}"
+      chown vakhta:vakhta "${cfg.openbao.tokenFile}"
+      chmod 0600 "${cfg.openbao.tokenFile}"
+
+      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+      if [ "$(printf '%s' "$health_json" | jq -r '.sealed // true')" = "true" ]; then
+        bao operator unseal "$unseal_key" >/dev/null
+      fi
+
+      BAO_TOKEN="$root_token"
       export BAO_TOKEN
+
+      if ! bao secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
+        bao secrets enable -path=secret kv-v2
+      fi
 
         # Idempotently enable and configure PKI (RSA-4096 Root CA + ECDSA P-384 leaf certs),
         # PQ ML-DSA-87 CA (pki-pq/), and RSA-4096 SSH CA mounts in OpenBao.
@@ -267,7 +295,7 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Run RAM-only OpenBao PKI + SSH CA bootstrap (zero long-lived keys on disk).";
+        description = "Run persistent file-backed OpenBao (KV v2, PKI, and SSH CA).";
       };
 
       address = lib.mkOption {
@@ -276,10 +304,16 @@ in
         description = "OpenBao HTTP API address.";
       };
 
+      storageDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/vakhta/openbao";
+        description = "Persistent OpenBao storage directory.";
+      };
+
       tokenFile = lib.mkOption {
         type = lib.types.str;
         default = "/run/vakhta/openbao.token";
-        description = "Path to ephemeral OpenBao token file (RAM tmpfs).";
+        description = "Path to runtime OpenBao root token file (RAM tmpfs).";
       };
     };
 
@@ -287,13 +321,19 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Run self-hosted ntfy-sh for Tier 1 approval and escalation alerts.";
+        description = "Run self-hosted ntfy-sh for Tier 1 approval, escalation, and agent-question alerts.";
       };
 
       listenAddress = lib.mkOption {
         type = lib.types.str;
         default = "0.0.0.0:8445";
         description = "Listen address for ntfy-sh.";
+      };
+
+      baseUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://ntfy.johnrinehart.dev";
+        description = "Public base URL for ntfy-sh.";
       };
 
       topic = lib.mkOption {
@@ -411,33 +451,45 @@ in
     services.ntfy-sh = lib.mkIf cfg.ntfy.enable {
       enable = true;
       settings = {
-        base-url = "http://127.0.0.1:8445";
+        base-url = cfg.ntfy.baseUrl;
         listen-http = cfg.ntfy.listenAddress;
+        behind-proxy = true;
+        auth-default-access = "deny-all";
       };
     };
 
-    # RAM-only OpenBao instance for ephemeral PKI + SSH CA (zero keys on disk).
+    # Persistent file-backed OpenBao instance for KV v2 secrets, PKI, and SSH CA.
     systemd.services.vakhta-openbao = lib.mkIf cfg.openbao.enable {
-      description = "Vakhta RAM-only OpenBao PKI and SSH CA";
+      description = "Vakhta persistent OpenBao (KV v2, PKI, and SSH CA)";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       serviceConfig = {
         Type = "simple";
         User = "vakhta";
         Group = "vakhta";
+        StateDirectory = "vakhta";
+        StateDirectoryMode = "0750";
         RuntimeDirectory = "vakhta";
         RuntimeDirectoryMode = "0750";
         RuntimeDirectoryPreserve = "yes";
         ExecStart = pkgs.writeShellScript "vakhta-openbao-run" ''
           set -euo pipefail
-          token="$(${pkgs.openssl}/bin/openssl rand -hex 24)"
-          umask 0177
-          printf '%s\n' "$token" > "${cfg.openbao.tokenFile}"
-          exec ${pkgs.openbao}/bin/bao server \
-            -dev \
-            -dev-no-store-token \
-            -dev-root-token-id="$token" \
-            -dev-listen-address="127.0.0.1:8200"
+          mkdir -p "${cfg.openbao.storageDir}/data"
+          chmod 0700 "${cfg.openbao.storageDir}" "${cfg.openbao.storageDir}/data"
+          cat > /run/vakhta/openbao.hcl <<'EOF'
+          storage "raft" {
+            path    = "${cfg.openbao.storageDir}/data"
+            node_id = "vakhta-vm"
+          }
+          listener "tcp" {
+            address     = "127.0.0.1:8200"
+            tls_disable = true
+          }
+          api_addr     = "http://127.0.0.1:8200"
+          cluster_addr = "http://127.0.0.1:8201"
+          ui = false
+          EOF
+          exec ${pkgs.openbao}/bin/bao server -config=/run/vakhta/openbao.hcl
         '';
         Restart = "on-failure";
         RestartSec = "2s";
@@ -572,7 +624,8 @@ in
         VAKHTA_OPENBAO_TOKEN_FILE = cfg.openbao.tokenFile;
       }
       // lib.optionalAttrs cfg.ntfy.enable {
-        VAKHTA_NTFY_URL = "http://127.0.0.1:8445/${cfg.ntfy.topic}";
+        VAKHTA_NTFY_URL = "${cfg.ntfy.baseUrl}/${cfg.ntfy.topic}";
+        VAKHTA_NTFY_OPENBAO_PATH = "ntfy/vakhtad";
       }
       // lib.optionalAttrs cfg.mtls.enable {
         VAKHTA_TLS_CERT_FILE = cfg.mtls.certFile;
@@ -580,6 +633,12 @@ in
         VAKHTA_MTLS_CLIENT_CA_FILE = cfg.mtls.clientCaFile;
       }
       // cfg.extraEnvironment;
+      path = [
+        pkgs.git
+        pkgs.openssh
+        pkgs.gnutar
+        pkgs.gzip
+      ];
       serviceConfig = {
         Type = "simple";
         User = "vakhta";

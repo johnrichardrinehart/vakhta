@@ -11,6 +11,7 @@ pub mod mtls;
 pub mod nixbuild;
 pub mod notifier;
 pub mod openbao;
+pub mod repos;
 pub mod restate;
 pub mod runner_pool;
 pub mod tab_access;
@@ -56,12 +57,18 @@ pub use mtls::{
 };
 pub use nixbuild::{NixBuildGrant, NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 pub use notifier::{
-    ApprovalNotification, ApprovalNotifier, EscalationAlert, EscalationChannel, HttpNtfyNotifier,
-    HttpTieredNotifier, RecordingNotifier, RecordingTieredNotifier, TieredNotifier,
+    AgentQuestionNotification, ApprovalNotification, ApprovalNotifier, EscalationAlert,
+    EscalationChannel, HttpNtfyNotifier, HttpTieredNotifier, NtfyAuth, OpenBaoNtfySource,
+    RecordingNotifier, RecordingTieredNotifier, TieredNotifier,
 };
 pub use openbao::{
     OpenBaoAuthLease, OpenBaoClient, OpenBaoConfig, OpenBaoError, OpenBaoHealth, SignCsrRequest,
     SignSshRequest, SignedSshCert, SignedX509Cert,
+};
+pub use repos::{
+    DEFAULT_OPENBAO_KV_MOUNT, GitForgeProvider, ParsedRepoLocator, RepoBrokerError,
+    RepoProviderStatus, RepoResolveRequest, RepoResolveResponse, list_configured_providers,
+    resolve_repository_via_openbao,
 };
 pub use restate::{
     AwakeableState, RestateAwakeableRegistry, RestateClient, RestateWireConfig, RestateWireError,

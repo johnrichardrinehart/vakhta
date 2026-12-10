@@ -3,16 +3,14 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use http::{Method, Request};
-use http_body_util::Full;
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use serde_json::Value;
 use vakhta_core::broker::{ApprovalRequest, Capability, TrustMode};
 use vakhta_core::escalation::{EscalationTier, format_opaque_escalation_message};
 use vakhta_core::stepup::StepUpChallenge;
+
+use crate::openbao::OpenBaoClient;
 
 /// Payload dispatched to operators when a capability request requires approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,18 +80,40 @@ impl ApprovalNotification {
     }
 }
 
-/// Async notification adapter for operator approval alerts.
+/// Payload dispatched to operators when an agent needs human input or asks a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQuestionNotification {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub source: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// Async notification adapter for operator approval alerts and agent question notifications.
 pub trait ApprovalNotifier: Send + Sync {
     fn notify<'a>(
         &'a self,
         notification: ApprovalNotification,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn notify_question<'a>(
+        &'a self,
+        _notification: AgentQuestionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Recording notifier for deterministic integration tests.
 #[derive(Debug, Default)]
 pub struct RecordingNotifier {
     sent: Mutex<Vec<ApprovalNotification>>,
+    questions: Mutex<Vec<AgentQuestionNotification>>,
 }
 
 impl RecordingNotifier {
@@ -105,6 +125,11 @@ impl RecordingNotifier {
     #[must_use]
     pub fn notifications(&self) -> Vec<ApprovalNotification> {
         self.sent.lock().expect("lock poisoned").clone()
+    }
+
+    #[must_use]
+    pub fn questions(&self) -> Vec<AgentQuestionNotification> {
+        self.questions.lock().expect("lock poisoned").clone()
     }
 }
 
@@ -118,40 +143,192 @@ impl ApprovalNotifier for RecordingNotifier {
             Ok(())
         })
     }
+
+    fn notify_question<'a>(
+        &'a self,
+        notification: AgentQuestionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.questions
+                .lock()
+                .expect("lock poisoned")
+                .push(notification);
+            Ok(())
+        })
+    }
 }
 
-/// HTTP `ntfy` webhook notifier posting approval alerts to a configured topic URL.
+/// Authentication method used by `vakhtad` when publishing to `ntfy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NtfyAuth {
+    Basic { username: String, password: String },
+    Bearer(String),
+}
+
+/// Dynamic OpenBao KV v2 source for `vakhtad`'s own `ntfy` publisher credentials.
+#[derive(Debug, Clone)]
+pub struct OpenBaoNtfySource {
+    pub client: OpenBaoClient,
+    pub token: String,
+    pub mount: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedNtfyTarget {
+    url: String,
+    auth: Option<NtfyAuth>,
+}
+
+async fn resolve_ntfy_target(
+    fallback_url: &str,
+    static_auth: Option<&NtfyAuth>,
+    openbao_source: Option<&OpenBaoNtfySource>,
+) -> ResolvedNtfyTarget {
+    if let Some(src) = openbao_source {
+        if let Ok(map) = src
+            .client
+            .read_kv_v2_data(&src.token, &src.mount, &src.path)
+            .await
+        {
+            let url = map
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| fallback_url.to_string());
+            let token = map
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let username = map
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let password = map
+                .get("password")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let auth = if let Some(tok) = token {
+                Some(NtfyAuth::Bearer(tok))
+            } else if let (Some(u), Some(p)) = (username, password) {
+                Some(NtfyAuth::Basic {
+                    username: u,
+                    password: p,
+                })
+            } else {
+                static_auth.cloned()
+            };
+            return ResolvedNtfyTarget { url, auth };
+        }
+    }
+    ResolvedNtfyTarget {
+        url: fallback_url.to_string(),
+        auth: static_auth.cloned(),
+    }
+}
+
+fn apply_ntfy_auth(
+    req: reqwest::RequestBuilder,
+    auth: Option<&NtfyAuth>,
+) -> reqwest::RequestBuilder {
+    match auth {
+        Some(NtfyAuth::Basic { username, password }) => req.basic_auth(username, Some(password)),
+        Some(NtfyAuth::Bearer(token)) => req.bearer_auth(token),
+        None => req,
+    }
+}
+
+fn format_question_body(notification: &AgentQuestionNotification) -> String {
+    let mut lines = Vec::new();
+    let host_part = notification
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!(" on {h}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "Session {}{} ({})",
+        notification.session_id, host_part, notification.source
+    ));
+    lines.push(String::new());
+    lines.push(notification.question.trim().to_string());
+    if !notification.options.is_empty() {
+        lines.push(String::new());
+        lines.push("Options:".to_string());
+        for (idx, opt) in notification.options.iter().enumerate() {
+            lines.push(format!("{}. {}", idx + 1, opt.trim()));
+        }
+    }
+    lines.join("\n")
+}
+
+/// HTTP/HTTPS `ntfy` webhook notifier posting approval and agent-question alerts.
 #[derive(Debug, Clone)]
 pub struct HttpNtfyNotifier {
     topic_url: String,
+    auth: Option<NtfyAuth>,
+    openbao_source: Option<OpenBaoNtfySource>,
+    click_url: Option<String>,
+    http: Client,
 }
 
 impl HttpNtfyNotifier {
     #[must_use]
     pub fn new(topic_url: impl Into<String>) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let http = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             topic_url: topic_url.into(),
+            auth: None,
+            openbao_source: None,
+            click_url: Some("https://vakhta.johnrinehart.dev/".to_string()),
+            http,
         }
     }
 
-    fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
-        let stripped = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("unsupported ntfy URL scheme (expected http://): {url}"))?;
-        let (host_port, path) = match stripped.split_once('/') {
-            Some((hp, p)) => (hp, format!("/{p}")),
-            None => (stripped, "/".to_string()),
+    #[must_use]
+    pub fn with_auth(mut self, auth: NtfyAuth) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    #[must_use]
+    pub fn with_openbao_source(mut self, source: OpenBaoNtfySource) -> Self {
+        self.openbao_source = Some(source);
+        self
+    }
+
+    #[must_use]
+    pub fn with_click_url(mut self, url: impl Into<String>) -> Self {
+        let trimmed = url.into().trim().to_string();
+        self.click_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => {
-                let port_num = p
-                    .parse::<u16>()
-                    .map_err(|_| format!("invalid port in ntfy URL: {url}"))?;
-                (h.to_string(), port_num)
-            }
-            None => (host_port.to_string(), 80),
-        };
-        Ok((host, port, path))
+        self
+    }
+
+    fn validate_url(url: &str) -> Result<(), String> {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            Ok(())
+        } else {
+            Err(format!(
+                "unsupported ntfy URL scheme (expected http:// or https://): {url}"
+            ))
+        }
     }
 }
 
@@ -161,39 +338,74 @@ impl ApprovalNotifier for HttpNtfyNotifier {
         notification: ApprovalNotification,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let (host, port, path) = Self::parse_http_url(&self.topic_url)?;
-            let stream = TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|err| format!("ntfy connect failed: {err}"))?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|err| format!("ntfy handshake failed: {err}"))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
+            let target = resolve_ntfy_target(
+                &self.topic_url,
+                self.auth.as_ref(),
+                self.openbao_source.as_ref(),
+            )
+            .await;
+            Self::validate_url(&target.url)?;
             let body = serde_json::to_vec(&notification)
                 .map_err(|err| format!("ntfy encode failed: {err}"))?;
             let title = format!(
                 "vakhta approval {} ({:?})",
                 notification.approval_id, notification.capability
             );
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header("host", format!("{host}:{port}"))
+            let mut req = self
+                .http
+                .post(&target.url)
                 .header("content-type", "application/json")
                 .header("title", title)
                 .header("priority", "high")
                 .header("tags", "shield,vakhta")
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|err| format!("ntfy request build failed: {err}"))?;
+                .body(body);
+            if let Some(ref click) = self.click_url {
+                req = req.header("click", click);
+            }
+            req = apply_ntfy_auth(req, target.auth.as_ref());
 
-            let resp = sender
-                .send_request(req)
+            let resp = req
+                .send()
                 .await
                 .map_err(|err| format!("ntfy send failed: {err}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("ntfy returned HTTP {}", resp.status()));
+            }
+            Ok(())
+        })
+    }
+
+    fn notify_question<'a>(
+        &'a self,
+        notification: AgentQuestionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let target = resolve_ntfy_target(
+                &self.topic_url,
+                self.auth.as_ref(),
+                self.openbao_source.as_ref(),
+            )
+            .await;
+            Self::validate_url(&target.url)?;
+            let title = format!("vakhta question: {}", notification.session_id);
+            let body = format_question_body(&notification);
+            let mut req = self
+                .http
+                .post(&target.url)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("title", title)
+                .header("priority", "high")
+                .header("tags", "question,robot,vakhta")
+                .body(body);
+            if let Some(ref click) = self.click_url {
+                req = req.header("click", click);
+            }
+            req = apply_ntfy_auth(req, target.auth.as_ref());
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| format!("ntfy question send failed: {err}"))?;
             if !resp.status().is_success() {
                 return Err(format!("ntfy returned HTTP {}", resp.status()));
             }
@@ -315,6 +527,8 @@ impl TieredNotifier for RecordingTieredNotifier {
 #[derive(Debug, Clone)]
 pub struct HttpTieredNotifier {
     ntfy: Option<EscalationChannel>,
+    ntfy_auth: Option<NtfyAuth>,
+    ntfy_openbao_source: Option<OpenBaoNtfySource>,
     sms_email: Option<EscalationChannel>,
     voice: Option<EscalationChannel>,
     http: Client,
@@ -336,6 +550,8 @@ impl HttpTieredNotifier {
             .unwrap_or_else(|_| Client::new());
         Self {
             ntfy: None,
+            ntfy_auth: None,
+            ntfy_openbao_source: None,
             sms_email: None,
             voice: None,
             http,
@@ -347,6 +563,18 @@ impl HttpTieredNotifier {
         self.ntfy = Some(EscalationChannel::Ntfy {
             topic_url: topic_url.into(),
         });
+        self
+    }
+
+    #[must_use]
+    pub fn with_ntfy_auth(mut self, auth: NtfyAuth) -> Self {
+        self.ntfy_auth = Some(auth);
+        self
+    }
+
+    #[must_use]
+    pub fn with_ntfy_openbao_source(mut self, source: OpenBaoNtfySource) -> Self {
+        self.ntfy_openbao_source = Some(source);
         self
     }
 
@@ -385,18 +613,26 @@ impl TieredNotifier for HttpTieredNotifier {
             let Some(channel) = self.channel_for_tier(alert.tier) else {
                 return Ok(alert.tier.default_channel().to_string());
             };
-            let resp = self
-                .http
-                .post(channel.url())
-                .json(&alert)
-                .send()
-                .await
-                .map_err(|err| {
-                    format!(
-                        "escalation {} webhook failed: {err}",
-                        channel.channel_name()
-                    )
-                })?;
+            let req = if matches!(channel, EscalationChannel::Ntfy { .. }) {
+                let target = resolve_ntfy_target(
+                    channel.url(),
+                    self.ntfy_auth.as_ref(),
+                    self.ntfy_openbao_source.as_ref(),
+                )
+                .await;
+                apply_ntfy_auth(
+                    self.http.post(&target.url).json(&alert),
+                    target.auth.as_ref(),
+                )
+            } else {
+                self.http.post(channel.url()).json(&alert)
+            };
+            let resp = req.send().await.map_err(|err| {
+                format!(
+                    "escalation {} webhook failed: {err}",
+                    channel.channel_name()
+                )
+            })?;
             if !resp.status().is_success() {
                 return Err(format!(
                     "escalation {} webhook returned HTTP {}",

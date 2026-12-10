@@ -8,8 +8,9 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use vakhta_control::{
     ApprovalNotifier, ControlPlane, ControlPlaneOptions, DEFAULT_MODEL_REFRESH_TTL_MS,
-    HttpNtfyNotifier, HttpTieredNotifier, MtlsServerConfig, OpenBaoClient, OpenBaoConfig,
-    RecordingNotifier, RestateClient, RestateWireConfig, build_router, serve_mtls,
+    DEFAULT_OPENBAO_KV_MOUNT, HttpNtfyNotifier, HttpTieredNotifier, MtlsServerConfig, NtfyAuth,
+    OpenBaoClient, OpenBaoConfig, OpenBaoNtfySource, RecordingNotifier, RestateClient,
+    RestateWireConfig, build_router, serve_mtls,
 };
 use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore, S3BackendConfig};
 use vakhta_storage::pg::PgProjectionStore;
@@ -167,21 +168,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cas = Arc::new(MultiBackendCas::new(cas_backends, cas_min_writes));
 
+    let mut options = ControlPlaneOptions::default();
+
+    if let Some(bao_addr) = non_empty_env("VAKHTA_OPENBAO_ADDR") {
+        options.openbao = Some(OpenBaoClient::new(OpenBaoConfig::new(bao_addr))?);
+    }
+    if let Some(token_file) = non_empty_env("VAKHTA_OPENBAO_TOKEN_FILE") {
+        options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
+    }
+
     let ntfy_url = non_empty_env("VAKHTA_NTFY_URL");
+    let ntfy_openbao_path =
+        non_empty_env("VAKHTA_NTFY_OPENBAO_PATH").or_else(|| Some("ntfy/vakhtad".to_string()));
+    let ntfy_kv_mount = non_empty_env("VAKHTA_OPENBAO_KV_MOUNT")
+        .unwrap_or_else(|| DEFAULT_OPENBAO_KV_MOUNT.to_string());
+    let ntfy_openbao_source = match (
+        options.openbao.as_ref(),
+        options.openbao_ephemeral_token.as_ref(),
+        ntfy_openbao_path,
+    ) {
+        (Some(client), Some(token), Some(path)) => Some(OpenBaoNtfySource {
+            client: client.clone(),
+            token: token.clone(),
+            mount: ntfy_kv_mount,
+            path,
+        }),
+        _ => None,
+    };
+    let static_ntfy_auth = if let Some(tok) = non_empty_env("VAKHTA_NTFY_TOKEN") {
+        Some(NtfyAuth::Bearer(tok))
+    } else if let (Some(u), Some(p)) = (
+        non_empty_env("VAKHTA_NTFY_USERNAME"),
+        non_empty_env("VAKHTA_NTFY_PASSWORD"),
+    ) {
+        Some(NtfyAuth::Basic {
+            username: u,
+            password: p,
+        })
+    } else {
+        None
+    };
     let sms_email_url = non_empty_env("VAKHTA_SMS_EMAIL_WEBHOOK_URL");
     let voice_url = non_empty_env("VAKHTA_VOICE_WEBHOOK_URL");
 
     let notifier: Arc<dyn ApprovalNotifier> = match ntfy_url.as_ref() {
-        Some(url) => Arc::new(HttpNtfyNotifier::new(url.clone())),
+        Some(url) => {
+            let mut n = HttpNtfyNotifier::new(url.clone());
+            if let Some(ref auth) = static_ntfy_auth {
+                n = n.with_auth(auth.clone());
+            }
+            if let Some(ref src) = ntfy_openbao_source {
+                n = n.with_openbao_source(src.clone());
+            }
+            if let Some(click) = non_empty_env("VAKHTA_NTFY_CLICK_URL") {
+                n = n.with_click_url(click);
+            }
+            Arc::new(n)
+        }
         None => Arc::new(RecordingNotifier::new()),
     };
-
-    let mut options = ControlPlaneOptions::default();
 
     if ntfy_url.is_some() || sms_email_url.is_some() || voice_url.is_some() {
         let mut tiered = HttpTieredNotifier::new();
         if let Some(url) = ntfy_url {
             tiered = tiered.with_ntfy_url(url);
+            if let Some(auth) = static_ntfy_auth {
+                tiered = tiered.with_ntfy_auth(auth);
+            }
+            if let Some(src) = ntfy_openbao_source {
+                tiered = tiered.with_ntfy_openbao_source(src);
+            }
         }
         if let Some(url) = sms_email_url {
             tiered = tiered.with_sms_email_webhook(url);
@@ -200,13 +256,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(ingress) = non_empty_env("VAKHTA_RESTATE_INGRESS_URL") {
         options.restate_client = Some(RestateClient::new(RestateWireConfig::new(ingress))?);
-    }
-
-    if let Some(bao_addr) = non_empty_env("VAKHTA_OPENBAO_ADDR") {
-        options.openbao = Some(OpenBaoClient::new(OpenBaoConfig::new(bao_addr))?);
-    }
-    if let Some(token_file) = non_empty_env("VAKHTA_OPENBAO_TOKEN_FILE") {
-        options.openbao_ephemeral_token = Some(read_secret_file(&token_file)?);
     }
 
     if let Ok(flag) = env::var("VAKHTA_REQUIRE_SPIFFE_AUTH") {

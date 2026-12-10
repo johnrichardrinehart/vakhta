@@ -83,11 +83,15 @@ use crate::llm_proxy::{
 use crate::mtls::MtlsPeerIdentity;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
-    ApprovalNotification, ApprovalNotifier, EscalationAlert, RecordingTieredNotifier,
-    TieredNotifier,
+    AgentQuestionNotification, ApprovalNotification, ApprovalNotifier, EscalationAlert,
+    RecordingTieredNotifier, TieredNotifier,
 };
 use crate::openbao::{
     OpenBaoClient, OpenBaoError, SignCsrRequest, SignSshRequest, SignedSshCert, SignedX509Cert,
+};
+use crate::repos::{
+    DEFAULT_OPENBAO_KV_MOUNT, RepoBrokerError, RepoProviderStatus, RepoResolveRequest,
+    RepoResolveResponse, list_configured_providers, resolve_repository_via_openbao,
 };
 use crate::restate::{RestateAwakeableRegistry, RestateClient, RestateWireError};
 use crate::runner_pool::{RunnerInfo, RunnerPool, RunnerView, RunnerWorkItem};
@@ -1037,6 +1041,7 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/deltas", post(append_delta))
         .route("/v1/sessions/{id}/stream", post(publish_stream_chunk))
+        .route("/v1/sessions/{id}/question", post(report_session_question))
         .route("/v1/sessions/{id}/steer", post(steer_session))
         .route("/v1/sessions/{id}/fork", post(fork_session))
         .route(
@@ -1147,6 +1152,8 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/memory/alerts", get(list_memory_alerts))
         .route("/v1/certs/sign-csr", post(sign_csr))
         .route("/v1/certs/sign-ssh", post(sign_ssh))
+        .route("/v1/repos/providers", get(list_repo_providers))
+        .route("/v1/repos/resolve", post(resolve_repo))
         .route(
             "/v1/auth/devices",
             get(list_hardware_devices).post(enroll_hardware_device),
@@ -2059,6 +2066,217 @@ async fn publish_stream_chunk(
     };
     cp.publish_stream_chunk_event(&chunk);
     Ok(Json(chunk))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportQuestionReq {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default = "default_question_source")]
+    pub source: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+fn default_question_source() -> String {
+    "ask_user".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportQuestionResp {
+    pub session_id: String,
+    pub notified: bool,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+async fn report_session_question(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReportQuestionReq>,
+) -> Result<Json<ReportQuestionResp>, ApiError> {
+    let question = req.question.trim().to_string();
+    if question.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "question must not be empty",
+        ));
+    }
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    let is_runner = principal.kind == "session";
+    let sid = if is_runner {
+        cp.resolve_session_id_any(&id)?
+    } else {
+        let (_, resolved) = authorize_session_driver(&cp, peer.as_deref(), &headers, &id)?;
+        resolved
+    };
+
+    let (epoch, session_host) = {
+        let guard = cp.inner.read().expect("lock poisoned");
+        let session = guard.sessions.get(&sid).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+        })?;
+        (session.epoch, Some(session.host_id.as_str().to_string()))
+    };
+
+    let host_id = req
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(session_host);
+    let source = {
+        let s = req.source.trim();
+        if s.is_empty() {
+            "ask_user".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let options: Vec<String> = req
+        .options
+        .into_iter()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+        .collect();
+
+    let chunk = SessionStreamChunk {
+        session_id: sid.clone(),
+        epoch,
+        request_id: req
+            .request_id
+            .clone()
+            .unwrap_or_else(|| format!("question-{}", now_ms())),
+        timestamp_ms: now_ms(),
+        kind: StreamChunkKind::ToolOutputDelta,
+        text: Some(question.clone()),
+        tool_call_id: None,
+        tool_name: Some("ask_user".to_string()),
+        payload: serde_json::json!({
+            "event": "agent_question",
+            "source": source,
+            "question": question,
+            "options": options,
+            "host_id": host_id,
+        }),
+    };
+    cp.publish_stream_chunk_event(&chunk);
+
+    let alert = AgentQuestionNotification {
+        session_id: sid.to_string(),
+        host_id,
+        request_id: req.request_id,
+        source: source.clone(),
+        question,
+        options,
+    };
+    let notify_res = cp.notifier.notify_question(alert).await;
+    match notify_res {
+        Ok(()) => Ok(Json(ReportQuestionResp {
+            session_id: sid.to_string(),
+            notified: true,
+            source,
+            error: None,
+        })),
+        Err(err) => {
+            eprintln!("vakhtad: ntfy question notification failed for {sid}: {err}");
+            Ok(Json(ReportQuestionResp {
+                session_id: sid.to_string(),
+                notified: false,
+                source,
+                error: Some(err),
+            }))
+        }
+    }
+}
+
+fn openbao_kv_mount() -> String {
+    std::env::var("VAKHTA_OPENBAO_KV_MOUNT")
+        .ok()
+        .map(|v| v.trim().trim_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_OPENBAO_KV_MOUNT.to_string())
+}
+
+async fn list_repo_providers(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RepoProviderStatus>>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if principal.kind != "human" && principal.kind != "session" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "repository providers are only accessible to authenticated human or runner principals",
+        ));
+    }
+    let openbao = cp.openbao.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao backend is not configured",
+        )
+    })?;
+    let token = cp.openbao_ephemeral_token.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao token is not configured",
+        )
+    })?;
+    let mount = openbao_kv_mount();
+    Ok(Json(
+        list_configured_providers(openbao, token, &mount).await,
+    ))
+}
+
+async fn resolve_repo(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<RepoResolveRequest>,
+) -> Result<Json<RepoResolveResponse>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    if principal.kind != "human" && principal.kind != "session" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "repository resolution is only permitted for authenticated human or runner principals",
+        ));
+    }
+    let openbao = cp.openbao.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao backend is not configured",
+        )
+    })?;
+    let token = cp.openbao_ephemeral_token.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao token is not configured",
+        )
+    })?;
+    let mount = openbao_kv_mount();
+    resolve_repository_via_openbao(openbao, token, &mount, &req)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            RepoBrokerError::BadRequest(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+            RepoBrokerError::OpenBaoUnavailable(msg) => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, msg)
+            }
+            RepoBrokerError::ArchiveTooLarge(sz) => ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("repository archive exceeds limit ({sz} bytes)"),
+            ),
+            RepoBrokerError::GitFailed(msg) | RepoBrokerError::Io(msg) => {
+                ApiError::new(StatusCode::BAD_GATEWAY, msg)
+            }
+        })
 }
 
 #[derive(Debug, Deserialize)]

@@ -504,4 +504,53 @@ impl OpenBaoClient {
             ttl_secs: requested_ttl,
         })
     }
+
+    /// Read a KV v2 secret object from `/v1/{mount}/data/{path}` and return its `data.data` map.
+    pub async fn read_kv_v2_data(
+        &self,
+        token: &str,
+        mount: &str,
+        path: &str,
+    ) -> Result<serde_json::Map<String, Value>, OpenBaoError> {
+        if token.trim().is_empty() {
+            return Err(OpenBaoError::AuthRequired);
+        }
+        let clean_mount = mount.trim().trim_matches('/');
+        let clean_path = path.trim().trim_matches('/');
+        if clean_mount.is_empty() || clean_path.is_empty() {
+            return Err(OpenBaoError::InvalidConfig(
+                "OpenBao KV mount and path must be non-empty".to_string(),
+            ));
+        }
+        let url = format!("{}/v1/{clean_mount}/data/{clean_path}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("X-Vault-Token", token)
+            .send()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(OpenBaoError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|err| OpenBaoError::Http(format!("decode OpenBao KV v2 response: {err}")))?;
+        val.get("data")
+            .and_then(|outer| outer.get("data"))
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| {
+                OpenBaoError::Http(format!(
+                    "OpenBao KV v2 response at {clean_mount}/{clean_path} missing data.data object"
+                ))
+            })
+    }
 }
