@@ -64,6 +64,7 @@ class MainActivity : Activity(), SessionController.Listener {
     // Onboarding controls
     private lateinit var infoBtn: ImageButton
     private var buildInfoPopup: PopupWindow? = null
+    private lateinit var cardTitle: TextView
     private lateinit var serverRow: LinearLayout
     private lateinit var serverUrlInput: EditText
     private lateinit var profileSpinner: Spinner
@@ -71,6 +72,7 @@ class MainActivity : Activity(), SessionController.Listener {
     private lateinit var deleteProfileBtn: Button
     private lateinit var profileStatus: TextView
 
+    private lateinit var nameWrap: LinearLayout
     private lateinit var nameInput: EditText
     private lateinit var ttlSpinner: Spinner
     private lateinit var reasonInput: EditText
@@ -400,15 +402,15 @@ class MainActivity : Activity(), SessionController.Listener {
                 setPadding(dp(14f), dp(14f), dp(14f), dp(16f))
             }
 
-        card.addView(
+        cardTitle =
             TextView(this).apply {
-                text = getString(R.string.request_title)
+                text = getString(R.string.open_shell_title)
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 textSize = 16.5f
                 setTextColor(getColor(R.color.text))
                 setPadding(0, 0, 0, dp(8f))
             }
-        )
+        card.addView(cardTitle)
 
         // Saved profiles bar
         val profileSelectRow =
@@ -547,10 +549,15 @@ class MainActivity : Activity(), SessionController.Listener {
             }
         card.addView(errorBanner)
 
-        // Your Name & Requested Lifetime
-        card.addView(fieldLabel(getString(R.string.your_name_label)))
+        // Device / Operator Name (hidden once device is enrolled) & Session Lifetime
+        nameWrap =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        nameWrap.addView(fieldLabel(getString(R.string.your_name_label)))
         nameInput = styledInput(getString(R.string.your_name_hint))
-        card.addView(nameInput, matchWrap())
+        nameWrap.addView(nameInput, matchWrap())
+        card.addView(nameWrap, matchWrap())
 
         card.addView(fieldLabel(getString(R.string.lifetime_label)))
         ttlSpinner =
@@ -861,13 +868,23 @@ class MainActivity : Activity(), SessionController.Listener {
                 onboardScroll.visibility = View.VISIBLE
                 knockCard.visibility = View.VISIBLE
                 waitingCard.visibility = View.GONE
+                val enrolled = state.hardwareEnrolled && hardwareIdentity != null
+                val willEnrollHw = hardwareIdentity != null && store.isEnrollOnKnockEnabled()
+                cardTitle.text =
+                    when {
+                        enrolled -> getString(R.string.open_shell_title)
+                        willEnrollHw -> getString(R.string.enroll_device_title)
+                        else -> getString(R.string.request_title)
+                    }
+                nameWrap.visibility = if (enrolled) View.GONE else View.VISIBLE
                 primaryActionBtn.isEnabled = !state.submitting
                 primaryActionBtn.text =
                     when {
-                        state.submitting && state.hardwareEnrolled -> "Signing in…"
+                        state.submitting && enrolled -> "Signing in…"
+                        state.submitting && willEnrollHw -> "Enrolling…"
                         state.submitting -> "Submitting…"
-                        state.hardwareEnrolled && hardwareIdentity != null ->
-                            getString(R.string.hw_signin_btn)
+                        enrolled -> getString(R.string.hw_signin_btn)
+                        willEnrollHw -> getString(R.string.enroll_device_btn)
                         else -> getString(R.string.request_approval)
                     }
                 if (!state.errorMessage.isNullOrBlank()) {
@@ -1046,6 +1063,7 @@ class MainActivity : Activity(), SessionController.Listener {
                             hardwareIdentity = id
                             hardwareKeyError = null
                             infoBtn.tooltipText = currentBuildInfo().compactTooltipText()
+                            onStateChanged(controller.state)
                             controller.refreshHardwareEnrollment(currentServerUrl(), id.fingerprint)
                         }
                     } catch (e: Throwable) {

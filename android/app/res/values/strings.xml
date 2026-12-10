@@ -6,24 +6,27 @@
   <string name="copy_build_info">Copy</string>
   <string name="copied_build_info">Copied build metadata</string>
   <string name="request_title">Request Shell Access</string>
+  <string name="enroll_device_title">Enroll Device</string>
+  <string name="open_shell_title">Open Shell</string>
   <string name="server_url_label">Server URL</string>
   <string name="server_url_default">https://vakhta.johnrinehart.dev</string>
   <string name="profile_name_hint">Profile name</string>
   <string name="save_profile">Save</string>
   <string name="delete_profile">Delete</string>
-  <string name="your_name_label">Your Name</string>
+  <string name="your_name_label">Device / Operator Name</string>
   <string name="your_name_hint">e.g. John (phone)</string>
-  <string name="lifetime_label">Requested Lifetime</string>
+  <string name="lifetime_label">Session Lifetime</string>
   <string name="reason_label">Reason / Context</string>
   <string name="reason_hint">e.g. Inspect uz801-0 runs from mobile</string>
   <string name="sessions_label">Session Scope (optional)</string>
-  <string name="sessions_hint">blank = all approver sessions (comma-separated IDs)</string>
+  <string name="sessions_hint">blank = all sessions, or comma-separated IDs</string>
   <string name="doorbell_label">Doorbell Code</string>
   <string name="doorbell_hint">operator doorbell code</string>
-  <string name="privileges_label">Requested Privileges</string>
+  <string name="privileges_label">Session Privileges</string>
   <string name="preset_read_only">Read-Only</string>
   <string name="preset_control_all">View + Control All</string>
   <string name="hw_signin_btn">Sign In</string>
+  <string name="enroll_device_btn">Enroll Device &amp; Sign In</string>
   <string name="hw_enroll_checkbox">Enroll hardware key on approval</string>
   <string name="manual_approval_btn">Manual Approval…</string>
   <string name="copy_public_key_btn">Copy Key PEM</string>
