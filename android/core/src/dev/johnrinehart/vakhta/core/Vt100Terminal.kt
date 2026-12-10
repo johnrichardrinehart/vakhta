@@ -312,6 +312,9 @@ class Vt100Terminal(
         }
     }
 
+    fun scrollbackLineCount(): Int =
+        synchronized(lock) { if (inAltScreen) 0 else scrollback.size }
+
     fun snapshot(): RenderSnapshot =
         synchronized(lock) {
             val sbCopy = if (inAltScreen) emptyList() else scrollback.map { it.copyOf() }

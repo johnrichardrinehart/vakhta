@@ -216,6 +216,9 @@ class MainActivity : Activity(), SessionController.Listener {
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(getColor(R.color.panel))
                 setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                if (Build.VERSION.SDK_INT >= 31) {
+                    scrollCaptureHint = View.SCROLL_CAPTURE_HINT_EXCLUDE_DESCENDANTS
+                }
             }
 
         connDot =
@@ -392,6 +395,9 @@ class MainActivity : Activity(), SessionController.Listener {
 
         return ScrollView(this).apply {
             isFillViewport = true
+            if (Build.VERSION.SDK_INT >= 31) {
+                scrollCaptureHint = View.SCROLL_CAPTURE_HINT_INCLUDE
+            }
             addView(outer, matchWrap())
         }
     }
@@ -894,7 +900,11 @@ class MainActivity : Activity(), SessionController.Listener {
                     terminalView.setFontSizeSp(next, notify = true)
                 },
                 onLayoutModeChanged = { stacked -> store.setExtraKeysStacked(stacked) },
-            )
+            ).apply {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    scrollCaptureHint = View.SCROLL_CAPTURE_HINT_EXCLUDE_DESCENDANTS
+                }
+            }
 
         container.addView(
             terminalView,

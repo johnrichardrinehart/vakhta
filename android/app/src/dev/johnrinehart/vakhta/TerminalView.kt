@@ -3,13 +3,18 @@ package dev.johnrinehart.vakhta
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Build
+import android.os.CancellationSignal
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.ScrollCaptureCallback
+import android.view.ScrollCaptureSession
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -17,8 +22,10 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
 import dev.johnrinehart.vakhta.core.KeyEncoder
+import dev.johnrinehart.vakhta.core.ScrollCaptureGeometry
 import dev.johnrinehart.vakhta.core.TerminalKey
 import dev.johnrinehart.vakhta.core.Vt100Terminal
+import java.util.function.Consumer
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -145,12 +152,23 @@ class TerminalView(
 
     private val dirtyCallback: () -> Unit = { postInvalidateOnAnimation() }
 
+    private data class ActiveScrollCapture(
+        val snapshot: Vt100Terminal.RenderSnapshot,
+        val geometry: ScrollCaptureGeometry,
+    )
+
+    private var activeScrollCapture: ActiveScrollCapture? = null
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         isClickable = true
         setBackgroundColor(Vt100Terminal.DEFAULT_BG)
         updateMetrics()
+        if (Build.VERSION.SDK_INT >= 31) {
+            scrollCaptureHint = SCROLL_CAPTURE_HINT_INCLUDE
+            setScrollCaptureCallback(TerminalScrollCaptureCallback())
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -159,6 +177,7 @@ class TerminalView(
     }
 
     override fun onDetachedFromWindow() {
+        activeScrollCapture = null
         terminal.setDirtyListener(null)
         super.onDetachedFromWindow()
     }
@@ -372,6 +391,16 @@ class TerminalView(
         return handled || super.onTouchEvent(event)
     }
 
+    override fun canScrollVertically(direction: Int): Boolean {
+        val currentMax = (terminal.scrollbackLineCount() * cellHeight).coerceAtLeast(0f)
+        if (currentMax <= 0f) return false
+        return if (direction < 0) {
+            scrollOffsetPx < currentMax - 0.5f
+        } else {
+            scrollOffsetPx > 0.5f
+        }
+    }
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollOffsetPx = scroller.currY.toFloat().coerceIn(0f, maxScrollPx)
@@ -402,8 +431,52 @@ class TerminalView(
         val firstRow = floor(topRowFloat.toDouble()).toInt().coerceAtLeast(0)
         val visibleRows = ceil(((height - padV) / cellHeight).toDouble()).toInt() + 1
         val lastRow = (firstRow + visibleRows).coerceAtMost(totalRows - 1)
-        val subPixelOffset = (topRowFloat - firstRow) * cellHeight
+        val docTopPx = (scrollbackCount * cellHeight) - scrollOffsetPx
 
+        drawRows(
+            canvas = canvas,
+            snap = snap,
+            firstRow = firstRow,
+            lastRow = lastRow,
+            docTopPx = docTopPx,
+        )
+
+        // Subtle scrollback indicator pill if scrolled above live bottom.
+        if (scrollOffsetPx > cellHeight) {
+            val linesUp = (scrollOffsetPx / cellHeight).roundToInt()
+            val badge = "↑ $linesUp"
+            cursorPaint.color = 0xCC1D4273.toInt()
+            val bw = textPaint.measureText(badge) + dp(14f)
+            val bh = cellHeight + dp(6f)
+            val bx = width - bw - dp(10f)
+            val by = dp(8f).toFloat()
+            canvas.drawRoundRect(
+                bx,
+                by,
+                bx + bw,
+                by + bh,
+                dp(6f).toFloat(),
+                dp(6f).toFloat(),
+                cursorPaint,
+            )
+            textPaint.typeface = boldTypeface
+            textPaint.color = 0xFFE6E8F0.toInt()
+            textPaint.alpha = 255
+            textPaint.isUnderlineText = false
+            textPaint.isStrikeThruText = false
+            canvas.drawText(badge, bx + dp(7f), by + cellBaseline + dp(2f), textPaint)
+        }
+    }
+
+    private fun drawRows(
+        canvas: Canvas,
+        snap: Vt100Terminal.RenderSnapshot,
+        firstRow: Int,
+        lastRow: Int,
+        docTopPx: Float,
+    ) {
+        if (firstRow > lastRow) return
+        val scrollbackCount = snap.scrollback.size
         val runText = StringBuilder(snap.cols)
         for (absRow in firstRow..lastRow) {
             val rowCells =
@@ -414,7 +487,7 @@ class TerminalView(
                 }
             val gridRow = absRow - scrollbackCount
             val cursorCol = if (snap.cursorVisible && gridRow == snap.cursorY) snap.cursorX else -1
-            val yTop = padV + (absRow - firstRow) * cellHeight - subPixelOffset
+            val yTop = (padV + absRow * cellHeight) - docTopPx
             val yBase = yTop + cellBaseline
 
             var col = 0
@@ -476,31 +549,101 @@ class TerminalView(
                 }
             }
         }
+    }
 
-        // Subtle scrollback indicator pill if scrolled above live bottom.
-        if (scrollOffsetPx > cellHeight) {
-            val linesUp = (scrollOffsetPx / cellHeight).roundToInt()
-            val badge = "↑ $linesUp"
-            cursorPaint.color = 0xCC1D4273.toInt()
-            val bw = textPaint.measureText(badge) + dp(14f)
-            val bh = cellHeight + dp(6f)
-            val bx = width - bw - dp(10f)
-            val by = dp(8f).toFloat()
-            canvas.drawRoundRect(
-                bx,
-                by,
-                bx + bw,
-                by + bh,
-                dp(6f).toFloat(),
-                dp(6f).toFloat(),
-                cursorPaint,
-            )
-            textPaint.typeface = boldTypeface
-            textPaint.color = 0xFFE6E8F0.toInt()
-            textPaint.alpha = 255
-            textPaint.isUnderlineText = false
-            textPaint.isStrikeThruText = false
-            canvas.drawText(badge, bx + dp(7f), by + cellBaseline + dp(2f), textPaint)
+    private inner class TerminalScrollCaptureCallback : ScrollCaptureCallback {
+        override fun onScrollCaptureSearch(signal: CancellationSignal, onReady: Consumer<Rect>) {
+            if (signal.isCanceled) return
+            val canCapture =
+                isAttachedToWindow &&
+                    visibility == VISIBLE &&
+                    width > 0 &&
+                    height > 0 &&
+                    terminal.scrollbackLineCount() > 0
+            onReady.accept(if (canCapture) Rect(0, 0, width, height) else Rect())
+        }
+
+        override fun onScrollCaptureStart(
+            session: ScrollCaptureSession,
+            signal: CancellationSignal,
+            onReady: Runnable,
+        ) {
+            if (signal.isCanceled) return
+            val snap = terminal.snapshot()
+            val scrollbackCount = if (snap.inAltScreen) 0 else snap.scrollback.size
+            val geometry =
+                ScrollCaptureGeometry(
+                    viewportWidth = width,
+                    viewportHeight = height,
+                    scrollbackRows = scrollbackCount,
+                    gridRows = snap.rows,
+                    padV = padV,
+                    cellHeight = cellHeight,
+                    initialScrollOffsetPx = if (snap.inAltScreen) 0f else scrollOffsetPx,
+                )
+            activeScrollCapture = ActiveScrollCapture(snapshot = snap, geometry = geometry)
+            onReady.run()
+        }
+
+        override fun onScrollCaptureImageRequest(
+            session: ScrollCaptureSession,
+            signal: CancellationSignal,
+            captureArea: Rect,
+            onComplete: Consumer<Rect>,
+        ) {
+            if (signal.isCanceled) return
+            val state = activeScrollCapture
+            if (state == null) {
+                onComplete.accept(Rect())
+                return
+            }
+            val slice =
+                state.geometry.clampCaptureArea(
+                    reqLeft = captureArea.left,
+                    reqTop = captureArea.top,
+                    reqRight = captureArea.right,
+                    reqBottom = captureArea.bottom,
+                )
+            if (slice == null) {
+                onComplete.accept(Rect())
+                return
+            }
+            val surface = session.surface
+            if (!surface.isValid) {
+                onComplete.accept(Rect())
+                return
+            }
+            val canvas =
+                try {
+                    surface.lockHardwareCanvas()
+                } catch (_: Throwable) {
+                    onComplete.accept(Rect())
+                    return
+                }
+            try {
+                canvas.save()
+                canvas.clipRect(0, 0, slice.width, slice.height)
+                canvas.drawColor(Vt100Terminal.DEFAULT_BG)
+                if (slice.left != 0) {
+                    canvas.translate(-slice.left.toFloat(), 0f)
+                }
+                drawRows(
+                    canvas = canvas,
+                    snap = state.snapshot,
+                    firstRow = slice.firstRow,
+                    lastRow = slice.lastRow,
+                    docTopPx = slice.docTopPx,
+                )
+                canvas.restore()
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+            }
+            onComplete.accept(Rect(slice.left, slice.top, slice.right, slice.bottom))
+        }
+
+        override fun onScrollCaptureEnd(onReady: Runnable) {
+            activeScrollCapture = null
+            onReady.run()
         }
     }
 

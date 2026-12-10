@@ -26,6 +26,7 @@ fun main() {
     testSseParser()
     testUdpRelayFrame()
     testVt100Terminal()
+    testScrollCaptureGeometry()
     testKeyEncoder()
     testWebSocketLoopback()
     testWebSocketHandshakeRejection()
@@ -573,6 +574,112 @@ private fun testWebSocketHandshakeRejection() {
         TabnetUrls.parseErrorBody(ex.responseBody, ex.statusCode),
     )
     serverThread.join(5000)
+}
+
+private fun testScrollCaptureGeometry() {
+    // 100 scrollback lines + 24 visible rows, cellHeight=40px, padV=18px, viewport=1080x1000.
+    // Pinned at bottom (scrollOffsetPx = 0): maxScrollPx = 4000, viewport spans docY [4000, 5000).
+    val pinned =
+        ScrollCaptureGeometry(
+            viewportWidth = 1080,
+            viewportHeight = 1000,
+            scrollbackRows = 100,
+            gridRows = 24,
+            padV = 18,
+            cellHeight = 40f,
+            initialScrollOffsetPx = 0f,
+        )
+    assertTrue(pinned.isScrollable)
+    assertEquals(4000f, pinned.initialViewportTopDocY)
+    assertEquals(-4000, pinned.minRelY)
+    assertEquals(1000, pinned.maxRelY)
+
+    // Initial tile at y = 0..800.
+    val tile0 = pinned.clampCaptureArea(0, 0, 1080, 800)
+    assertNotNull(tile0)
+    assertEquals(0, tile0.top)
+    assertEquals(800, tile0.bottom)
+    assertEquals(4000f, tile0.docTopPx)
+    assertEquals(99, tile0.firstRow) // row 99 overlaps top 18px (docY 3978..4018)
+    assertEquals(119, tile0.lastRow)
+
+    // Request strictly below live bottom returns null.
+    assertNull(pinned.clampCaptureArea(0, 1000, 1080, 1800))
+
+    // Upward tile into scrollback (-800..0) stitches seamlessly with tile0.
+    val tileUp = pinned.clampCaptureArea(0, -800, 1080, 0)
+    assertNotNull(tileUp)
+    assertEquals(-800, tileUp.top)
+    assertEquals(0, tileUp.bottom)
+    assertEquals(3200f, tileUp.docTopPx)
+    assertEquals(800, tileUp.height)
+
+    // Partial top-boundary tile clamps to [-4000, -3700) with docTopPx = 0.
+    val partialTop = pinned.clampCaptureArea(0, -4500, 1080, -3700)
+    assertNotNull(partialTop)
+    assertEquals(-4000, partialTop.top)
+    assertEquals(-3700, partialTop.bottom)
+    assertEquals(300, partialTop.height)
+    assertEquals(0f, partialTop.docTopPx)
+    assertEquals(0, partialTop.firstRow)
+    assertEquals(7, partialTop.lastRow)
+
+    // Request strictly above oldest scrollback returns null.
+    assertNull(pinned.clampCaptureArea(0, -4800, 1080, -4000))
+
+    // Tiny slice strictly inside top padding [0, 18) yields an empty row range (firstRow > lastRow).
+    val padOnly = pinned.clampCaptureArea(0, -4000, 1080, -3990)
+    assertNotNull(padOnly)
+    assertEquals(10, padOnly.height)
+    assertTrue(padOnly.firstRow > padOnly.lastRow)
+
+    // Mid-scrollback capture supports both upward and downward tiles.
+    val mid =
+        ScrollCaptureGeometry(
+            viewportWidth = 1080,
+            viewportHeight = 1000,
+            scrollbackRows = 100,
+            gridRows = 24,
+            padV = 18,
+            cellHeight = 40f,
+            initialScrollOffsetPx = 1200f,
+        )
+    assertEquals(2800f, mid.initialViewportTopDocY)
+    assertEquals(-2800, mid.minRelY)
+    assertEquals(2200, mid.maxRelY)
+    val midDown = mid.clampCaptureArea(0, 1600, 1080, 2400)
+    assertNotNull(midDown)
+    assertEquals(1600, midDown.top)
+    assertEquals(2200, midDown.bottom)
+    assertEquals(600, midDown.height)
+    assertEquals(4400f, midDown.docTopPx)
+
+    // Zero scrollback reports non-scrollable.
+    val noScroll =
+        ScrollCaptureGeometry(
+            viewportWidth = 1080,
+            viewportHeight = 1000,
+            scrollbackRows = 0,
+            gridRows = 24,
+            padV = 18,
+            cellHeight = 40f,
+            initialScrollOffsetPx = 0f,
+        )
+    assertFalse(noScroll.isScrollable)
+    assertEquals(0, noScroll.minRelY)
+    assertEquals(1000, noScroll.maxRelY)
+
+    // Vt100Terminal.scrollbackLineCount respects alt screen.
+    val term = Vt100Terminal(initialCols = 40, initialRows = 6)
+    assertEquals(0, term.scrollbackLineCount())
+    for (i in 1..15) {
+        term.write("line $i\r\n")
+    }
+    assertTrue(term.scrollbackLineCount() > 0)
+    term.write("\u001B[?1049h")
+    assertEquals(0, term.scrollbackLineCount())
+    term.write("\u001B[?1049l")
+    assertTrue(term.scrollbackLineCount() > 0)
 }
 
 private fun writeUnmaskedServerFrame(
