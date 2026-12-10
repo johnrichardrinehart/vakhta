@@ -1008,28 +1008,33 @@ class MainActivity : Activity(), SessionController.Listener {
         val hw = hardwareIdentity
         if (hw != null && hw.pinEnforced && Build.VERSION.SDK_INT >= 30) {
             errorBanner.visibility = View.GONE
-            val prompt =
-                BiometricPrompt.Builder(this)
-                    .setTitle("Unlock vakhta hardware key")
-                    .setSubtitle("Enter your device PIN to sign in with ${hw.securityLabel}")
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                    .build()
-            prompt.authenticate(
-                CancellationSignal(),
-                mainExecutor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(
-                        result: BiometricPrompt.AuthenticationResult
-                    ) {
-                        runHardwareSignIn()
-                    }
+            try {
+                val prompt =
+                    BiometricPrompt.Builder(this)
+                        .setTitle("Unlock vakhta hardware key")
+                        .setSubtitle("Enter your device PIN to sign in with ${hw.securityLabel}")
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                        .build()
+                prompt.authenticate(
+                    CancellationSignal(),
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            result: BiometricPrompt.AuthenticationResult
+                        ) {
+                            runHardwareSignIn()
+                        }
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        errorBanner.visibility = View.VISIBLE
-                        errorBanner.text = "PIN verification cancelled: $errString"
-                    }
-                },
-            )
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            errorBanner.visibility = View.VISIBLE
+                            errorBanner.text = "PIN verification cancelled: $errString"
+                        }
+                    },
+                )
+            } catch (err: Throwable) {
+                errorBanner.visibility = View.VISIBLE
+                errorBanner.text = "PIN prompt failed: ${err.message ?: err.javaClass.simpleName}"
+            }
             return
         }
         runHardwareSignIn()
