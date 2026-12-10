@@ -29,7 +29,7 @@ let
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
     version = "0.1.0";
-    versionCode = 4;
+    versionCode = 5;
 
     src = lib.fileset.toSource {
       root = ../..;
@@ -55,7 +55,7 @@ package dev.johnrinehart.vakhta;
 
 public final class BuildMetadata {
     public static final String VERSION_NAME = "0.1.0";
-    public static final int VERSION_CODE = 4;
+    public static final int VERSION_CODE = 5;
     public static final String GIT_SHORT_REV = "${gitShortRev}";
     public static final String GIT_FULL_REV = "${gitFullRev}";
     public static final boolean GIT_DIRTY = ${if gitDirty then "true" else "false"};

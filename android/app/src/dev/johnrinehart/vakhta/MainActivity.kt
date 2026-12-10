@@ -11,8 +11,11 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -985,6 +988,37 @@ class MainActivity : Activity(), SessionController.Listener {
     }
 
     private fun handleHardwareSignIn() {
+        val hw = hardwareIdentity
+        if (hw != null && hw.pinEnforced && Build.VERSION.SDK_INT >= 30) {
+            errorBanner.visibility = View.GONE
+            val prompt =
+                BiometricPrompt.Builder(this)
+                    .setTitle("Unlock vakhta hardware key")
+                    .setSubtitle("Enter your device PIN to sign in with ${hw.securityLabel}")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+            prompt.authenticate(
+                CancellationSignal(),
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(
+                        result: BiometricPrompt.AuthenticationResult
+                    ) {
+                        runHardwareSignIn()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        errorBanner.visibility = View.VISIBLE
+                        errorBanner.text = "PIN verification cancelled: $errString"
+                    }
+                },
+            )
+            return
+        }
+        runHardwareSignIn()
+    }
+
+    private fun runHardwareSignIn() {
         val selectedPerms = getSelectedPermissions()
         val ttlIdx =
             ttlSpinner.selectedItemPosition.coerceIn(0, TabnetPermissions.TTL_OPTIONS.lastIndex)
@@ -1040,7 +1074,8 @@ class MainActivity : Activity(), SessionController.Listener {
         val hwSummary =
             hardwareIdentity?.let {
                 val status = if (controller.state.hardwareEnrolled) "enrolled" else "not enrolled"
-                "${it.securityLabel} ($status) · ${it.fingerprint.take(19)}…"
+                val pinTag = if (it.pinEnforced) " · PIN" else ""
+                "${it.securityLabel}$pinTag ($status) · ${it.fingerprint.take(19)}…"
             } ?: hardwareKeyError?.let { "unavailable ($it)" }
         return BuildInfoSnapshot(
             versionName = BuildMetadata.VERSION_NAME,

@@ -257,11 +257,16 @@ class SessionController(private val appContext: Context) {
                     )
                 }
             } catch (e: Throwable) {
+                val msg =
+                    if (HardwareKeyAuth.isUserAuthRequiredError(e)) {
+                        "Device PIN unlock required by StrongBox before signing. Try Sign In again."
+                    } else {
+                        "Hardware sign-in failed: ${e.message ?: e.javaClass.simpleName}"
+                    }
                 updateState {
                     copy(
                         submitting = false,
-                        errorMessage =
-                            "Hardware sign-in failed: ${e.message ?: e.javaClass.simpleName}",
+                        errorMessage = msg,
                     )
                 }
             }
