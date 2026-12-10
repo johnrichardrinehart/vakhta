@@ -780,6 +780,23 @@ enum DeviceCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Update an enrolled hardware device's allowed default permissions (ceiling).
+    SetPermissions {
+        /// Enrolled device identifier (for example `dev-android_strongbox-...`).
+        device_id: String,
+        /// Replace the device's permission ceiling with these permissions (repeatable).
+        #[arg(long = "perm")]
+        permissions: Vec<String>,
+        /// Merge/add permissions into the existing ceiling instead of replacing it.
+        #[arg(long)]
+        add: bool,
+        /// Clear the static ceiling so the device defers to the owner's live Cedar policy.
+        #[arg(long, conflicts_with_all = ["permissions", "add"])]
+        unrestricted: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
     /// Revoke an enrolled hardware authentication device by its `device_id`.
     Revoke {
         /// Enrolled device identifier (for example `dev-tpm2-...`).
@@ -3390,6 +3407,54 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         val["device_id"].as_str().unwrap_or("?"),
                         val["key_kind"].as_str().unwrap_or("?"),
                         val["public_key_fingerprint"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            DeviceCommands::SetPermissions {
+                device_id,
+                permissions,
+                add,
+                unrestricted,
+                json: as_json,
+            } => {
+                if !unrestricted && permissions.is_empty() {
+                    return Err(CliError::InvalidArg(
+                        "pass at least one --perm <PERM>, or --unrestricted".into(),
+                    ));
+                }
+                let effective_perms = if unrestricted {
+                    Vec::new()
+                } else {
+                    permissions
+                };
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::PATCH,
+                    &format!("/v1/auth/devices/{device_id}/permissions"),
+                    Some(json!({
+                        "permissions": effective_perms,
+                        "merge": add,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let perms: Vec<&str> = val["default_permissions"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let desc = if perms.is_empty() {
+                        "(unrestricted — owner Cedar policy)".to_string()
+                    } else {
+                        perms.join(", ")
+                    };
+                    println!(
+                        "Updated permissions for {} ({}): {}",
+                        val["device_id"].as_str().unwrap_or(&device_id),
+                        val["label"].as_str().unwrap_or("?"),
+                        desc
                     );
                 }
             }

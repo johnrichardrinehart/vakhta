@@ -1162,6 +1162,10 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
             "/v1/auth/devices/{device_id}",
             delete(revoke_hardware_device),
         )
+        .route(
+            "/v1/auth/devices/{device_id}/permissions",
+            patch(update_hardware_device_permissions),
+        )
         .route("/v1/search", get(search_digests))
         .route("/v1/stepup/challenge", post(create_stepup_challenge))
         .route("/v1/stepup/challenges", get(list_stepup_challenges))
@@ -5068,6 +5072,27 @@ async fn approve_tab_request(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&enroll.label)
                 .to_string();
+            // If this hardware key is already enrolled for the same approver, union its existing
+            // default_permissions with the newly approved permissions so escalation approvals
+            // cleanly widen the device ceiling instead of dropping previously approved privileges.
+            let mut merged_permissions = view.granted_permissions.clone();
+            if let Ok((_, _, fp)) =
+                crate::device_auth::parse_ec_spki_pem(&enroll.public_key_pem, algorithm)
+            {
+                if let Some(existing) = cp
+                    .device_auth
+                    .list_for_owner(&approver_uri)
+                    .into_iter()
+                    .find(|d| d.public_key_fingerprint == fp)
+                {
+                    if !existing.default_permissions.is_empty() && !merged_permissions.is_empty() {
+                        let mut union: BTreeSet<String> =
+                            existing.default_permissions.into_iter().collect();
+                        union.extend(merged_permissions);
+                        merged_permissions = union.into_iter().collect();
+                    }
+                }
+            }
             let rec = cp
                 .device_auth
                 .enroll(
@@ -5079,7 +5104,7 @@ async fn approve_tab_request(
                         algorithm,
                         public_key_pem: enroll.public_key_pem.clone(),
                         attestation: enroll.attestation.clone().unwrap_or(Value::Null),
-                        default_permissions: view.granted_permissions.clone(),
+                        default_permissions: merged_permissions,
                         max_cert_ttl_secs: req.enroll_max_cert_ttl_secs,
                     },
                     now_ms(),
@@ -5247,6 +5272,38 @@ async fn enroll_hardware_device(
         pg.upsert_hardware_device(&rec).await?;
     }
     Ok((StatusCode::CREATED, Json(rec)))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateHardwareDevicePermissionsHttp {
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    merge: bool,
+}
+
+async fn update_hardware_device_permissions(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(req): Json<UpdateHardwareDevicePermissionsHttp>,
+) -> Result<Json<HardwareDeviceRecord>, ApiError> {
+    let caller = resolve_tab_approver_principal(&cp, peer.as_deref(), &headers, None)?;
+    if caller.kind != "human" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only human principals can update hardware device permissions",
+        ));
+    }
+    let updated = cp
+        .device_auth
+        .update_permissions_for_owner(&caller.spiffe_id, &device_id, req.permissions, req.merge)
+        .map_err(device_auth_error_to_api)?;
+    if let Some(ref pg) = cp.pg {
+        pg.upsert_hardware_device(&updated).await?;
+    }
+    Ok(Json(updated))
 }
 
 async fn revoke_hardware_device(
@@ -6777,7 +6834,7 @@ const REMOTE_MCP_OP_TIMEOUT: Duration = Duration::from_secs(315);
 fn is_readonly_mcp_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "host_fs_read" | "host_fs_list" | "host_fs_search"
+        "host_fs_read" | "host_fs_list" | "host_fs_search" | "vakhta_ask_user"
     )
 }
 
@@ -6804,6 +6861,442 @@ fn authorize_session_mcp(
     }
     cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
     Ok(sid)
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn sanitize_path_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "repo".to_string()
+    } else {
+        cleaned
+    }
+}
+
+async fn control_plane_mcp_tool_defs(cp: &ControlPlane) -> Vec<Value> {
+    let mut defs = Vec::new();
+    if let (Some(openbao), Some(token)) =
+        (cp.openbao.as_ref(), cp.openbao_ephemeral_token.as_deref())
+    {
+        let mount = openbao_kv_mount();
+        let providers = list_configured_providers(openbao, token, &mount).await;
+        let configured: Vec<String> = providers
+            .iter()
+            .filter(|p| p.configured)
+            .map(|p| match p.account.as_deref() {
+                Some(acct) if !acct.is_empty() => format!("{} (account: {})", p.host, acct),
+                _ => p.host.clone(),
+            })
+            .collect();
+        let provider_note = if configured.is_empty() {
+            "Supported hosts: github.com, git.sr.ht.".to_string()
+        } else {
+            format!("Configured OpenBao SSH hosts: {}.", configured.join(", "))
+        };
+        defs.push(serde_json::json!({
+            "name": "vakhta_resolve_repo",
+            "description": format!(
+                "Resolve and unpack a GitHub or SourceHut repository directly onto the session's remote runner host using vakhtad's OpenBao-backed SSH identities (works even without git or SSH keys on the runner). {provider_note}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository locator such as github.com/owner/repo or git.sr.ht/~user/repo"
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Optional branch, tag, or 40-char commit SHA"
+                    },
+                    "subpath": {
+                        "type": "string",
+                        "description": "Optional relative subdirectory or file within the repository"
+                    },
+                    "dest": {
+                        "type": "string",
+                        "description": "Optional absolute destination directory on the remote host (defaults to /tmp/vakhta-repos/<session>/<host>/<repo>)"
+                    }
+                },
+                "required": ["repo"]
+            }
+        }));
+    }
+
+    defs.push(serde_json::json!({
+        "name": "vakhta_ask_user",
+        "description": "Ask the human operator a clarifying question and send an immediate push notification via vakhtad (ntfy). Call this whenever blocked on a decision, missing detail, or confirmation, then end the turn to wait for the user's reply.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Clear, concise question for the human operator"
+                },
+                "options": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of concrete choices"
+                }
+            },
+            "required": ["question"]
+        }
+    }));
+
+    defs
+}
+
+async fn execute_control_plane_mcp_tool(
+    cp: &Arc<ControlPlane>,
+    sid: &SessionId,
+    rpc_id: &Value,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Option<Value>, ApiError> {
+    match tool_name {
+        "vakhta_ask_user" => {
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let Some(question) = question else {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "vakhta_ask_user requires a non-empty 'question' string" }]
+                    }
+                })));
+            };
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (epoch, host_id) = {
+                let guard = cp.inner.read().expect("lock poisoned");
+                let session = guard.sessions.get(sid).ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, format!("session {sid} not found"))
+                })?;
+                (session.epoch, Some(session.host_id.as_str().to_string()))
+            };
+            let ts = now_ms();
+            let chunk = SessionStreamChunk {
+                session_id: sid.clone(),
+                epoch,
+                request_id: format!("mcp-ask-{ts}"),
+                timestamp_ms: ts,
+                kind: StreamChunkKind::ToolOutputDelta,
+                text: Some(question.clone()),
+                tool_call_id: None,
+                tool_name: Some("vakhta_ask_user".to_string()),
+                payload: serde_json::json!({
+                    "event": "agent_question",
+                    "source": "mcp_ask_user",
+                    "question": question,
+                    "options": options,
+                    "host_id": host_id,
+                }),
+            };
+            cp.publish_stream_chunk_event(&chunk);
+
+            let alert = AgentQuestionNotification {
+                session_id: sid.to_string(),
+                host_id,
+                request_id: Some(format!("mcp-ask-{ts}")),
+                source: "ask_user".to_string(),
+                question: question.clone(),
+                options: options.clone(),
+            };
+            let (notified, note_err) = match cp.notifier.notify_question(alert).await {
+                Ok(()) => (true, None),
+                Err(err) => {
+                    eprintln!("vakhtad: ntfy notification failed for mcp ask_user on {sid}: {err}");
+                    (false, Some(err))
+                }
+            };
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "notified": notified,
+                "question": question,
+                "options": options,
+                "notification_error": note_err,
+                "instruction": "Question notification dispatched to the operator via vakhtad. Repeat your question briefly in your reply and end the turn to wait for their response."
+            }))
+            .unwrap_or_else(|_| "Question dispatched to operator.".to_string());
+            Ok(Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "isError": false,
+                    "content": [{ "type": "text", "text": text }]
+                }
+            })))
+        }
+        "vakhta_resolve_repo" => {
+            let Some(repo) = args
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "vakhta_resolve_repo requires a non-empty 'repo' string (e.g. github.com/owner/repo or git.sr.ht/~user/repo)" }]
+                    }
+                })));
+            };
+            let ref_name = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let subpath = args
+                .get("subpath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let custom_dest = args
+                .get("dest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(ref dest) = custom_dest {
+                if !dest.starts_with('/')
+                    || dest.contains("..")
+                    || dest.contains('\0')
+                    || dest == "/"
+                {
+                    return Ok(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("invalid dest path '{dest}': must be a clean absolute path without '..'") }]
+                        }
+                    })));
+                }
+            }
+
+            let Some(openbao) = cp.openbao.as_ref() else {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "OpenBao backend is not configured on vakhtad" }]
+                    }
+                })));
+            };
+            let Some(token) = cp.openbao_ephemeral_token.as_deref() else {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "OpenBao token is not configured on vakhtad" }]
+                    }
+                })));
+            };
+            let mount = openbao_kv_mount();
+            let resolved = match resolve_repository_via_openbao(
+                openbao,
+                token,
+                &mount,
+                &RepoResolveRequest {
+                    repo,
+                    ref_name,
+                    subpath,
+                },
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    return Ok(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("vakhta_resolve_repo failed: {err}") }]
+                        }
+                    })));
+                }
+            };
+
+            let safe_sid = sanitize_path_slug(sid.as_str());
+            let dest_path = custom_dest.unwrap_or_else(|| {
+                let repo_segs: Vec<String> =
+                    resolved.repo.split('/').map(sanitize_path_slug).collect();
+                format!(
+                    "/tmp/vakhta-repos/{}/{}/{}",
+                    safe_sid,
+                    sanitize_path_slug(&resolved.host),
+                    repo_segs.join("/")
+                )
+            });
+            let tmp_b64 = format!("/tmp/.vakhta-repo-{}-{}.b64", safe_sid, now_ms());
+
+            // 1. Transfer base64-encoded tarball directly via host_fs_write (avoids shell ARG_MAX).
+            let write_resp = execute_pty_op_with_timeout(
+                cp,
+                sid,
+                serde_json::json!({
+                    "op": "mcp",
+                    "rpc": {
+                        "jsonrpc": "2.0",
+                        "id": "vakhta-repo-write",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "host_fs_write",
+                            "arguments": {
+                                "path": tmp_b64,
+                                "content": resolved.archive_tar_gz_b64,
+                                "create_dirs": true
+                            }
+                        }
+                    }
+                }),
+                REMOTE_MCP_OP_TIMEOUT,
+            )
+            .await?;
+
+            let write_err = write_resp
+                .pointer("/rpc/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if write_resp
+                        .pointer("/rpc/result/isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        write_resp
+                            .pointer("/rpc/result/content/0/text")
+                            .and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(err) = write_err {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("failed to stage repo archive on runner: {err}") }]
+                    }
+                })));
+            }
+
+            // 2. Unpack tarball into dest_path on the runner and remove temporary base64 file.
+            let unpack_cmd = format!(
+                "set -e; rm -rf {dest}; mkdir -p {dest}; base64 -d {tmp} | tar -xzf - -C {dest}; rm -f {tmp}",
+                dest = shell_single_quote(&dest_path),
+                tmp = shell_single_quote(&tmp_b64),
+            );
+            let exec_resp = execute_pty_op_with_timeout(
+                cp,
+                sid,
+                serde_json::json!({
+                    "op": "mcp",
+                    "rpc": {
+                        "jsonrpc": "2.0",
+                        "id": "vakhta-repo-unpack",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "host_exec",
+                            "arguments": {
+                                "command": unpack_cmd,
+                                "timeout_secs": 60
+                            }
+                        }
+                    }
+                }),
+                REMOTE_MCP_OP_TIMEOUT,
+            )
+            .await?;
+
+            let exec_err = exec_resp
+                .pointer("/rpc/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if exec_resp
+                        .pointer("/rpc/result/isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        exec_resp
+                            .pointer("/rpc/result/content/0/text")
+                            .and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(err) = exec_err {
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("failed to unpack repo archive on runner: {err}") }]
+                    }
+                })));
+            }
+
+            let summary = serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "path": dest_path,
+                "host": resolved.host,
+                "repo": resolved.repo,
+                "ssh_url": resolved.ssh_url,
+                "openbao_path": resolved.openbao_path,
+                "resolved_ref": resolved.resolved_ref,
+                "commit_sha": resolved.commit_sha,
+                "subpath": resolved.subpath,
+                "file_count": resolved.file_count,
+                "archive_bytes": resolved.archive_bytes,
+            }))
+            .unwrap_or_else(|_| format!("Resolved {} into {dest_path}", resolved.repo));
+            Ok(Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "isError": false,
+                    "content": [{ "type": "text", "text": summary }]
+                }
+            })))
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn session_mcp(
@@ -6962,32 +7455,92 @@ async fn session_mcp(
         audited_tool_name = Some(tool_name);
     }
 
-    let runner_resp = execute_pty_op_with_timeout(
-        &cp,
-        &sid,
-        serde_json::json!({
-            "op": "mcp",
-            "rpc": req,
-        }),
-        REMOTE_MCP_OP_TIMEOUT,
-    )
-    .await?;
-
-    let rpc_resp = if let Some(rpc) = runner_resp.get("rpc") {
-        rpc.clone()
-    } else {
-        let msg = runner_resp["error"]
-            .as_str()
-            .unwrap_or("runner MCP execution failed");
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "error": {
-                "code": -32000,
-                "message": msg
+    let mut rpc_resp = if let Some(ref tool_name) = audited_tool_name {
+        let args = req
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(local_resp) =
+            execute_control_plane_mcp_tool(&cp, &sid, &rpc_id, tool_name, &args).await?
+        {
+            local_resp
+        } else {
+            let runner_resp = execute_pty_op_with_timeout(
+                &cp,
+                &sid,
+                serde_json::json!({
+                    "op": "mcp",
+                    "rpc": req,
+                }),
+                REMOTE_MCP_OP_TIMEOUT,
+            )
+            .await?;
+            if let Some(rpc) = runner_resp.get("rpc") {
+                rpc.clone()
+            } else {
+                let msg = runner_resp["error"]
+                    .as_str()
+                    .unwrap_or("runner MCP execution failed");
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32000,
+                        "message": msg
+                    }
+                })
             }
-        })
+        }
+    } else {
+        let runner_resp = execute_pty_op_with_timeout(
+            &cp,
+            &sid,
+            serde_json::json!({
+                "op": "mcp",
+                "rpc": req,
+            }),
+            REMOTE_MCP_OP_TIMEOUT,
+        )
+        .await?;
+        if let Some(rpc) = runner_resp.get("rpc") {
+            rpc.clone()
+        } else {
+            let msg = runner_resp["error"]
+                .as_str()
+                .unwrap_or("runner MCP execution failed");
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {
+                    "code": -32000,
+                    "message": msg
+                }
+            })
+        }
     };
+
+    if method == "tools/list" {
+        let extra_tools = control_plane_mcp_tool_defs(&cp).await;
+        if let Some(tools_arr) = rpc_resp
+            .pointer_mut("/result/tools")
+            .and_then(Value::as_array_mut)
+        {
+            let existing: BTreeSet<String> = tools_arr
+                .iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            for tool in extra_tools {
+                let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+                if !name.is_empty() && !existing.contains(name) {
+                    tools_arr.push(tool);
+                }
+            }
+        }
+    }
 
     if let Some(tool_name) = audited_tool_name {
         let is_error = rpc_resp.get("error").is_some()

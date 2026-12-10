@@ -54,6 +54,10 @@ pub struct DeviceChallengeView {
     pub nonce: String,
     pub signing_payload: String,
     pub expires_at_ms: u64,
+    #[serde(default)]
+    pub device_label: String,
+    #[serde(default)]
+    pub default_permissions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +329,40 @@ impl DeviceAuthRegistry {
             .collect()
     }
 
+    /// Update an enrolled device's allowed `default_permissions` ceiling.
+    /// When `merge` is `true`, newly supplied permissions are unioned with the existing ceiling;
+    /// when `merge` is `false`, `permissions` replaces the ceiling (`[]` defers to owner Cedar policy).
+    pub fn update_permissions_for_owner(
+        &self,
+        owner_spiffe_id: &str,
+        device_id: &str,
+        permissions: Vec<String>,
+        merge: bool,
+    ) -> Result<HardwareDeviceRecord, DeviceAuthError> {
+        let mut guard = self.devices.write().expect("device_auth lock poisoned");
+        let existing = guard
+            .get_mut(device_id)
+            .ok_or_else(|| DeviceAuthError::NotFound(device_id.to_string()))?;
+        if existing.owner_spiffe_id != owner_spiffe_id {
+            return Err(DeviceAuthError::NotFound(device_id.to_string()));
+        }
+        let cleaned: Vec<String> = permissions
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if merge && !existing.default_permissions.is_empty() && !cleaned.is_empty() {
+            let mut merged: std::collections::BTreeSet<String> =
+                existing.default_permissions.iter().cloned().collect();
+            merged.extend(cleaned);
+            existing.default_permissions = merged.into_iter().collect();
+        } else {
+            let unique: std::collections::BTreeSet<String> = cleaned.into_iter().collect();
+            existing.default_permissions = unique.into_iter().collect();
+        }
+        Ok(existing.clone())
+    }
+
     /// Revoke and remove a device owned by `owner_spiffe_id`.
     pub fn revoke_for_owner(
         &self,
@@ -400,6 +438,8 @@ impl DeviceAuthRegistry {
             nonce,
             signing_payload,
             expires_at_ms,
+            device_label: device.label,
+            default_permissions: device.default_permissions,
         })
     }
 
