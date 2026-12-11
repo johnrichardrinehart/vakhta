@@ -18,197 +18,201 @@ let
       pkgs.openssl
     ];
     text = ''
-      set -euo pipefail
-      export BAO_ADDR="${cfg.openbao.address}"
+            set -euo pipefail
+            export BAO_ADDR="${cfg.openbao.address}"
 
-      pki_dir="/run/vakhta/pki"
-      mkdir -p "$pki_dir"
-      chmod 0750 "$pki_dir"
+            pki_dir="/run/vakhta/pki"
+            mkdir -p "$pki_dir"
+            chmod 0750 "$pki_dir"
 
-      # Wait for OpenBao HTTP listener (any health status code including 501/503)
-      for _ in $(seq 1 60); do
-        code="$(curl -sS -o /dev/null -w '%{http_code}' "$BAO_ADDR/v1/sys/health" 2>/dev/null || true)"
-        case "$code" in
-          200|429|472|473|501|503) break ;;
-        esac
-        sleep 0.25
-      done
+            # Wait for OpenBao HTTP listener (any health status code including 501/503)
+            for _ in $(seq 1 60); do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' "$BAO_ADDR/v1/sys/health" 2>/dev/null || true)"
+              case "$code" in
+                200|429|472|473|501|503) break ;;
+              esac
+              sleep 0.25
+            done
 
-      init_file="${cfg.openbao.storageDir}/init.json"
-      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
-      if [ "$(printf '%s' "$health_json" | jq -r '.initialized // false')" != "true" ]; then
-        mkdir -p "${cfg.openbao.storageDir}"
-        umask 0177
-        bao operator init -key-shares=1 -key-threshold=1 -format=json > "$init_file"
-        chown vakhta:vakhta "$init_file"
-        chmod 0600 "$init_file"
-      fi
+            init_file="${cfg.openbao.storageDir}/init.json"
+            health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+            if [ "$(printf '%s' "$health_json" | jq -r '.initialized // false')" != "true" ]; then
+              mkdir -p "${cfg.openbao.storageDir}"
+              umask 0177
+              bao operator init -key-shares=1 -key-threshold=1 -format=json > "$init_file"
+              chown vakhta:vakhta "$init_file"
+              chmod 0600 "$init_file"
+            fi
 
-      if [ ! -r "$init_file" ]; then
-        echo "vakhta-bootstrap-pki: missing OpenBao init state at $init_file" >&2
-        exit 1
-      fi
+            if [ ! -r "$init_file" ]; then
+              echo "vakhta-bootstrap-pki: missing OpenBao init state at $init_file" >&2
+              exit 1
+            fi
 
-      unseal_key="$(jq -r '.unseal_keys_b64[0]' "$init_file")"
-      root_token="$(jq -r '.root_token' "$init_file")"
-      umask 0177
-      printf '%s\n' "$root_token" > "${cfg.openbao.tokenFile}"
-      chown vakhta:vakhta "${cfg.openbao.tokenFile}"
-      chmod 0600 "${cfg.openbao.tokenFile}"
+            unseal_key="$(jq -r '.unseal_keys_b64[0]' "$init_file")"
+            root_token="$(jq -r '.root_token' "$init_file")"
+            umask 0177
+            printf '%s\n' "$root_token" > "${cfg.openbao.tokenFile}"
+            chown vakhta:vakhta "${cfg.openbao.tokenFile}"
+            chmod 0600 "${cfg.openbao.tokenFile}"
 
-      health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
-      if [ "$(printf '%s' "$health_json" | jq -r '.sealed // true')" = "true" ]; then
-        bao operator unseal "$unseal_key" >/dev/null
-      fi
+            health_json="$(curl -sS "$BAO_ADDR/v1/sys/health" || true)"
+            if [ "$(printf '%s' "$health_json" | jq -r '.sealed // true')" = "true" ]; then
+              bao operator unseal "$unseal_key" >/dev/null
+            fi
 
-      BAO_TOKEN="$root_token"
-      export BAO_TOKEN
+            BAO_TOKEN="$root_token"
+            export BAO_TOKEN
 
-      if ! bao secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
-        bao secrets enable -path=secret kv-v2
-      fi
+            if ! bao secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
+              bao secrets enable -path=secret kv-v2
+            fi
 
-        # Idempotently enable and configure PKI (RSA-4096 Root CA + ECDSA P-384 leaf certs),
-        # PQ ML-DSA-87 CA (pki-pq/), and RSA-4096 SSH CA mounts in OpenBao.
-        if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
-          bao secrets enable pki
-          bao secrets tune -max-lease-ttl=8760h pki
-          bao write -field=certificate pki/root/generate/internal \
-            common_name="Vakhta Internal Root CA" \
-            key_type=rsa \
-            key_bits=4096 \
-            ttl=8760h > "$pki_dir/ca.pem"
-        else
-          curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
-        fi
-        bao write pki/roles/vakhta-workload \
-          allow_any_name=true \
-          enforce_hostnames=false \
-          allow_ip_sans=true \
-          allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
-          max_ttl=24h \
-          key_type=ec \
-          key_bits=384 \
-          signature_bits=384 \
-          use_csr_sans=false \
-          use_csr_common_name=false
+              # Idempotently enable and configure PKI (RSA-4096 Root CA + ECDSA P-384 leaf certs),
+              # PQ ML-DSA-87 CA (pki-pq/), and RSA-4096 SSH CA mounts in OpenBao.
+              if ! bao secrets list -format=json | jq -e 'has("pki/")' >/dev/null; then
+                bao secrets enable pki
+                bao secrets tune -max-lease-ttl=8760h pki
+                bao write -field=certificate pki/root/generate/internal \
+                  common_name="Vakhta Internal Root CA" \
+                  key_type=rsa \
+                  key_bits=4096 \
+                  ttl=8760h > "$pki_dir/ca.pem"
+              else
+                curl -fsS "$BAO_ADDR/v1/pki/ca/pem" > "$pki_dir/ca.pem"
+              fi
+              bao write pki/roles/vakhta-workload \
+                allow_any_name=true \
+                enforce_hostnames=false \
+                allow_ip_sans=true \
+                allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+                max_ttl=24h \
+                key_type=ec \
+                key_bits=384 \
+                signature_bits=384 \
+                use_csr_sans=false \
+                use_csr_common_name=false
 
-        if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
-          bao secrets enable -path=pki-pq pki
-          bao secrets tune -max-lease-ttl=8760h pki-pq
-          bao write -field=certificate pki-pq/root/generate/internal \
-            common_name="Vakhta Post-Quantum Root CA (ML-DSA-87)" \
-            key_type=mldsa \
-            key_bits=87 \
-            ttl=8760h > "$pki_dir/ca-pq.pem"
-          bao write pki-pq/roles/vakhta-pq \
-            allow_any_name=true \
-            enforce_hostnames=false \
-            allow_ip_sans=true \
-            allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
-            max_ttl=24h \
-            key_type=mldsa \
-            key_bits=87
-        else
-          curl -fsS "$BAO_ADDR/v1/pki-pq/ca/pem" > "$pki_dir/ca-pq.pem"
-        fi
+              if ! bao secrets list -format=json | jq -e 'has("pki-pq/")' >/dev/null; then
+                bao secrets enable -path=pki-pq pki
+                bao secrets tune -max-lease-ttl=8760h pki-pq
+                bao write -field=certificate pki-pq/root/generate/internal \
+                  common_name="Vakhta Post-Quantum Root CA (ML-DSA-87)" \
+                  key_type=mldsa \
+                  key_bits=87 \
+                  ttl=8760h > "$pki_dir/ca-pq.pem"
+                bao write pki-pq/roles/vakhta-pq \
+                  allow_any_name=true \
+                  enforce_hostnames=false \
+                  allow_ip_sans=true \
+                  allowed_uri_sans="spiffe://${cfg.trustDomain}/*" \
+                  max_ttl=24h \
+                  key_type=mldsa \
+                  key_bits=87
+              else
+                curl -fsS "$BAO_ADDR/v1/pki-pq/ca/pem" > "$pki_dir/ca-pq.pem"
+              fi
 
-        if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
-          bao secrets enable ssh
-          bao write ssh/config/ca \
-            generate_signing_key=true \
-            key_type=rsa \
-            key_bits=4096
-          bao write ssh/roles/vakhta-ssh \
-            key_type=ca \
-            algorithm_signer=rsa-sha2-512 \
-            allow_user_certificates=true \
-            allowed_users="*" \
-            default_user="root" \
-            ttl=15m \
-            max_ttl=1h
-        fi
-
-      mint_cert() {
-        local name="$1"
-        local cn="$2"
-        local uri_san="$3"
-        local ip_sans="$4"
-        local ttl="$5"
-        local resp
-        resp="$(bao write -format=json pki/issue/vakhta-workload \
-          common_name="$cn" \
-          alt_names="localhost,vakhta.internal,framework.mycelium.internal,vakhta-vm.mycelium.internal" \
-          ip_sans="$ip_sans" \
-          uri_sans="$uri_san" \
-          ttl="$ttl")"
-        printf '%s\n%s\n' \
-          "$(printf '%s' "$resp" | jq -r '.data.certificate')" \
-          "$(printf '%s' "$resp" | jq -r '.data.issuing_ca')" \
-          > "$pki_dir/$name.pem"
-        printf '%s\n' "$(printf '%s' "$resp" | jq -r '.data.private_key')" \
-          > "$pki_dir/$name.key"
-        chmod 0640 "$pki_dir/$name.pem" "$pki_dir/$name.key"
+              if ! bao secrets list -format=json | jq -e 'has("ssh/")' >/dev/null; then
+                bao secrets enable ssh
+                bao write ssh/config/ca \
+                  generate_signing_key=true \
+                  key_type=ed25519
+                bao write ssh/roles/vakhta-ssh - <<'EOF'
+      {
+        "key_type": "ca",
+        "algorithm_signer": "default",
+        "allow_user_certificates": true,
+        "allowed_users": "*",
+        "default_user": "vakhta-builder",
+        "allowed_extensions": "permit-pty",
+        "default_extensions": { "permit-pty": "" },
+        "ttl": "30m",
+        "max_ttl": "4h"
       }
+      EOF
+              fi
 
-      # Server cert + short-lived SPIFFE client certs (zero long-lived disk keys)
-      mint_cert "vakhtad" "vakhtad.${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/host/vakhta-vm/session/control-plane" \
-        "127.0.0.1,10.77.0.2" "24h"
-      mint_cert "human-john" "john@${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/human/john" \
-        "127.0.0.1" "12h"
-      mint_cert "guest-cli" "guest-cli@${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/guest/cli-ephemeral" \
-        "127.0.0.1" "1h"
-      mint_cert "tabnet-relay" "tabnet-relay@${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/guest/tabnet-relay" \
-        "127.0.0.1" "24h"
-      mint_cert "uz801-0" "uz801-0.${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/host/uz801-0/session/uz801-0" \
-        "10.77.0.11" "12h"
-      mint_cert "uz801-1" "uz801-1.${cfg.trustDomain}" \
-        "spiffe://${cfg.trustDomain}/host/uz801-1/session/uz801-1" \
-        "10.77.0.13" "12h"
+            mint_cert() {
+              local name="$1"
+              local cn="$2"
+              local uri_san="$3"
+              local ip_sans="$4"
+              local ttl="$5"
+              local resp
+              resp="$(bao write -format=json pki/issue/vakhta-workload \
+                common_name="$cn" \
+                alt_names="localhost,vakhta.internal,framework.mycelium.internal,vakhta-vm.mycelium.internal" \
+                ip_sans="$ip_sans" \
+                uri_sans="$uri_san" \
+                ttl="$ttl")"
+              printf '%s\n%s\n' \
+                "$(printf '%s' "$resp" | jq -r '.data.certificate')" \
+                "$(printf '%s' "$resp" | jq -r '.data.issuing_ca')" \
+                > "$pki_dir/$name.pem"
+              printf '%s\n' "$(printf '%s' "$resp" | jq -r '.data.private_key')" \
+                > "$pki_dir/$name.key"
+              chmod 0640 "$pki_dir/$name.pem" "$pki_dir/$name.key"
+            }
 
-      if [ ! -r /run/vakhta/relay-invite.secret ]; then
-        umask 0177
-        openssl rand -hex 24 > /run/vakhta/relay-invite.secret
-      fi
-      chown vakhta:vakhta /run/vakhta/relay-invite.secret
-      chmod 0640 /run/vakhta/relay-invite.secret
+            # Server cert + short-lived SPIFFE client certs (zero long-lived disk keys)
+            mint_cert "vakhtad" "vakhtad.${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/host/vakhta-vm/session/control-plane" \
+              "127.0.0.1,10.77.0.2" "24h"
+            mint_cert "human-john" "john@${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/human/john" \
+              "127.0.0.1" "12h"
+            mint_cert "guest-cli" "guest-cli@${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/guest/cli-ephemeral" \
+              "127.0.0.1" "1h"
+            mint_cert "tabnet-relay" "tabnet-relay@${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/guest/tabnet-relay" \
+              "127.0.0.1" "24h"
+            mint_cert "uz801-0" "uz801-0.${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/host/uz801-0/session/uz801-0" \
+              "10.77.0.11" "12h"
+            mint_cert "uz801-1" "uz801-1.${cfg.trustDomain}" \
+              "spiffe://${cfg.trustDomain}/host/uz801-1/session/uz801-1" \
+              "10.77.0.13" "12h"
 
-      chmod 0644 "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem"
-      chown -R vakhta:vakhta "$pki_dir"
+            if [ ! -r /run/vakhta/relay-invite.secret ]; then
+              umask 0177
+              openssl rand -hex 24 > /run/vakhta/relay-invite.secret
+            fi
+            chown vakhta:vakhta /run/vakhta/relay-invite.secret
+            chmod 0640 /run/vakhta/relay-invite.secret
 
-      ${lib.optionalString (cfg.clientPkiExportDir != null) ''
-        if [ -d "${cfg.clientPkiExportDir}" ]; then
-          cp -f "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem" \
-                "$pki_dir/human-john.pem" "$pki_dir/human-john.key" \
-                "$pki_dir/guest-cli.pem" "$pki_dir/guest-cli.key" \
-                "$pki_dir/uz801-0.pem" "$pki_dir/uz801-0.key" \
-                "$pki_dir/uz801-1.pem" "$pki_dir/uz801-1.key" \
-                /run/vakhta/relay-invite.secret \
-                "${cfg.clientPkiExportDir}/"
-          chmod 0644 "${cfg.clientPkiExportDir}/ca.pem" \
-                     "${cfg.clientPkiExportDir}/ca-pq.pem" \
-                     "${cfg.clientPkiExportDir}/human-john.pem" \
-                     "${cfg.clientPkiExportDir}/guest-cli.pem" \
-                     "${cfg.clientPkiExportDir}/uz801-0.pem" \
-                     "${cfg.clientPkiExportDir}/uz801-1.pem"
-          chmod 0600 "${cfg.clientPkiExportDir}/human-john.key" \
-                     "${cfg.clientPkiExportDir}/guest-cli.key" \
-                     "${cfg.clientPkiExportDir}/uz801-0.key" \
-                     "${cfg.clientPkiExportDir}/uz801-1.key" \
-                     "${cfg.clientPkiExportDir}/relay-invite.secret"
-          if [ -r "${cfg.clientPkiExportDir}/vakhtad.env" ]; then
-            install -o vakhta -g vakhta -m 0600 \
-              "${cfg.clientPkiExportDir}/vakhtad.env" /run/vakhta/vakhtad.env
-          else
-            rm -f /run/vakhta/vakhtad.env
-          fi
-        fi
-      ''}
+            chmod 0644 "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem"
+            chown -R vakhta:vakhta "$pki_dir"
+
+            ${lib.optionalString (cfg.clientPkiExportDir != null) ''
+              if [ -d "${cfg.clientPkiExportDir}" ]; then
+                cp -f "$pki_dir/ca.pem" "$pki_dir/ca-pq.pem" \
+                      "$pki_dir/human-john.pem" "$pki_dir/human-john.key" \
+                      "$pki_dir/guest-cli.pem" "$pki_dir/guest-cli.key" \
+                      "$pki_dir/uz801-0.pem" "$pki_dir/uz801-0.key" \
+                      "$pki_dir/uz801-1.pem" "$pki_dir/uz801-1.key" \
+                      /run/vakhta/relay-invite.secret \
+                      "${cfg.clientPkiExportDir}/"
+                chmod 0644 "${cfg.clientPkiExportDir}/ca.pem" \
+                           "${cfg.clientPkiExportDir}/ca-pq.pem" \
+                           "${cfg.clientPkiExportDir}/human-john.pem" \
+                           "${cfg.clientPkiExportDir}/guest-cli.pem" \
+                           "${cfg.clientPkiExportDir}/uz801-0.pem" \
+                           "${cfg.clientPkiExportDir}/uz801-1.pem"
+                chmod 0600 "${cfg.clientPkiExportDir}/human-john.key" \
+                           "${cfg.clientPkiExportDir}/guest-cli.key" \
+                           "${cfg.clientPkiExportDir}/uz801-0.key" \
+                           "${cfg.clientPkiExportDir}/uz801-1.key" \
+                           "${cfg.clientPkiExportDir}/relay-invite.secret"
+                if [ -r "${cfg.clientPkiExportDir}/vakhtad.env" ]; then
+                  install -o vakhta -g vakhta -m 0600 \
+                    "${cfg.clientPkiExportDir}/vakhtad.env" /run/vakhta/vakhtad.env
+                else
+                  rm -f /run/vakhta/vakhtad.env
+                fi
+              fi
+            ''}
     '';
   };
 in

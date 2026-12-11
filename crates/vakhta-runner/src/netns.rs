@@ -3,145 +3,88 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::{Child, Command};
-
-/// Default Mycelium Nebula CIDR blocked from untrusted session network namespaces unless a
-/// Tier 0 Mycelium lease explicitly permits access.
-pub const HOST_MYCELIUM_CIDR: &str = "10.77.0.0/24";
 
 /// Post-quantum hybrid KEX list supported natively by `openssh --without-openssl`.
 #[allow(dead_code)]
 pub const PQ_SSH_KEX_ALGORITHMS: &str =
     "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256";
 
-/// Deterministic Linux network namespace and `veth` isolation layout for one session on `uz801`
-/// (or any Linux runner host).
+/// Deterministic Linux network namespace and TUN-move isolation layout for one session on
+/// constrained MixOS hosts (`uz801-0` / `uz801-1`) as well as standard NixOS runners.
+///
+/// Security model (verified against UZ801 Linux 7.3.5 + BusyBox `ip` + `unshare`/`nsenter`,
+/// requiring no `veth`, no `iptables`, and no `ip_forward`):
+/// 1. `vakhta-runner` spawns a pinned namespace holder (`unshare --net sleep infinity`) whose
+///    `/proc/<holder_pid>/ns/net` contains ONLY `lo` — zero access to `wlan0`, `nebula.mycelium`
+///    (`10.77.0.0/24`), or any sibling session's overlays.
+/// 2. `vakhta-runner` launches the per-session `nebula` process in the host netns under a
+///    runner-owned UID with `0600` keys so its UDP underlay reaches WAN (`wlan0`) directly.
+/// 3. As soon as `nebula` creates its TUN device `neb-<8hex>`, `vakhta-runner` moves ONLY that
+///    TUN device into the session namespace via `ip link set <tun> netns <holder_pid>` and
+///    configures `<spawner_ip>/24` inside `netns_S` via `nsenter`.
+/// 4. Session commands run inside `nsenter --net=/proc/<holder_pid>/ns/net`, seeing ONLY `lo`
+///    and their own ephemeral Nebula TUN (`10.199.<octet>.1/24`) — sibling sessions on the same
+///    `uz801` host cannot see, sniff, or route to this session's spawned cloud VMs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionNetnsPlan {
     pub session_id: String,
     pub short_id: String,
-    pub netns_name: String,
-    pub host_veth: String,
-    pub session_veth: String,
-    pub host_ip: String,
-    pub session_ip: String,
-    pub allow_mycelium_cidr: bool,
+    pub tun_dev: String,
+    pub overlay_ip_cidr: String,
+    pub mtu: u16,
 }
 
 impl SessionNetnsPlan {
-    /// Compute a deterministic, collision-resistant `netns` and `/30` `veth` plan for `session_id`.
+    /// Compute a deterministic TUN-move isolation plan for `session_id`.
     ///
-    /// Interface names stay strictly within Linux's 15-byte `IFNAMSIZ - 1` limit (`vh-xxxxxxxx` /
-    /// `vs-xxxxxxxx` = 11 chars).
+    /// Interface names stay strictly within Linux's 15-byte `IFNAMSIZ - 1` limit
+    /// (`neb-xxxxxxxx` = 12 chars).
     #[must_use]
-    pub fn for_session(session_id: &str, allow_mycelium_cidr: bool) -> Self {
+    pub fn for_session(session_id: &str, overlay_ip_cidr: impl Into<String>) -> Self {
         let hash = fnv1a_64(session_id.as_bytes());
         let short_id = format!("{:08x}", (hash & 0xffff_ffff) as u32);
-        // Allocate a /30 inside 10.198.0.0/16 (16,384 non-overlapping /30 blocks, completely
-        // disjoint from 10.77.0.0/24 mycelium and 10.199.0.0/16 ephemeral Nebula meshes).
-        let block = ((hash >> 32) % 16_000) as u32;
-        let third = ((block * 4) / 256) as u8;
-        let base_fourth = ((block * 4) % 256) as u8;
-        let host_ip = format!("10.198.{third}.{}", base_fourth + 1);
-        let session_ip = format!("10.198.{third}.{}", base_fourth + 2);
-
         Self {
             session_id: session_id.to_string(),
-            netns_name: format!("vakhta-s-{short_id}"),
-            host_veth: format!("vh-{short_id}"),
-            session_veth: format!("vs-{short_id}"),
+            tun_dev: format!("neb-{short_id}"),
             short_id,
-            host_ip,
-            session_ip,
-            allow_mycelium_cidr,
+            overlay_ip_cidr: overlay_ip_cidr.into(),
+            mtu: 1300,
         }
     }
 
-    /// Emit idempotent Linux shell commands that create `netns_S`, attach its `veth` pair,
-    /// block lateral traffic into the host's `nebula.mycelium` CIDR (unless allowed), and
-    /// enable WAN egress NAT for the session's ephemeral Nebula / Tailscale underlay UDP.
+    /// Emit the exact BusyBox/iproute2-compatible commands to move `tun_dev` into `holder_pid`'s
+    /// isolated network namespace and bring up `lo` + `tun_dev`.
     #[must_use]
-    pub fn setup_commands(&self) -> Vec<String> {
-        let mut cmds = vec![
-            format!(
-                "ip netns list | grep -qw {ns} || ip netns add {ns}",
-                ns = self.netns_name
-            ),
-            format!("ip link del {} 2>/dev/null || true", self.host_veth),
-            format!(
-                "ip link add {} type veth peer name {}",
-                self.host_veth, self.session_veth
-            ),
-            format!(
-                "ip link set {} netns {}",
-                self.session_veth, self.netns_name
-            ),
-            format!("ip addr add {}/30 dev {}", self.host_ip, self.host_veth),
-            format!("ip link set {} up", self.host_veth),
-            format!("ip netns exec {} ip link set lo up", self.netns_name),
-            format!(
-                "ip netns exec {} ip addr add {}/30 dev {}",
-                self.netns_name, self.session_ip, self.session_veth
-            ),
-            format!(
-                "ip netns exec {} ip link set {} up",
-                self.netns_name, self.session_veth
-            ),
-            format!(
-                "ip netns exec {} ip route replace default via {}",
-                self.netns_name, self.host_ip
-            ),
-            "sysctl -qw net.ipv4.ip_forward=1".to_string(),
-        ];
-
-        if !self.allow_mycelium_cidr {
-            cmds.push(format!(
-                "iptables -C FORWARD -i {veth} -d {myc} -j DROP 2>/dev/null || iptables -I FORWARD 1 -i {veth} -d {myc} -j DROP",
-                veth = self.host_veth,
-                myc = HOST_MYCELIUM_CIDR
-            ));
-        }
-
-        // Prevent sibling session namespaces from routing to each other across 10.198.0.0/16.
-        cmds.push(format!(
-            "iptables -C FORWARD -i {veth} -d 10.198.0.0/16 -j DROP 2>/dev/null || iptables -I FORWARD 1 -i {veth} -d 10.198.0.0/16 -j DROP",
-            veth = self.host_veth
-        ));
-        cmds.push(format!(
-            "iptables -t nat -C POSTROUTING -s {ip}/32 ! -d 10.198.0.0/16 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {ip}/32 ! -d 10.198.0.0/16 -j MASQUERADE",
-            ip = self.session_ip
-        ));
-
-        cmds
-    }
-
-    /// Emit idempotent cleanup commands removing firewall rules, `veth`, and `netns_S`.
-    #[must_use]
-    pub fn teardown_commands(&self) -> Vec<String> {
+    pub fn attach_tun_commands(&self, holder_pid: u32) -> Vec<String> {
+        let ns_path = format!("/proc/{holder_pid}/ns/net");
         vec![
+            format!("ip link set {} netns {holder_pid}", self.tun_dev),
+            format!("nsenter --net={ns_path} ip link set lo up"),
             format!(
-                "iptables -D FORWARD -i {} -d {} -j DROP 2>/dev/null || true",
-                self.host_veth, HOST_MYCELIUM_CIDR
+                "nsenter --net={ns_path} ip addr replace {} dev {}",
+                self.overlay_ip_cidr, self.tun_dev
             ),
             format!(
-                "iptables -D FORWARD -i {} -d 10.198.0.0/16 -j DROP 2>/dev/null || true",
-                self.host_veth
+                "nsenter --net={ns_path} ip link set {} mtu {} up",
+                self.tun_dev, self.mtu
             ),
-            format!(
-                "iptables -t nat -D POSTROUTING -s {}/32 ! -d 10.198.0.0/16 -j MASQUERADE 2>/dev/null || true",
-                self.session_ip
-            ),
-            format!("ip link del {} 2>/dev/null || true", self.host_veth),
-            format!("ip netns del {} 2>/dev/null || true", self.netns_name),
         ]
+    }
+
+    /// Return the `nsenter` prefix arguments to execute a session command inside `netns_S`.
+    #[must_use]
+    pub fn nsenter_prefix(holder_pid: u32) -> Vec<String> {
+        vec![format!("--net=/proc/{holder_pid}/ns/net"), "--".to_string()]
     }
 }
 
 /// Build OpenSSH CLI arguments enforcing post-quantum hybrid KEX (`mlkem768x25519-sha256`),
 /// Ed25519 identity-only auth, and optional OpenBao SSH CA user certificate presentation.
 ///
-/// Works directly with `openssh --without-openssl` on `uz801`.
+/// Works directly with `openssh-pq-client` (`OpenSSH --without-openssl`) on `uz801`.
 #[allow(dead_code)]
 #[must_use]
 pub fn build_pq_ssh_args(
@@ -205,12 +148,14 @@ fn write_restricted_file(path: &Path, content: &str, mode: u32) -> Result<(), st
     Ok(())
 }
 
-/// Active runner-managed per-session network namespace and overlay sidecar handles.
+/// Active runner-managed per-session network namespace holder and ephemeral Nebula sidecar.
 #[allow(dead_code)]
 pub struct ActiveSessionOverlay {
     pub plan: SessionNetnsPlan,
     pub overlay_dir: PathBuf,
-    pub nebula_child: Option<Child>,
+    pub holder_pid: u32,
+    pub ns_holder: Child,
+    pub nebula_child: Child,
 }
 
 /// Tracks active per-session `netns` overlays on `vakhta-runner` and guarantees cleanup on
@@ -232,28 +177,19 @@ impl SessionOverlayManager {
         }
     }
 
-    /// Launch a runner-owned `nebula` process inside `netns_S` for a session's ephemeral overlay.
+    /// Spawn a dedicated `netns_S` holder (`unshare --net`), start `nebula` in the host netns
+    /// with runner-owned `0600` keys, wait for `tun_dev` creation, and move ONLY `tun_dev` into
+    /// `netns_S` via `ip link set <tun> netns <holder_pid>`.
     pub async fn start_nebula_overlay(
         &mut self,
         session_id: &str,
+        overlay_ip_cidr: &str,
         ca_crt_pem: &str,
         host_crt_pem: &str,
         host_key_pem: &str,
         config_yaml: &str,
-        allow_mycelium_cidr: bool,
-    ) -> Result<SessionNetnsPlan, String> {
-        let plan = SessionNetnsPlan::for_session(session_id, allow_mycelium_cidr);
-        for cmd in plan.setup_commands() {
-            let status = Command::new("sh")
-                .args(["-c", &cmd])
-                .status()
-                .await
-                .map_err(|e| format!("netns setup failed ({cmd}): {e}"))?;
-            if !status.success() {
-                return Err(format!("netns setup command exited {status}: {cmd}"));
-            }
-        }
-
+    ) -> Result<(SessionNetnsPlan, u32), String> {
+        let plan = SessionNetnsPlan::for_session(session_id, overlay_ip_cidr);
         let overlay_dir = self.root_dir.join(&plan.short_id);
         let cfg_path = stage_nebula_overlay_files(
             &overlay_dir,
@@ -264,43 +200,83 @@ impl SessionOverlayManager {
         )
         .map_err(|e| format!("stage overlay files: {e}"))?;
 
-        let child = Command::new("ip")
-            .args([
-                "netns",
-                "exec",
-                &plan.netns_name,
-                "nebula",
-                "-config",
-                cfg_path.to_str().unwrap_or("config.yml"),
-            ])
+        // 1. Create an empty isolated network namespace pinned by a tiny sleeping holder process.
+        let ns_holder = Command::new("unshare")
+            .args(["--net", "sh", "-c", "exec sleep 86400"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("spawn unshare --net holder: {e}"))?;
+        let holder_pid = ns_holder
+            .id()
+            .ok_or_else(|| "unshare --net holder exited immediately".to_string())?;
+
+        // 2. Start runner-owned nebula in host netns so UDP underlay uses wlan0 directly.
+        let nebula_child = Command::new("nebula")
+            .args(["-config", cfg_path.to_str().unwrap_or("config.yml")])
             .current_dir(&overlay_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("spawn per-session nebula in {}: {e}", plan.netns_name))?;
+            .map_err(|e| format!("spawn per-session nebula: {e}"))?;
+
+        // 3. Wait up to 5s for the TUN device to appear in host netns, then move it into netns_S.
+        let sys_tun = PathBuf::from(format!("/sys/class/net/{}", plan.tun_dev));
+        let mut ready = false;
+        for _ in 0..50 {
+            if sys_tun.exists() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ready {
+            return Err(format!(
+                "ephemeral Nebula TUN {} did not appear within 5s",
+                plan.tun_dev
+            ));
+        }
+
+        for cmd in plan.attach_tun_commands(holder_pid) {
+            let status = Command::new("sh")
+                .args(["-c", &cmd])
+                .status()
+                .await
+                .map_err(|e| format!("attach TUN failed ({cmd}): {e}"))?;
+            if !status.success() {
+                return Err(format!("attach TUN exited {status}: {cmd}"));
+            }
+        }
 
         self.active.insert(
             session_id.to_string(),
             ActiveSessionOverlay {
                 plan: plan.clone(),
                 overlay_dir,
-                nebula_child: Some(child),
+                holder_pid,
+                ns_holder,
+                nebula_child,
             },
         );
-        Ok(plan)
+        Ok((plan, holder_pid))
     }
 
-    /// Tear down the session's overlay sidecar, delete `netns_S`, and wipe all staged keys.
+    /// Return the active `holder_pid` for `session_id` (used with `nsenter --net=/proc/<pid>/ns/net`).
+    #[must_use]
+    pub fn holder_pid(&self, session_id: &str) -> Option<u32> {
+        self.active.get(session_id).map(|entry| entry.holder_pid)
+    }
+
+    /// Tear down the session's Nebula sidecar, kill the `netns_S` holder (reaping the namespace
+    /// and its TUN automatically in the kernel), and wipe all staged keys.
     pub async fn teardown_session(&mut self, session_id: &str) {
         if let Some(mut entry) = self.active.remove(session_id) {
-            if let Some(mut child) = entry.nebula_child.take() {
-                let _ = child.kill().await;
-            }
-            for cmd in entry.plan.teardown_commands() {
-                let _ = Command::new("sh").args(["-c", &cmd]).status().await;
-            }
+            let _ = entry.nebula_child.kill().await;
+            let _ = entry.ns_holder.kill().await;
             let _ = fs::remove_dir_all(&entry.overlay_dir);
         }
     }
@@ -320,27 +296,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_netns_plans_isolate_siblings_and_block_mycelium_by_default() {
-        let p1 = SessionNetnsPlan::for_session("fjord-fleet-geyser-21", false);
-        let p2 = SessionNetnsPlan::for_session("amber-brisk-canyon-42", false);
+    fn session_netns_tun_move_plan_uses_busybox_compatible_ip_and_nsenter() {
+        let p1 = SessionNetnsPlan::for_session("fjord-fleet-geyser-21", "10.199.12.1/24");
+        let p2 = SessionNetnsPlan::for_session("amber-brisk-canyon-42", "10.199.44.1/24");
 
-        assert_ne!(p1.netns_name, p2.netns_name);
-        assert_ne!(p1.host_ip, p2.host_ip);
-        assert!(p1.host_veth.len() <= 15);
-        assert!(p1.session_veth.len() <= 15);
+        assert_ne!(p1.tun_dev, p2.tun_dev);
+        assert!(p1.tun_dev.len() <= 15);
+        assert!(p2.tun_dev.len() <= 15);
 
-        let setup = p1.setup_commands().join("\n");
-        assert!(setup.contains("10.77.0.0/24 -j DROP"));
-        assert!(setup.contains("10.198.0.0/16 -j DROP"));
-        assert!(setup.contains("MASQUERADE"));
+        let cmds = p1.attach_tun_commands(4242).join("\n");
+        assert!(cmds.contains(&format!("ip link set {} netns 4242", p1.tun_dev)));
+        assert!(cmds.contains("nsenter --net=/proc/4242/ns/net ip link set lo up"));
+        assert!(cmds.contains("10.199.12.1/24"));
+        assert!(!cmds.contains("iptables"));
+        assert!(!cmds.contains("veth"));
 
-        let allow_myc = SessionNetnsPlan::for_session("fjord-fleet-geyser-21", true);
-        assert!(
-            !allow_myc
-                .setup_commands()
-                .join("\n")
-                .contains("10.77.0.0/24 -j DROP")
-        );
+        let prefix = SessionNetnsPlan::nsenter_prefix(4242);
+        assert_eq!(prefix, vec!["--net=/proc/4242/ns/net", "--"]);
     }
 
     #[test]
