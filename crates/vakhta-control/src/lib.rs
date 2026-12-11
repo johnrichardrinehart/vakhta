@@ -3,11 +3,14 @@ pub mod attestation;
 pub mod authz;
 pub mod classifier_worker;
 pub mod cloud;
+pub mod cloud_drivers;
 pub mod compute;
+pub mod compute_api;
 pub mod device_auth;
 pub mod llm_plugins;
 pub mod llm_proxy;
 pub mod mtls;
+pub mod nebula_ca;
 pub mod nixbuild;
 pub mod notifier;
 pub mod openbao;
@@ -15,6 +18,7 @@ pub mod repos;
 pub mod restate;
 pub mod runner_pool;
 pub mod tab_access;
+pub mod tailscale;
 
 pub use api::{
     ControlPlane, ControlPlaneOptions, DeepSearchHit, EscalateApprovalResp, build_router,
@@ -31,7 +35,15 @@ pub use cloud::{
     CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp, CloudTeardownReq,
     CloudTeardownResp, build_compute_host_for_instance,
 };
+pub use cloud_drivers::{
+    CloudDriverError, CloudLaunchRequest, CloudLaunchResponse, CloudProviderDriver, ExeDevDriver,
+    ExeDevDriverConfig, GceConfidentialDriver, GceDriverConfig, render_reproducible_cloud_init,
+};
 pub use compute::ComputeFabric;
+pub use compute_api::{
+    ComputeCatalogResp, ComputeReapReport, PreapproveTailscaleResp, RequestComputeLeaseReq,
+    RequestComputeLeaseResp, StoreArtifactReq, reap_expired_compute,
+};
 pub use device_auth::{
     DEFAULT_DEVICE_MAX_CERT_TTL_SECS, DEVICE_CHALLENGE_TTL_MS, DeviceAuthError, DeviceAuthRegistry,
     DeviceChallengeView, EnrollDeviceInput, parse_ec_spki_pem, verify_ecdsa_spki_signature,
@@ -54,6 +66,9 @@ pub use mtls::{
     MtlsError, MtlsPeerIdentity, MtlsServerConfig, build_server_config,
     cert_meets_min_key_strength, extract_peer_spiffe_identity, extract_spiffe_from_der,
     pq_p384_crypto_provider, serve_mtls,
+};
+pub use nebula_ca::{
+    EphemeralNebulaCa, EphemeralNebulaMesh, EphemeralNebulaPeerBundle, NebulaCaError,
 };
 pub use nixbuild::{NixBuildGrant, NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 pub use notifier::{
@@ -81,4 +96,8 @@ pub use tab_access::{
     ApproveTabRequestInput, CreateTabRequestInput, DEFAULT_RECONNECT_GRACE_SECS,
     DirectTabGrantInput, TabAccessRegistry, TabAccessRequestView, TabAccessStatus,
     TabDeviceEnrollment, TabShellCredentials, WithheldPermission,
+};
+pub use tailscale::{
+    TailscaleBroker, TailscaleBrokerConfig, TailscaleBrokerError, TailscaleRevokeReport,
+    TailscaleSessionLease,
 };

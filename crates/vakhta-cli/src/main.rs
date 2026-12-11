@@ -1055,6 +1055,7 @@ enum NixbuildCommands {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliCloudProvider {
+    Gce,
     Hetzner,
     FlySprites,
     ExeDev,
@@ -1064,6 +1065,7 @@ enum CliCloudProvider {
 impl From<CliCloudProvider> for CloudProviderKind {
     fn from(value: CliCloudProvider) -> Self {
         match value {
+            CliCloudProvider::Gce => Self::Gce,
             CliCloudProvider::Hetzner => Self::Hetzner,
             CliCloudProvider::FlySprites => Self::FlySprites,
             CliCloudProvider::ExeDev => Self::ExeDev,

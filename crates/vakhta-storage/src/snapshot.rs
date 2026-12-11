@@ -8,6 +8,7 @@ use vakhta_core::broker::CapabilityBroker;
 use vakhta_core::classifier::ClassifierRegistry;
 use vakhta_core::cloud::CloudRegistry;
 use vakhta_core::compute::ComputeRegistry;
+use vakhta_core::compute_broker::ComputeBrokerState;
 use vakhta_core::escalation::EscalationRegistry;
 use vakhta_core::memory::MemoryStore;
 use vakhta_core::pubsub::PubSubRegistry;
@@ -39,6 +40,8 @@ pub struct ControlPlaneSnapshot {
     pub pubsub: PubSubRegistry,
     #[serde(default)]
     pub escalation: EscalationRegistry,
+    #[serde(default)]
+    pub compute_broker: ComputeBrokerState,
 }
 
 /// Persistence adapter for authoritative control-plane snapshots.

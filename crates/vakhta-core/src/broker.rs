@@ -96,6 +96,8 @@ pub enum Capability {
     CertSign,
     EphemeralLeaseFallback,
     McpToolCall,
+    TailscaleLease,
+    ProdAuditRead,
 }
 
 impl Capability {
@@ -110,7 +112,8 @@ impl Capability {
     pub const fn default_lease_ttl_ms(self) -> u64 {
         match self {
             Self::GitRead | Self::LlmCompletion | Self::DbQuery | Self::CertSign => 5 * 60 * 1000,
-            Self::NixBuild => 15 * 60 * 1000,
+            Self::NixBuild | Self::ProdAuditRead => 15 * 60 * 1000,
+            Self::TailscaleLease => 30 * 60 * 1000,
             Self::GitPush | Self::McpToolCall => 2 * 60 * 1000,
             Self::ProvisionCompute | Self::EphemeralLeaseFallback => 60 * 1000,
         }

@@ -313,6 +313,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    {
+        let reaper_cp = Arc::clone(&cp);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let rep = vakhta_control::reap_expired_compute(&reaper_cp).await;
+                if !rep.reaped_cloud_instances.is_empty() || !rep.reaped_leases.is_empty() {
+                    eprintln!(
+                        "vakhtad compute TTL reaper: destroyed cloud={:?}, revoked leases={:?}",
+                        rep.reaped_cloud_instances, rep.reaped_leases
+                    );
+                }
+            }
+        });
+    }
     let router = build_router(cp);
 
     let listener = TcpListener::bind(bind_addr).await?;

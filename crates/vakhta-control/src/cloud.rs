@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use vakhta_core::broker::{ApprovalRequest, Capability, CapabilityRequest};
-use vakhta_core::cloud::{CloudInstance, CloudProviderKind, CloudProvisionSpec};
+use vakhta_core::cloud::{CloudInstance, CloudProviderKind, CloudProvisionSpec, ImageProvenance};
 use vakhta_core::compute::{
     AttestationStatus, ComputeHost, ComputeTier, ConfidentialityLevel, IsolationKind,
 };
@@ -25,6 +25,12 @@ pub struct CloudProvisionHttpReq {
     pub ttl_ms: Option<u64>,
     pub justification: String,
     pub estimated_cost_units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_provenance: Option<ImageProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawner_ssh_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_description: Option<String>,
 }
 
 fn default_deployment() -> String {
@@ -49,6 +55,9 @@ impl CloudProvisionHttpReq {
             confidentiality: self.confidentiality,
             ttl_ms: self.ttl_ms,
             estimated_cost_units: self.estimated_cost_units,
+            image_provenance: self.image_provenance.clone(),
+            spawner_ssh_pubkey: self.spawner_ssh_pubkey.clone(),
+            machine_description: self.machine_description.clone(),
         }
     }
 
@@ -176,11 +185,11 @@ pub fn build_compute_host_for_instance(instance: &CloudInstance) -> ComputeHost 
 fn instance_type_capacity(instance_type: &str) -> (u32, u16) {
     match instance_type {
         "cpx21" | "sprite-sm" | "exe-vm-sm" | "cpu-4" => (8_192, 4),
-        "cpx31" | "sprite-md" | "exe-vm-md" | "cpu-8" | "ccx23-sev" | "exe-vm-sev" => (16_384, 8),
-        "cpx41" | "sprite-lg" | "performance-4x" | "ccx33-sev" | "exe-vm-tdx" | "gpu-l4" => {
-            (32_768, 16)
-        }
-        "gpu-a100-tdx" | "gpu-h100-tdx" => (65_536, 32),
+        "cpx31" | "sprite-md" | "exe-vm-md" | "cpu-8" | "ccx23-sev" | "exe-vm-sev"
+        | "c3d-standard-4" | "n2d-standard-4" | "c3-standard-4" => (16_384, 8),
+        "cpx41" | "sprite-lg" | "performance-4x" | "ccx33-sev" | "exe-vm-tdx" | "gpu-l4"
+        | "c3d-standard-8" | "n2d-standard-8" | "c3-standard-8" => (32_768, 16),
+        "c3d-standard-16" | "gpu-a100-tdx" | "gpu-h100-tdx" => (65_536, 32),
         _ => (16_384, 8),
     }
 }
@@ -204,6 +213,9 @@ mod tests {
             confidentiality: ConfidentialityLevel::Confidential,
             ttl_ms: None,
             estimated_cost_units: 200,
+            image_provenance: None,
+            spawner_ssh_pubkey: None,
+            machine_description: None,
         };
         let pending = reg
             .create_pending(&cvm_spec, "apr-1", 1_000)
@@ -238,6 +250,9 @@ mod tests {
             confidentiality: ConfidentialityLevel::Public,
             ttl_ms: None,
             estimated_cost_units: 50,
+            image_provenance: None,
+            spawner_ssh_pubkey: None,
+            machine_description: None,
         };
         let p2 = reg
             .create_pending(&plain_spec, "apr-2", 4_000)

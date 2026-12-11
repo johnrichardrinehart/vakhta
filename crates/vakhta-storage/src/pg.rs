@@ -623,6 +623,8 @@ fn capability_str(cap: Capability) -> &'static str {
         Capability::CertSign => "cert_sign",
         Capability::EphemeralLeaseFallback => "ephemeral_lease_fallback",
         Capability::McpToolCall => "mcp_tool_call",
+        Capability::TailscaleLease => "tailscale_lease",
+        Capability::ProdAuditRead => "prod_audit_read",
     }
 }
 
@@ -637,6 +639,8 @@ fn parse_capability(raw: &str) -> Result<Capability, StorageError> {
         "cert_sign" => Ok(Capability::CertSign),
         "ephemeral_lease_fallback" => Ok(Capability::EphemeralLeaseFallback),
         "mcp_tool_call" => Ok(Capability::McpToolCall),
+        "tailscale_lease" => Ok(Capability::TailscaleLease),
+        "prod_audit_read" => Ok(Capability::ProdAuditRead),
         other => Err(StorageError::Database(format!(
             "unknown capability: {other}"
         ))),

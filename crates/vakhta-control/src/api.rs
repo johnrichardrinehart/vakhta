@@ -69,7 +69,15 @@ use crate::cloud::{
     CloudAttestResp, CloudProvisionHttpReq, CloudProvisionResp, CloudTeardownReq,
     CloudTeardownResp, build_compute_host_for_instance,
 };
+use crate::cloud_drivers::CloudProviderDriver;
 use crate::compute::ComputeFabric;
+use crate::compute_api::{
+    compute_mcp_tool_defs, create_compute_lease, delete_compute_lease,
+    destroy_cloud_instance_inner, execute_compute_mcp_tool, get_compute_catalog,
+    launch_approved_cloud_instance, list_compute_audit, list_session_artifacts,
+    post_session_artifact, preapprove_session_tailscale, register_golden_image,
+    upsert_compute_target,
+};
 use crate::device_auth::{
     DeviceAuthError, DeviceAuthRegistry, DeviceChallengeView, EnrollDeviceInput,
 };
@@ -81,6 +89,7 @@ use crate::llm_proxy::{
     UpdateProviderModelsReq,
 };
 use crate::mtls::MtlsPeerIdentity;
+use crate::nebula_ca::EphemeralNebulaCa;
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
     AgentQuestionNotification, ApprovalNotification, ApprovalNotifier, EscalationAlert,
@@ -100,6 +109,7 @@ use crate::tab_access::{
     DirectTabGrantInput, TabAccessRegistry, TabAccessRequestView, TabDeviceEnrollment,
     TabShellCredentials, TabStatusEvent,
 };
+use crate::tailscale::TailscaleBroker;
 
 /// Optional live infrastructure adapters attached to a `ControlPlane`.
 #[derive(Default)]
@@ -130,6 +140,15 @@ pub struct ControlPlaneOptions {
     pub authorizer: Option<Arc<dyn Authorizer>>,
     /// Operator-configured reconnect grace period for approved ephemeral tab shells (default 30s).
     pub tab_reconnect_grace_secs: Option<u64>,
+    /// Optional pluggable cloud compute drivers keyed by provider (GCE Confidential VM, exe.dev).
+    pub cloud_drivers:
+        BTreeMap<vakhta_core::cloud::CloudProviderKind, Arc<dyn CloudProviderDriver>>,
+    /// Optional audited Tailscale OAuth + ACL broker for Tier 1 ephemeral leases.
+    pub tailscale_broker: Option<TailscaleBroker>,
+    /// Optional session-private ephemeral Nebula CA signer.
+    pub nebula_ca: Option<EphemeralNebulaCa>,
+    /// Optional OpenBao SSH CA public key injected into cloud-init `TrustedUserCAKeys`.
+    pub openbao_ssh_ca_pubkey: Option<String>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -187,6 +206,10 @@ pub struct ControlPlane {
     authz_state: RwLock<AuthzPolicyState>,
     tab_access: Arc<TabAccessRegistry>,
     device_auth: Arc<DeviceAuthRegistry>,
+    cloud_drivers: BTreeMap<vakhta_core::cloud::CloudProviderKind, Arc<dyn CloudProviderDriver>>,
+    tailscale_broker: Option<TailscaleBroker>,
+    nebula_ca: EphemeralNebulaCa,
+    openbao_ssh_ca_pubkey: Option<String>,
 }
 
 impl ControlPlane {
@@ -298,6 +321,10 @@ impl ControlPlane {
             authz_state: RwLock::new(AuthzPolicyState::default()),
             tab_access,
             device_auth: Arc::new(DeviceAuthRegistry::new()),
+            cloud_drivers: options.cloud_drivers,
+            tailscale_broker: options.tailscale_broker,
+            nebula_ca: options.nebula_ca.unwrap_or_default(),
+            openbao_ssh_ca_pubkey: options.openbao_ssh_ca_pubkey,
         }))
     }
 
@@ -760,6 +787,96 @@ impl ControlPlane {
         self.openbao.as_ref()
     }
 
+    pub(crate) fn openbao_token(&self) -> Option<&str> {
+        self.openbao_ephemeral_token.as_deref()
+    }
+
+    pub(crate) fn openbao_ssh_ca_pubkey(&self) -> Option<&str> {
+        self.openbao_ssh_ca_pubkey.as_deref()
+    }
+
+    pub(crate) fn nixbuild_policy(&self) -> &NixBuildPolicy {
+        &self.nixbuild_policy
+    }
+
+    pub(crate) fn nebula_ca(&self) -> &EphemeralNebulaCa {
+        &self.nebula_ca
+    }
+
+    pub(crate) fn tailscale_broker(&self) -> Option<&TailscaleBroker> {
+        self.tailscale_broker.as_ref()
+    }
+
+    pub(crate) fn cloud_driver(
+        &self,
+        kind: vakhta_core::cloud::CloudProviderKind,
+    ) -> Option<Arc<dyn CloudProviderDriver>> {
+        self.cloud_drivers.get(&kind).cloned()
+    }
+
+    pub(crate) fn configured_cloud_driver_kinds(
+        &self,
+    ) -> Vec<vakhta_core::cloud::CloudProviderKind> {
+        self.cloud_drivers.keys().copied().collect()
+    }
+
+    pub(crate) fn inner_read(&self) -> std::sync::RwLockReadGuard<'_, ControlPlaneSnapshot> {
+        self.inner.read().expect("lock poisoned")
+    }
+
+    pub(crate) fn inner_write(&self) -> std::sync::RwLockWriteGuard<'_, ControlPlaneSnapshot> {
+        self.inner.write().expect("lock poisoned")
+    }
+
+    pub(crate) fn persist_snapshot_locked(
+        &self,
+        guard: &mut ControlPlaneSnapshot,
+    ) -> Result<(), ApiError> {
+        self.persist_locked(guard)
+    }
+
+    pub(crate) fn register_restate_awakeable(
+        &self,
+        awakeable_id: String,
+        session_id: String,
+        created_at_ms: u64,
+    ) {
+        self.restate
+            .register(awakeable_id, session_id, created_at_ms);
+    }
+
+    pub(crate) async fn dispatch_approval_escalation(
+        &self,
+        approval: &ApprovalRequest,
+    ) -> Result<(), ApiError> {
+        self.start_approval_escalation(approval).await
+    }
+
+    pub(crate) fn caller_principal_pub(
+        &self,
+        peer: Option<&MtlsPeerIdentity>,
+        headers: &HeaderMap,
+    ) -> Result<AuthzPrincipal, ApiError> {
+        self.caller_principal(peer, headers)
+    }
+
+    pub(crate) fn authorize_pub(
+        &self,
+        principal: &AuthzPrincipal,
+        action: VakhtaAction,
+        resource: AuthzResource,
+    ) -> Result<(), ApiError> {
+        self.authorize(principal, action, resource).map(|_| ())
+    }
+
+    pub(crate) fn resolve_session_id_pub(
+        &self,
+        principal: &AuthzPrincipal,
+        raw_id: &str,
+    ) -> Result<SessionId, ApiError> {
+        self.resolve_session_id(principal, raw_id)
+    }
+
     #[must_use]
     pub fn tiered_notifier(&self) -> &Arc<dyn TieredNotifier> {
         &self.tiered_notifier
@@ -1107,6 +1224,10 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
             post(driver_checkpoint),
         )
         .route("/v1/sessions/{id}/driver/release", post(driver_release))
+        .route(
+            "/v1/sessions/{id}/artifacts",
+            get(list_session_artifacts).post(post_session_artifact),
+        )
         .route("/v1/runners", get(list_runners))
         .route("/v1/runners/register", post(register_runner))
         .route("/v1/runners/heartbeat", post(runner_heartbeat))
@@ -1125,6 +1246,16 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
             post(register_compute_host).get(list_compute_hosts),
         )
         .route("/v1/compute/schedule", post(schedule_compute_workload))
+        .route("/v1/compute/catalog", get(get_compute_catalog))
+        .route("/v1/compute/targets", post(upsert_compute_target))
+        .route("/v1/compute/images", post(register_golden_image))
+        .route("/v1/compute/leases", post(create_compute_lease))
+        .route("/v1/compute/leases/{id}", delete(delete_compute_lease))
+        .route(
+            "/v1/compute/sessions/{id}/preapprove-tailscale",
+            post(preapprove_session_tailscale),
+        )
+        .route("/v1/compute/audit", get(list_compute_audit))
         .route("/v1/cloud/provision", post(provision_cloud))
         .route("/v1/cloud/instances", get(list_cloud_instances))
         .route("/v1/cloud/{id}/attest", post(attest_cloud_instance))
@@ -1252,13 +1383,13 @@ async fn enforce_mtls_middleware(
 }
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    message: String,
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -3782,6 +3913,12 @@ async fn resolve_approval(
     }
 
     if let Some(cloud_inst) = activated_cloud {
+        let approver = match &resolved.status {
+            ApprovalStatus::Approved { actor, .. } => actor.clone(),
+            _ => "operator".to_string(),
+        };
+        let _ = launch_approved_cloud_instance(&cp, &cloud_inst, &approver).await;
+
         let timer_idem = format!("cloud-teardown-ttl-{}", cloud_inst.instance_id);
         cp.restate
             .send_delayed_session_handler(
@@ -5811,14 +5948,9 @@ async fn teardown_cloud_instance(
     };
 
     let ts = now_ms();
+    let instance = destroy_cloud_instance_inner(&cp, &id, &actor, &reason).await?;
     let mut guard = cp.inner.write().expect("lock poisoned");
-    let instance = guard.cloud.teardown(&id)?;
-    let host_marked_unhealthy = if let Some(host) = guard.compute.hosts.get_mut(&instance.host_id) {
-        host.healthy = false;
-        true
-    } else {
-        false
-    };
+    let host_marked_unhealthy = guard.compute.hosts.contains_key(&instance.host_id);
 
     let trust_mode = guard
         .broker
@@ -6834,7 +6966,11 @@ const REMOTE_MCP_OP_TIMEOUT: Duration = Duration::from_secs(315);
 fn is_readonly_mcp_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "host_fs_read" | "host_fs_list" | "host_fs_search" | "vakhta_ask_user"
+        "host_fs_read"
+            | "host_fs_list"
+            | "host_fs_search"
+            | "vakhta_ask_user"
+            | "vakhta_list_compute"
     )
 }
 
@@ -6954,6 +7090,8 @@ async fn control_plane_mcp_tool_defs(cp: &ControlPlane) -> Vec<Value> {
             "required": ["question"]
         }
     }));
+
+    defs.extend(compute_mcp_tool_defs());
 
     defs
 }
@@ -7295,7 +7433,7 @@ async fn execute_control_plane_mcp_tool(
                 }
             })))
         }
-        _ => Ok(None),
+        _ => execute_compute_mcp_tool(cp, sid, rpc_id, tool_name, args).await,
     }
 }
 

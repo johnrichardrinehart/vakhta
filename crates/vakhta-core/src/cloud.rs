@@ -27,6 +27,7 @@ pub const NON_CONFIDENTIAL_KEY_SCOPE: &str = "tang-public-only";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudProviderKind {
+    Gce,
     Hetzner,
     FlySprites,
     ExeDev,
@@ -38,6 +39,7 @@ impl CloudProviderKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Gce => "gce",
             Self::Hetzner => "hetzner",
             Self::FlySprites => "fly_sprites",
             Self::ExeDev => "exe_dev",
@@ -131,6 +133,26 @@ const fn default_max_cloud_cost_units() -> u64 {
 impl Default for ProvisioningPolicy {
     fn default() -> Self {
         let mut providers = BTreeMap::new();
+        providers.insert(
+            CloudProviderKind::Gce,
+            ProviderAllowlist {
+                regions: vec![
+                    "us-east4".to_string(),
+                    "us-east1".to_string(),
+                    "us-central1".to_string(),
+                    "europe-west4".to_string(),
+                ],
+                instance_types: vec![
+                    "c3d-standard-4".to_string(),
+                    "c3d-standard-8".to_string(),
+                    "c3d-standard-16".to_string(),
+                    "n2d-standard-4".to_string(),
+                    "n2d-standard-8".to_string(),
+                    "c3-standard-4".to_string(),
+                    "c3-standard-8".to_string(),
+                ],
+            },
+        );
         providers.insert(
             CloudProviderKind::Hetzner,
             ProviderAllowlist {
@@ -280,6 +302,84 @@ pub struct KeyReleaseLease {
     pub revoked: bool,
 }
 
+/// Reproducible Nix image provenance required for provisioned cloud compute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
+    pub flake_ref: String,
+    pub drv_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toplevel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvm_measurement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_nix_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_on_tier: Option<String>,
+}
+
+impl ImageProvenance {
+    /// Validate that this provenance references a reproducible Nix derivation and concrete output.
+    pub fn validate(&self) -> Result<(), CloudError> {
+        let flake = self.flake_ref.trim();
+        if flake.is_empty() {
+            return Err(CloudError::InvalidRequest(
+                "image_provenance.flake_ref cannot be empty".to_string(),
+            ));
+        }
+        let drv = self.drv_path.trim();
+        if !drv.starts_with("/nix/store/") || !drv.ends_with(".drv") {
+            return Err(CloudError::InvalidRequest(format!(
+                "image_provenance.drv_path '{drv}' must be a /nix/store/*.drv path"
+            )));
+        }
+        let has_toplevel = self
+            .toplevel_path
+            .as_deref()
+            .is_some_and(|p| p.trim().starts_with("/nix/store/"));
+        let has_digest = self
+            .image_digest
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty());
+        if !has_toplevel && !has_digest {
+            return Err(CloudError::InvalidRequest(
+                "image_provenance must specify a /nix/store toplevel_path or image_digest"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Pre-built golden reproducible cloud image registered in `CloudRegistry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldenImageSpec {
+    pub image_id: String,
+    pub provider: CloudProviderKind,
+    pub arch: String,
+    pub description: String,
+    pub provider_image_uri: String,
+    pub provenance: ImageProvenance,
+}
+
+/// Per-session ephemeral Nebula overlay metadata isolating spawned compute from sibling sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralNebulaOverlay {
+    pub overlay_id: String,
+    pub ca_fingerprint: String,
+    pub cidr: String,
+    pub spawner_ip: String,
+    pub instance_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_endpoint: Option<String>,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 /// Provisioning specification validated before creating a pending cloud instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudProvisionSpec {
@@ -293,6 +393,12 @@ pub struct CloudProvisionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
     pub estimated_cost_units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_provenance: Option<ImageProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawner_ssh_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_description: Option<String>,
 }
 
 /// Tracked ephemeral cloud instance record persisted in the control-plane snapshot.
@@ -316,6 +422,18 @@ pub struct CloudInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_release_lease: Option<KeyReleaseLease>,
     pub estimated_cost_units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_provenance: Option<ImageProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawner_ssh_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nebula_overlay: Option<EphemeralNebulaOverlay>,
 }
 
 /// Errors produced by cloud provisioning, attestation verification, and teardown.
@@ -360,6 +478,8 @@ pub struct CloudRegistry {
     pub next_sequence: u64,
     #[serde(default)]
     pub instances: BTreeMap<String, CloudInstance>,
+    #[serde(default)]
+    pub image_catalog: BTreeMap<String, GoldenImageSpec>,
 }
 
 impl Default for CloudRegistry {
@@ -368,6 +488,7 @@ impl Default for CloudRegistry {
             policy: ProvisioningPolicy::default(),
             next_sequence: 1,
             instances: BTreeMap::new(),
+            image_catalog: BTreeMap::new(),
         }
     }
 }
@@ -380,7 +501,26 @@ impl CloudRegistry {
             policy,
             next_sequence: 1,
             instances: BTreeMap::new(),
+            image_catalog: BTreeMap::new(),
         }
+    }
+
+    /// Register or replace a pre-built golden reproducible cloud image in the catalog.
+    pub fn register_golden_image(&mut self, spec: GoldenImageSpec) -> Result<(), CloudError> {
+        if spec.image_id.trim().is_empty() || spec.provider_image_uri.trim().is_empty() {
+            return Err(CloudError::InvalidRequest(
+                "golden image_id and provider_image_uri cannot be empty".to_string(),
+            ));
+        }
+        spec.provenance.validate()?;
+        self.image_catalog.insert(spec.image_id.clone(), spec);
+        Ok(())
+    }
+
+    /// Return all registered golden reproducible cloud images.
+    #[must_use]
+    pub fn list_golden_images(&self) -> Vec<GoldenImageSpec> {
+        self.image_catalog.values().cloned().collect()
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -443,6 +583,18 @@ impl CloudRegistry {
             });
         }
 
+        if let Some(ref prov) = spec.image_provenance {
+            prov.validate()?;
+        }
+        if let Some(ref pubkey) = spec.spawner_ssh_pubkey {
+            let trimmed = pubkey.trim();
+            if !trimmed.starts_with("ssh-ed25519 ") {
+                return Err(CloudError::InvalidRequest(
+                    "spawner_ssh_pubkey must be an OpenSSH ssh-ed25519 public key".to_string(),
+                ));
+            }
+        }
+
         Ok(ttl_ms)
     }
 
@@ -500,9 +652,39 @@ impl CloudRegistry {
             attestation: initial_attestation,
             key_release_lease: None,
             estimated_cost_units: spec.estimated_cost_units,
+            image_provenance: spec.image_provenance.clone(),
+            spawner_ssh_pubkey: spec.spawner_ssh_pubkey.clone(),
+            machine_description: spec.machine_description.clone(),
+            provider_instance_id: None,
+            public_ip: None,
+            nebula_overlay: None,
         };
         self.instances.insert(instance_id, instance.clone());
         Ok(instance)
+    }
+
+    /// Record runtime metadata (provider ID, public IP, and session-private Nebula overlay) on an instance.
+    pub fn attach_runtime(
+        &mut self,
+        instance_id: &str,
+        provider_instance_id: Option<String>,
+        public_ip: Option<String>,
+        nebula_overlay: Option<EphemeralNebulaOverlay>,
+    ) -> Result<CloudInstance, CloudError> {
+        let inst = self
+            .instances
+            .get_mut(instance_id)
+            .ok_or_else(|| CloudError::InstanceNotFound(instance_id.to_string()))?;
+        if let Some(pid) = provider_instance_id {
+            inst.provider_instance_id = Some(pid);
+        }
+        if let Some(ip) = public_ip {
+            inst.public_ip = Some(ip);
+        }
+        if let Some(overlay) = nebula_overlay {
+            inst.nebula_overlay = Some(overlay);
+        }
+        Ok(inst.clone())
     }
 
     /// Advance a `PendingApproval` instance to `AwaitingAttestation` after human approval.
@@ -691,7 +873,7 @@ impl CloudRegistry {
         Ok(())
     }
 
-    /// Terminate a cloud instance and immediately revoke any active key release lease.
+    /// Terminate a cloud instance and immediately revoke any active key release lease and overlay.
     pub fn teardown(&mut self, instance_id: &str) -> Result<CloudInstance, CloudError> {
         let inst = self
             .instances
@@ -701,7 +883,22 @@ impl CloudRegistry {
         if let Some(ref mut lease) = inst.key_release_lease {
             lease.revoked = true;
         }
+        if let Some(ref mut overlay) = inst.nebula_overlay {
+            overlay.revoked = true;
+        }
         Ok(inst.clone())
+    }
+
+    /// Return all non-terminated instances whose TTL has elapsed at `now_ms`.
+    #[must_use]
+    pub fn expired_active_instances(&self, now_ms: u64) -> Vec<CloudInstance> {
+        self.instances
+            .values()
+            .filter(|inst| {
+                inst.status != CloudInstanceStatus::Terminated && now_ms >= inst.expires_at_ms
+            })
+            .cloned()
+            .collect()
     }
 
     /// Return a single cloud instance by ID.
@@ -777,6 +974,9 @@ mod tests {
             confidentiality: ConfidentialityLevel::Confidential,
             ttl_ms: Some(30 * 60 * 1000),
             estimated_cost_units: 250,
+            image_provenance: None,
+            spawner_ssh_pubkey: None,
+            machine_description: None,
         }
     }
 
@@ -945,6 +1145,9 @@ mod tests {
             confidentiality: ConfidentialityLevel::Filtered,
             ttl_ms: None,
             estimated_cost_units: 80,
+            image_provenance: None,
+            spawner_ssh_pubkey: None,
+            machine_description: None,
         };
         let pending = reg
             .create_pending(&spec, "apr-000002", 20_000)
@@ -989,5 +1192,86 @@ mod tests {
             .expect("terminated pending");
         assert_eq!(terminated.instance_id, pending.instance_id);
         assert_eq!(terminated.status, CloudInstanceStatus::Terminated);
+    }
+
+    #[test]
+    fn gce_confidential_validates_image_provenance_and_ed25519_pubkey() {
+        let mut reg = CloudRegistry::default();
+        let mut spec = CloudProvisionSpec {
+            provider: CloudProviderKind::Gce,
+            region: "us-east4".to_string(),
+            instance_type: "c3d-standard-8".to_string(),
+            session_id: SessionId::new("sess-neocache"),
+            host_id: None,
+            confidentiality: ConfidentialityLevel::Confidential,
+            ttl_ms: Some(30 * 60 * 1000),
+            estimated_cost_units: 400,
+            image_provenance: Some(ImageProvenance {
+                image_id: Some("gce-cvm-builder-v1".to_string()),
+                flake_ref: "github:johnrichardrinehart/nix-config/main#gce-cvm-builder".to_string(),
+                drv_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gce-cvm.drv".to_string(),
+                toplevel_path: Some(
+                    "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-gce".to_string(),
+                ),
+                image_digest: Some("sha256:deadbeef".to_string()),
+                cvm_measurement: Some(sev_measurement()),
+                custom_nix_expr: None,
+                built_on_tier: Some("mycelium".to_string()),
+            }),
+            spawner_ssh_pubkey: Some(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey uz801-0".to_string(),
+            ),
+            machine_description: Some("8 vCPU AMD SEV-SNP NixOS builder for neocache".to_string()),
+        };
+
+        assert_eq!(
+            reg.validate_provision(&spec).expect("valid gce spec"),
+            30 * 60 * 1000
+        );
+
+        // Non-drv path must be rejected.
+        spec.image_provenance.as_mut().unwrap().drv_path = "/tmp/not-a-drv".to_string();
+        assert!(matches!(
+            reg.validate_provision(&spec),
+            Err(CloudError::InvalidRequest(_))
+        ));
+
+        // Restore valid drv and check non-ed25519 SSH pubkey rejection.
+        spec.image_provenance.as_mut().unwrap().drv_path =
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gce-cvm.drv".to_string();
+        spec.spawner_ssh_pubkey = Some("ssh-rsa AAAAB3NzaC1yc2EAAA test".to_string());
+        assert!(matches!(
+            reg.validate_provision(&spec),
+            Err(CloudError::InvalidRequest(_))
+        ));
+
+        // Restore valid key, create pending, attach overlay, and verify teardown revokes overlay.
+        spec.spawner_ssh_pubkey =
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey uz801-0".to_string());
+        let inst = reg
+            .create_pending(&spec, "apr-000010", 50_000)
+            .expect("create pending gce");
+        let with_runtime = reg
+            .attach_runtime(
+                &inst.instance_id,
+                Some("gce-op-123".to_string()),
+                Some("34.86.10.20".to_string()),
+                Some(EphemeralNebulaOverlay {
+                    overlay_id: "neb-000001".to_string(),
+                    ca_fingerprint: "sha256:abcd".to_string(),
+                    cidr: "10.199.1.0/24".to_string(),
+                    spawner_ip: "10.199.1.1".to_string(),
+                    instance_ip: "10.199.1.2".to_string(),
+                    lighthouse_endpoint: Some("34.86.10.20:4242".to_string()),
+                    expires_at_ms: 50_000 + 30 * 60 * 1000,
+                    revoked: false,
+                }),
+            )
+            .expect("attach runtime");
+        assert_eq!(with_runtime.public_ip.as_deref(), Some("34.86.10.20"));
+        assert!(!with_runtime.nebula_overlay.as_ref().unwrap().revoked);
+
+        let torn = reg.teardown(&inst.instance_id).expect("teardown gce");
+        assert!(torn.nebula_overlay.as_ref().unwrap().revoked);
     }
 }

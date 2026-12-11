@@ -1,4 +1,5 @@
 mod mcp;
+mod netns;
 mod pty;
 mod repo_shim;
 mod stream;
