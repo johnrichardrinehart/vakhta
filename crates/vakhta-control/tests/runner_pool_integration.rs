@@ -80,9 +80,15 @@ async fn hostless_session_claimed_by_runner_and_persists_checkpoint() {
         .as_str()
         .expect("generated session_id")
         .to_string();
+    let parts: Vec<&str> = session_id.split('-').collect();
     assert!(
-        session_id.starts_with("sess-"),
-        "expected generated sess-* id, got {session_id}"
+        parts.len() == 4
+            && parts[..3]
+                .iter()
+                .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
+            && !parts[3].is_empty()
+            && parts[3].chars().all(|c| c.is_ascii_digit()),
+        "expected generated noun-adj-noun-number id, got {session_id}"
     );
     assert_eq!(created["session"]["host_id"], HostId::UNASSIGNED);
     assert_eq!(created["session"]["status"], "pending");
