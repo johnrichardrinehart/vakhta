@@ -149,6 +149,10 @@ pub struct ControlPlaneOptions {
     pub nebula_ca: Option<EphemeralNebulaCa>,
     /// Optional OpenBao SSH CA public key injected into cloud-init `TrustedUserCAKeys`.
     pub openbao_ssh_ca_pubkey: Option<String>,
+    /// Host ID patterns authorized for automatic runner mTLS certificate renewal (e.g. `uz801-*`).
+    pub auto_renew_hosts: Vec<String>,
+    /// Maximum/default TTL in seconds for auto-renewed runner mTLS certificates (default 30d = 720h).
+    pub runner_cert_ttl_secs: Option<u64>,
 }
 
 impl fmt::Debug for ControlPlaneOptions {
@@ -210,6 +214,8 @@ pub struct ControlPlane {
     tailscale_broker: Option<TailscaleBroker>,
     nebula_ca: EphemeralNebulaCa,
     openbao_ssh_ca_pubkey: Option<String>,
+    auto_renew_hosts: Vec<String>,
+    runner_cert_ttl_secs: u64,
 }
 
 impl ControlPlane {
@@ -325,7 +331,25 @@ impl ControlPlane {
             tailscale_broker: options.tailscale_broker,
             nebula_ca: options.nebula_ca.unwrap_or_default(),
             openbao_ssh_ca_pubkey: options.openbao_ssh_ca_pubkey,
+            auto_renew_hosts: options
+                .auto_renew_hosts
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            runner_cert_ttl_secs: options
+                .runner_cert_ttl_secs
+                .unwrap_or(DEFAULT_RUNNER_CERT_TTL_SECS)
+                .clamp(MIN_RUNNER_CERT_TTL_SECS, MAX_RUNNER_CERT_TTL_SECS),
         }))
+    }
+
+    /// Return true when `host_id` matches any configured auto-renewal host pattern.
+    #[must_use]
+    pub fn is_auto_renew_host(&self, host_id: &str) -> bool {
+        self.auto_renew_hosts
+            .iter()
+            .any(|pattern| host_matches_auto_renew_pattern(pattern, host_id))
     }
 
     /// Hydrate dynamic authorization state (principals, bundles, grants, Cedar policies, and
@@ -1232,6 +1256,11 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/runners/register", post(register_runner))
         .route("/v1/runners/heartbeat", post(runner_heartbeat))
         .route("/v1/runners/poll", post(poll_runner))
+        .route("/v1/runners/renew-cert", post(renew_runner_cert))
+        .route(
+            "/v1/runners/auto-renew-policy",
+            get(get_runner_auto_renew_policy),
+        )
         .route(
             "/v1/runners/pty-result/{op_id}",
             post(complete_runner_pty_op),
@@ -6568,6 +6597,7 @@ async fn list_runners(
     if !visible.is_empty() {
         let guard = cp.inner.read().expect("control plane lock poisoned");
         for runner in &mut visible {
+            runner.auto_renew_cert = cp.is_auto_renew_host(runner.host_id.as_str());
             for session in guard.sessions.values() {
                 if session.status == SessionStatus::Active
                     && !session.halted_by_revocation
@@ -6579,6 +6609,212 @@ async fn list_runners(
         }
     }
     Ok(Json(visible))
+}
+
+const MIN_RUNNER_CERT_TTL_SECS: u64 = 300;
+const DEFAULT_RUNNER_CERT_TTL_SECS: u64 = 720 * 3600;
+const MAX_RUNNER_CERT_TTL_SECS: u64 = 720 * 3600;
+
+/// Match a runner `host_id` against a configured pattern supporting `*` wildcards (for example `uz801-*`).
+#[must_use]
+pub fn host_matches_auto_renew_pattern(pattern: &str, host_id: &str) -> bool {
+    let pattern = pattern.trim();
+    let host_id = host_id.trim();
+    if pattern.is_empty() || host_id.is_empty() {
+        return false;
+    }
+    if !pattern.contains('*') {
+        return pattern == host_id;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = host_id;
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            let Some(after) = rest.strip_prefix(first) else {
+                return false;
+            };
+            rest = after;
+        }
+    }
+    if let Some(last) = parts.last() {
+        if !last.is_empty() {
+            let Some(before) = rest.strip_suffix(last) else {
+                return false;
+            };
+            rest = before;
+        }
+    }
+    if parts.len() <= 2 {
+        // Require at least one character for trailing/leading wildcard in non-bare patterns like `uz801-*`
+        // so `uz801-*` matches `uz801-0` without matching bare `uz801-`.
+        return pattern == "*" || !rest.is_empty();
+    }
+    for middle in &parts[1..parts.len() - 1] {
+        if middle.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(middle) else {
+            return false;
+        };
+        rest = &rest[pos + middle.len()..];
+    }
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RenewRunnerCertReq {
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    ip_sans: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RenewRunnerCertResp {
+    host_id: String,
+    spiffe_id: String,
+    cert_pem: String,
+    key_pem: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    ca_pem: String,
+    ttl_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_after_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerAutoRenewPolicyResp {
+    auto_renew_hosts: Vec<String>,
+    runner_cert_ttl_secs: u64,
+}
+
+async fn get_runner_auto_renew_policy(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<RunnerAutoRenewPolicyResp>, ApiError> {
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::RunnerView,
+        AuthzResource::Runner {
+            host_id: "*".to_string(),
+            owner_spiffe_id: String::new(),
+            tenancy: "fleet".to_string(),
+            isolation_tier: "host_process".to_string(),
+            allow_collaborators: false,
+        },
+    )?;
+    Ok(Json(RunnerAutoRenewPolicyResp {
+        auto_renew_hosts: cp.auto_renew_hosts.clone(),
+        runner_cert_ttl_secs: cp.runner_cert_ttl_secs,
+    }))
+}
+
+async fn renew_runner_cert(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    payload: Option<Json<RenewRunnerCertReq>>,
+) -> Result<Json<RenewRunnerCertResp>, ApiError> {
+    let req = payload.map(|Json(v)| v).unwrap_or_default();
+    let principal = cp.caller_principal(peer.as_deref(), &headers)?;
+    cp.authorize(
+        &principal,
+        VakhtaAction::RunnerRegister,
+        AuthzResource::Global,
+    )?;
+
+    let identity = SpiffeIdentity::parse(&principal.spiffe_id).map_err(|err| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("runner cert renewal requires a valid SPIFFE workload identity: {err}"),
+        )
+    })?;
+    let (cert_host_id, cert_session_id) = match &identity.principal {
+        SpiffePrincipal::Session {
+            host_id,
+            session_id,
+        } => (host_id.as_str(), session_id.as_str()),
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "runner cert renewal requires a host runner SPIFFE identity",
+            ));
+        }
+    };
+    if cert_session_id != cert_host_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "only the host runner daemon identity (spiffe://.../host/{cert_host_id}/session/{cert_host_id}) can auto-renew its certificate"
+            ),
+        ));
+    }
+    if let Some(requested_host) = req
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if requested_host != cert_host_id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "caller SPIFFE host '{cert_host_id}' cannot renew certificate for '{requested_host}'"
+                ),
+            ));
+        }
+    }
+    if !cp.is_auto_renew_host(cert_host_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("host '{cert_host_id}' is not configured for automatic certificate renewal"),
+        ));
+    }
+
+    let Some(ref openbao) = cp.openbao else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao PKI is not configured on vakhtad",
+        ));
+    };
+    let Some(ref token) = cp.openbao_ephemeral_token else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OpenBao token is not configured on vakhtad",
+        ));
+    };
+
+    let ttl_secs = req
+        .ttl_secs
+        .unwrap_or(cp.runner_cert_ttl_secs)
+        .clamp(MIN_RUNNER_CERT_TTL_SECS, cp.runner_cert_ttl_secs);
+    let spiffe_uri = identity.to_uri();
+    let issued = openbao
+        .issue_workload_client_cert(token, &spiffe_uri, ttl_secs, req.ip_sans.as_deref())
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("OpenBao PKI renewal failed for '{cert_host_id}': {err}"),
+            )
+        })?;
+    let not_after_ms = issued.expiration_secs.map(|s| s.saturating_mul(1_000));
+    eprintln!(
+        "vakhtad auto-renewed runner mTLS cert host_id={cert_host_id} spiffe_id={spiffe_uri} ttl_secs={ttl_secs}"
+    );
+    Ok(Json(RenewRunnerCertResp {
+        host_id: cert_host_id.to_string(),
+        spiffe_id: spiffe_uri,
+        cert_pem: issued.cert_chain_pem,
+        key_pem: issued.key_pem,
+        ca_pem: issued.ca_pem,
+        ttl_secs,
+        not_after_ms,
+    }))
 }
 
 async fn poll_runner(

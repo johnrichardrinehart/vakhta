@@ -2899,14 +2899,17 @@ dependencies = [
  "clap",
  "http",
  "libc",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "vakhta-client",
  "vakhta-core",
+ "x509-parser",
 ]
 
 [[package]]

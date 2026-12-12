@@ -292,6 +292,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(raw_hosts) = non_empty_env("VAKHTA_AUTO_RENEW_HOSTS") {
+        options.auto_renew_hosts = raw_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some(raw_ttl) = non_empty_env("VAKHTA_RUNNER_CERT_TTL_SECS") {
+        if let Ok(secs) = raw_ttl.parse::<u64>() {
+            options.runner_cert_ttl_secs = Some(secs);
+        }
+    }
+    if !options.auto_renew_hosts.is_empty() {
+        eprintln!(
+            "vakhtad runner cert auto-renewal enabled for patterns: {:?}",
+            options.auto_renew_hosts
+        );
+    }
+
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
     cp.load_authz_from_pg().await?;
     {

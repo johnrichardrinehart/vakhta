@@ -7,7 +7,10 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use vakhta_control::{ControlPlane, RecordingNotifier, build_router};
+use vakhta_control::{
+    ControlPlane, ControlPlaneOptions, OpenBaoClient, OpenBaoConfig, RecordingNotifier,
+    build_router, host_matches_auto_renew_pattern,
+};
 use vakhta_core::session::HostId;
 use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
 use vakhta_storage::snapshot::JsonFileSnapshotStore;
@@ -1466,4 +1469,186 @@ async fn driver_acquire_assigns_alive_pinned_host_and_checkpoint_survives_runner
     .await;
     assert_eq!(st, StatusCode::OK, "acquire2 failed: {acq2}");
     assert_eq!(acq2["session"]["host_id"], "uz801-0");
+}
+
+async fn send_json_as(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    spiffe_id: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-spiffe-id", spiffe_id);
+    let req_body = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&val).expect("serialize request"))
+    } else {
+        Body::empty()
+    };
+    let response = router
+        .clone()
+        .oneshot(builder.body(req_body).expect("build request"))
+        .await
+        .expect("oneshot request");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+#[tokio::test]
+async fn runner_cert_auto_renewal_policy_and_issuance() {
+    assert!(host_matches_auto_renew_pattern("uz801-*", "uz801-0"));
+    assert!(host_matches_auto_renew_pattern("uz801-*", "uz801-12"));
+    assert!(!host_matches_auto_renew_pattern("uz801-*", "uz801-"));
+    assert!(!host_matches_auto_renew_pattern("uz801-*", "uz801"));
+    assert!(!host_matches_auto_renew_pattern("uz801-*", "framie"));
+    assert!(host_matches_auto_renew_pattern("framie", "framie"));
+    assert!(!host_matches_auto_renew_pattern("framie", "framie-2"));
+
+    // Spin up a local mock OpenBao PKI endpoint.
+    let mock_bao = axum::Router::new().route(
+        "/v1/pki/issue/vakhta-workload",
+        axum::routing::post(|| async {
+            axum::Json(json!({
+                "data": {
+                    "certificate": "-----BEGIN CERTIFICATE-----\nMOCKLEAF\n-----END CERTIFICATE-----",
+                    "issuing_ca": "-----BEGIN CERTIFICATE-----\nMOCKCA\n-----END CERTIFICATE-----",
+                    "private_key": "-----BEGIN EC PRIVATE KEY-----\nMOCKKEY\n-----END EC PRIVATE KEY-----",
+                    "expiration": 1_800_000_000u64
+                }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openbao");
+    let addr = listener.local_addr().expect("mock addr");
+    let bao_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_bao).await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snapshot_store = Arc::new(JsonFileSnapshotStore::new(dir.path().join("state.json")));
+    let cas = Arc::new(MultiBackendCas::new(
+        vec![Arc::new(MemoryObjectStore::new("mem")) as Arc<dyn ObjectStore>],
+        1,
+    ));
+    let notifier = Arc::new(RecordingNotifier::new());
+    let options = ControlPlaneOptions {
+        openbao: Some(
+            OpenBaoClient::new(OpenBaoConfig::new(format!("http://{addr}")))
+                .expect("openbao client"),
+        ),
+        openbao_ephemeral_token: Some("mock-token".to_string()),
+        auto_renew_hosts: vec!["uz801-*".to_string()],
+        runner_cert_ttl_secs: Some(720 * 3600),
+        ..ControlPlaneOptions::default()
+    };
+    let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)
+        .expect("open control plane");
+    let router = build_router(cp);
+
+    // Policy endpoint advertises configured hosts and TTL.
+    let (st, policy) = send_json(&router, Method::GET, "/v1/runners/auto-renew-policy", None).await;
+    assert_eq!(st, StatusCode::OK, "policy failed: {policy}");
+    assert_eq!(policy["auto_renew_hosts"], json!(["uz801-*"]));
+    assert_eq!(policy["runner_cert_ttl_secs"], json!(720 * 3600));
+
+    // Register both uz801-0 (matches) and framie (does not match).
+    for host in ["uz801-0", "framie"] {
+        let (st, body) = send_json(
+            &router,
+            Method::POST,
+            "/v1/runners/register",
+            Some(json!({
+                "host_id": host,
+                "capabilities": ["pty", "steer"],
+                "lease_ttl_ms": 15_000,
+                "max_concurrency": 4
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "register {host} failed: {body}");
+    }
+    let (st, runners) = send_json(&router, Method::GET, "/v1/runners", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = runners.as_array().expect("runners array");
+    let uz = list
+        .iter()
+        .find(|r| r["host_id"] == "uz801-0")
+        .expect("uz801-0");
+    let fr = list
+        .iter()
+        .find(|r| r["host_id"] == "framie")
+        .expect("framie");
+    assert_eq!(uz["auto_renew_cert"], json!(true));
+    assert_eq!(fr["auto_renew_cert"], json!(false));
+
+    // Non-matching host framie is rejected (403).
+    let (st, _) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/runners/renew-cert",
+        "spiffe://vakhta.internal/host/framie/session/framie",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Non-daemon session cert on uz801-0 is rejected (403).
+    let (st, _) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/runners/renew-cert",
+        "spiffe://vakhta.internal/host/uz801-0/session/some-agent-session",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Spoofed host_id in request body is rejected (403).
+    let (st, _) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/runners/renew-cert",
+        "spiffe://vakhta.internal/host/uz801-0/session/uz801-0",
+        Some(json!({ "host_id": "uz801-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Matching host runner daemon identity succeeds and receives fresh cert bundle.
+    let (st, renewed) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/runners/renew-cert",
+        "spiffe://vakhta.internal/host/uz801-0/session/uz801-0",
+        Some(json!({ "host_id": "uz801-0" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "renew failed: {renewed}");
+    assert_eq!(renewed["host_id"], "uz801-0");
+    assert_eq!(
+        renewed["spiffe_id"],
+        "spiffe://vakhta.internal/host/uz801-0/session/uz801-0"
+    );
+    assert!(renewed["cert_pem"].as_str().unwrap().contains("MOCKLEAF"));
+    assert!(renewed["key_pem"].as_str().unwrap().contains("MOCKKEY"));
+    assert_eq!(renewed["not_after_ms"], json!(1_800_000_000_000u64));
+
+    bao_task.abort();
 }

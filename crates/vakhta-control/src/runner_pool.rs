@@ -58,6 +58,8 @@ pub struct RunnerView {
     pub allow_collaborators: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_kind: Option<String>,
+    #[serde(default)]
+    pub auto_renew_cert: bool,
 }
 
 /// Pending steering prompt waiting for consumption by an owning or claiming runner.
@@ -379,6 +381,7 @@ impl RunnerPool {
                 isolation_tier: runner.isolation_tier.clone(),
                 allow_collaborators: runner.allow_collaborators,
                 attestation_kind: runner.attestation_kind.clone(),
+                auto_renew_cert: false,
             })
             .collect()
     }

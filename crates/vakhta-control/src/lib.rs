@@ -22,6 +22,7 @@ pub mod tailscale;
 
 pub use api::{
     ControlPlane, ControlPlaneOptions, DeepSearchHit, EscalateApprovalResp, build_router,
+    host_matches_auto_renew_pattern,
 };
 pub use authz::{
     Authorizer, AuthzDecision, AuthzError, AuthzPolicyState, AuthzPrincipal, AuthzRequest,

@@ -1,3 +1,4 @@
+mod cert_renew;
 mod mcp;
 mod netns;
 mod pty;
@@ -134,6 +135,26 @@ struct RunnerCli {
     /// Optional external stdio MCP server to aggregate on this runner (`NAME=COMMAND`).
     #[arg(long = "mcp-server", value_name = "NAME=COMMAND")]
     mcp_servers: Vec<String>,
+
+    /// Enable periodic automatic mTLS client certificate renewal via `POST /v1/runners/renew-cert`.
+    #[arg(long, env = "VAKHTA_AUTO_RENEW_CERT")]
+    auto_renew_cert: bool,
+
+    /// Renew certificate when remaining lifetime falls below this many seconds (0 = 1/3 of cert TTL).
+    #[arg(long, env = "VAKHTA_CERT_RENEW_BEFORE_SECS")]
+    renew_before_secs: Option<u64>,
+
+    /// Interval in seconds between certificate expiry checks when `--auto-renew-cert` is enabled.
+    #[arg(long, env = "VAKHTA_CERT_CHECK_INTERVAL_SECS", default_value_t = 3_600)]
+    cert_check_interval_secs: u64,
+
+    /// Optional mount point (for example `/state`) temporarily remounted rw/ro during atomic cert persistence.
+    #[arg(long, env = "VAKHTA_CERT_REMOUNT_DIR")]
+    cert_remount_dir: Option<PathBuf>,
+
+    /// Renew the runner mTLS certificate immediately via `POST /v1/runners/renew-cert`, persist atomically, and exit.
+    #[arg(long)]
+    renew_cert_now: bool,
 }
 
 #[derive(Clone)]
@@ -1111,6 +1132,8 @@ async fn handle_steer(
 }
 
 async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
+    let tls_cert_path = args.tls_cert.clone();
+    let tls_key_path = args.tls_key.clone();
     let client = VakhtaClient::connect(&ClientConnectionConfig {
         server: args.server,
         tls_ca: args.tls_ca,
@@ -1120,6 +1143,29 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
     let auth_headers = build_auth_headers(args.spiffe_id.as_deref(), args.step_up_token.as_deref());
 
     let host_id = resolve_host_id(args.host_id);
+
+    if args.renew_cert_now {
+        let cert_path = tls_cert_path.as_deref().ok_or_else(|| {
+            CliError::InvalidArg("--renew-cert-now requires --tls-cert".to_string())
+        })?;
+        let key_path = tls_key_path.as_deref().ok_or_else(|| {
+            CliError::InvalidArg("--renew-cert-now requires --tls-key".to_string())
+        })?;
+        let renewed = cert_renew::renew_runner_cert_once(
+            &client,
+            &auth_headers,
+            &host_id,
+            cert_path,
+            key_path,
+            args.cert_remount_dir.as_deref(),
+        )
+        .await?;
+        eprintln!(
+            "vakhta-runner: renewed mTLS cert host_id={} spiffe_id={} ttl_secs={} not_after={}",
+            renewed.host_id, renewed.spiffe_id, renewed.ttl_secs, renewed.not_after_secs
+        );
+        return Ok(());
+    }
     let capabilities = detect_capabilities(&args.agent_cmd);
     let lease_ttl_secs = args.lease_ttl_secs.max(3);
     let max_concurrency = args.max_concurrency.max(1);
@@ -1229,6 +1275,82 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
         }
     });
 
+    let (reload_tx, mut reload_rx) = tokio::sync::oneshot::channel::<()>();
+    let cert_renew_task = if args.auto_renew_cert {
+        match (tls_cert_path.clone(), tls_key_path.clone()) {
+            (Some(cert_path), Some(key_path)) => {
+                let renew_client = client.clone();
+                let renew_headers = auth_headers.clone();
+                let renew_host_id = cfg.host_id.clone();
+                let renew_before = args.renew_before_secs;
+                let check_interval = Duration::from_secs(args.cert_check_interval_secs.max(60));
+                let remount_dir = args.cert_remount_dir.clone();
+                let renew_active = Arc::clone(&active_sessions);
+                let mut reload_tx = Some(reload_tx);
+                Some(tokio::spawn(async move {
+                    loop {
+                        let needs_renewal = match cert_renew::read_cert_validity(&cert_path) {
+                            Ok(validity) => cert_renew::should_renew_cert(
+                                validity,
+                                cert_renew::now_unix_secs(),
+                                renew_before,
+                            ),
+                            Err(err) => {
+                                eprintln!("vakhta-runner: cert expiry check failed: {err}");
+                                false
+                            }
+                        };
+                        if needs_renewal {
+                            match cert_renew::renew_runner_cert_once(
+                                &renew_client,
+                                &renew_headers,
+                                &renew_host_id,
+                                &cert_path,
+                                &key_path,
+                                remount_dir.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(renewed) => {
+                                    eprintln!(
+                                        "vakhta-runner: auto-renewed mTLS cert host_id={} ttl_secs={} not_after={}; waiting for active turns to drain before reload",
+                                        renewed.host_id, renewed.ttl_secs, renewed.not_after_secs
+                                    );
+                                    for _ in 0..60 {
+                                        let busy = renew_active
+                                            .lock()
+                                            .map(|g| !g.is_empty())
+                                            .unwrap_or(false);
+                                        if !busy {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_secs(1)).await;
+                                    }
+                                    if let Some(tx) = reload_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    break;
+                                }
+                                Err(err) => {
+                                    eprintln!("vakhta-runner: auto cert renewal failed: {err}");
+                                }
+                            }
+                        }
+                        tokio::time::sleep(check_interval).await;
+                    }
+                }))
+            }
+            _ => {
+                eprintln!(
+                    "vakhta-runner: --auto-renew-cert enabled but --tls-cert/--tls-key missing; skipping renewal loop"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let steer_semaphore = Arc::new(Semaphore::new(cfg.max_concurrency));
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -1247,6 +1369,10 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
 
         let poll_resp = tokio::select! {
             res = poll_future => res,
+            Ok(()) = &mut reload_rx => {
+                eprintln!("vakhta-runner: exiting cleanly to reload renewed mTLS certificate");
+                break Ok(());
+            }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("vakhta-runner: received SIGINT, shutting down");
                 break Ok(());
@@ -1345,6 +1471,9 @@ async fn run_runner(args: RunnerCli) -> Result<(), CliError> {
 
     heartbeat_task.abort();
     reaper_task.abort();
+    if let Some(task) = cert_renew_task {
+        task.abort();
+    }
     worker_pool.shutdown_all().await;
     loop_result
 }

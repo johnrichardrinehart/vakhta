@@ -103,6 +103,15 @@ pub struct OpenBaoAuthLease {
     pub policies: Vec<String>,
 }
 
+/// Fresh workload client certificate bundle issued by OpenBao PKI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedClientCert {
+    pub cert_chain_pem: String,
+    pub key_pem: String,
+    pub ca_pem: String,
+    pub expiration_secs: Option<u64>,
+}
+
 /// Request to sign a hardware-backed PKCS#10 CSR into a short-lived X.509 certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignCsrRequest {
@@ -361,15 +370,14 @@ impl OpenBaoClient {
         })
     }
 
-    /// Issue a fresh ephemeral client certificate + private key pair from `/v1/{pki_mount}/issue/{pki_role}`.
-    ///
-    /// Used for short-lived approved tabnet sandbox shells (`spiffe://.../guest/tab-<id>`).
-    pub async fn issue_ephemeral_client_cert(
+    /// Issue a fresh workload client certificate + private key pair from `/v1/{pki_mount}/issue/{pki_role}`.
+    pub async fn issue_workload_client_cert(
         &self,
         token: &str,
         spiffe_id: &str,
         ttl_secs: u64,
-    ) -> Result<(String, String), OpenBaoError> {
+        ip_sans: Option<&str>,
+    ) -> Result<IssuedClientCert, OpenBaoError> {
         if token.trim().is_empty() {
             return Err(OpenBaoError::AuthRequired);
         }
@@ -380,16 +388,19 @@ impl OpenBaoClient {
             self.config.pki_mount.trim_matches('/'),
             self.config.pki_role.trim_matches('/')
         );
+        let mut payload = json!({
+            "common_name": identity.common_name(),
+            "uri_sans": identity.to_uri(),
+            "ttl": format!("{ttl_secs}s"),
+        });
+        if let Some(ips) = ip_sans.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["ip_sans"] = Value::String(ips.to_string());
+        }
         let resp = self
             .http
             .post(&url)
             .header("X-Vault-Token", token)
-            .json(&json!({
-                "common_name": identity.common_name(),
-                "uri_sans": identity.to_uri(),
-                "ip_sans": "127.0.0.1",
-                "ttl": format!("{ttl_secs}s"),
-            }))
+            .json(&payload)
             .send()
             .await
             .map_err(|err| OpenBaoError::Http(err.to_string()))?;
@@ -414,12 +425,38 @@ impl OpenBaoClient {
         let key = data["private_key"]
             .as_str()
             .ok_or_else(|| OpenBaoError::InvalidCertificate("missing data.private_key".into()))?;
+        let expiration_secs = data["expiration"].as_u64();
         let full_chain = if ca.is_empty() {
             format!("{cert}\n")
         } else {
             format!("{cert}\n{ca}\n")
         };
-        Ok((full_chain, format!("{key}\n")))
+        let ca_pem = if ca.is_empty() {
+            String::new()
+        } else {
+            format!("{ca}\n")
+        };
+        Ok(IssuedClientCert {
+            cert_chain_pem: full_chain,
+            key_pem: format!("{key}\n"),
+            ca_pem,
+            expiration_secs,
+        })
+    }
+
+    /// Issue a fresh ephemeral client certificate + private key pair from `/v1/{pki_mount}/issue/{pki_role}`.
+    ///
+    /// Used for short-lived approved tabnet sandbox shells (`spiffe://.../guest/tab-<id>`).
+    pub async fn issue_ephemeral_client_cert(
+        &self,
+        token: &str,
+        spiffe_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, String), OpenBaoError> {
+        let issued = self
+            .issue_workload_client_cert(token, spiffe_id, ttl_secs, Some("127.0.0.1"))
+            .await?;
+        Ok((issued.cert_chain_pem, issued.key_pem))
     }
 
     /// Sign an OpenSSH public key via `/v1/{ssh_mount}/sign/{ssh_role}` with short-lived TTL bounds.
