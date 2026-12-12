@@ -496,7 +496,12 @@ pub fn resolve_session_id_fuzzy<'a>(
     }
 
     // Tier 4: ordered alphanumeric subsequence (for queries with >= 3 alphanumeric chars).
-    if q_lower.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 3 {
+    if q_lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .count()
+        >= 3
+    {
         if let Some(res) = pick(
             lowered
                 .iter()
@@ -586,9 +591,7 @@ pub enum SessionError {
     EmptyPrompt,
     #[error("session {0} is terminated")]
     Terminated(SessionId),
-    #[error(
-        "session {session_id} is pinned to host {pinned_host} and cannot run on {target_host}"
-    )]
+    #[error("session {session_id} is pinned to host {pinned_host} and cannot run on {target_host}")]
     PinnedToHost {
         session_id: SessionId,
         pinned_host: HostId,
@@ -602,9 +605,7 @@ pub enum SessionError {
         current_host: HostId,
         target_host: HostId,
     },
-    #[error(
-        "session {session_id} is already driven by {current_driver} (pass force to take over)"
-    )]
+    #[error("session {session_id} is already driven by {current_driver} (pass force to take over)")]
     DriverLeaseConflict {
         session_id: SessionId,
         current_driver: String,

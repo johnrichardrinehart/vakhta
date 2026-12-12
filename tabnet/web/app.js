@@ -153,7 +153,8 @@
 
   function applyProfileToForm(profile) {
     if (!profile || typeof profile !== "object") return;
-    if (typeof profile.name === "string") els.knockNameInput.value = profile.name;
+    if (typeof profile.name === "string")
+      els.knockNameInput.value = profile.name;
     if (typeof profile.ttl === "string") els.knockTtlSelect.value = profile.ttl;
     if (typeof profile.reason === "string")
       els.knockReasonInput.value = profile.reason;
@@ -592,7 +593,10 @@
       `&grant_token=${encodeURIComponent(grantToken)}` +
       `&cols=${cols}&rows=${rows}`;
 
-    setConnStatus("pending", state.shellReconnectFails > 0 ? "Reconnecting…" : "Connecting…");
+    setConnStatus(
+      "pending",
+      state.shellReconnectFails > 0 ? "Reconnecting…" : "Connecting…",
+    );
 
     const ws = new WebSocket(url);
     state.shellWs = ws;

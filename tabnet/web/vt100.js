@@ -173,8 +173,16 @@
             if (this.cx > 0) this.cx -= 1;
           } else if (code === 0x09) {
             this.pendingWrap = false;
-            this.cx = Math.min(this.cols - 1, (Math.floor(this.cx / 8) + 1) * 8);
-          } else if (code === 0x07 || code === 0x00 || code === 0x0e || code === 0x0f) {
+            this.cx = Math.min(
+              this.cols - 1,
+              (Math.floor(this.cx / 8) + 1) * 8,
+            );
+          } else if (
+            code === 0x07 ||
+            code === 0x00 ||
+            code === 0x0e ||
+            code === 0x0f
+          ) {
             // BEL / NUL / SI / SO ignored
           } else if (code >= 0x20) {
             // Handle surrogate pairs (emoji/symbols) cleanly as a single glyph.
@@ -198,7 +206,11 @@
           } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
             this.parseState = "charset";
           } else if (ch === "7") {
-            this.saved = { cx: this.cx, cy: this.cy, style: cloneStyle(this.style) };
+            this.saved = {
+              cx: this.cx,
+              cy: this.cy,
+              style: cloneStyle(this.style),
+            };
             this.parseState = "text";
           } else if (ch === "8") {
             this.cx = Math.min(this.cols - 1, this.saved.cx);
@@ -250,7 +262,10 @@
         this.cx = 0;
         this._lineFeed();
       }
-      this.grid[this.cy][this.cx] = { ch: glyph, style: cloneStyle(this.style) };
+      this.grid[this.cy][this.cx] = {
+        ch: glyph,
+        style: cloneStyle(this.style),
+      };
       if (this.cx >= this.cols - 1) {
         this.pendingWrap = true;
       } else {
@@ -317,7 +332,9 @@
             } else if (mode === 1049 || mode === 1047 || mode === 47) {
               this._setAltScreen(enable, mode === 1049);
             } else if (mode === 2026) {
-              this.syncDepth = enable ? this.syncDepth + 1 : Math.max(0, this.syncDepth - 1);
+              this.syncDepth = enable
+                ? this.syncDepth + 1
+                : Math.max(0, this.syncDepth - 1);
               if (this.syncDepth === 0) this._scheduleRender();
             }
           }
@@ -361,11 +378,15 @@
         case "J": {
           const mode = p(0, 0);
           if (mode === 0) {
-            for (let c = this.cx; c < this.cols; c += 1) this.grid[this.cy][c] = blankCell(this.style);
-            for (let r = this.cy + 1; r < this.rows; r += 1) this.grid[r] = makeRow(this.cols, this.style);
+            for (let c = this.cx; c < this.cols; c += 1)
+              this.grid[this.cy][c] = blankCell(this.style);
+            for (let r = this.cy + 1; r < this.rows; r += 1)
+              this.grid[r] = makeRow(this.cols, this.style);
           } else if (mode === 1) {
-            for (let r = 0; r < this.cy; r += 1) this.grid[r] = makeRow(this.cols, this.style);
-            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+            for (let r = 0; r < this.cy; r += 1)
+              this.grid[r] = makeRow(this.cols, this.style);
+            for (let c = 0; c <= this.cx; c += 1)
+              this.grid[this.cy][c] = blankCell(this.style);
           } else if (mode === 2 || mode === 3) {
             this.grid = this._newGrid(this.cols, this.rows);
             if (mode === 3 && !this.inAltScreen) this.scrollback = [];
@@ -375,9 +396,11 @@
         case "K": {
           const mode = p(0, 0);
           if (mode === 0) {
-            for (let c = this.cx; c < this.cols; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+            for (let c = this.cx; c < this.cols; c += 1)
+              this.grid[this.cy][c] = blankCell(this.style);
           } else if (mode === 1) {
-            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = blankCell(this.style);
+            for (let c = 0; c <= this.cx; c += 1)
+              this.grid[this.cy][c] = blankCell(this.style);
           } else if (mode === 2) {
             this.grid[this.cy] = makeRow(this.cols, this.style);
           }
@@ -398,7 +421,11 @@
           if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
             for (let k = 0; k < n; k += 1) {
               this.grid.splice(this.cy, 1);
-              this.grid.splice(this.scrollBottom, 0, makeRow(this.cols, this.style));
+              this.grid.splice(
+                this.scrollBottom,
+                0,
+                makeRow(this.cols, this.style),
+              );
             }
           }
           break;
@@ -413,7 +440,8 @@
         case "@": {
           const n = Math.max(1, p(0, 1));
           const row = this.grid[this.cy];
-          for (let k = 0; k < n; k += 1) row.splice(this.cx, 0, blankCell(this.style));
+          for (let k = 0; k < n; k += 1)
+            row.splice(this.cx, 0, blankCell(this.style));
           row.length = this.cols;
           break;
         }
@@ -432,7 +460,10 @@
           break;
         case "r": {
           const top = Math.max(0, p(0, 1) - 1);
-          const bot = Math.min(this.rows - 1, (parts.length >= 2 ? p(1, this.rows) : this.rows) - 1);
+          const bot = Math.min(
+            this.rows - 1,
+            (parts.length >= 2 ? p(1, this.rows) : this.rows) - 1,
+          );
           if (top < bot) {
             this.scrollTop = top;
             this.scrollBottom = bot;
@@ -445,7 +476,11 @@
           break;
         }
         case "s":
-          this.saved = { cx: this.cx, cy: this.cy, style: cloneStyle(this.style) };
+          this.saved = {
+            cx: this.cx,
+            cy: this.cy,
+            style: cloneStyle(this.style),
+          };
           break;
         case "u":
           this.cx = Math.min(this.cols - 1, this.saved.cx);
@@ -453,7 +488,11 @@
           this.style = cloneStyle(this.saved.style);
           break;
         case "m":
-          this._handleSgr(parts.length === 0 ? [0] : parts.map((x) => Number.parseInt(x || "0", 10) || 0));
+          this._handleSgr(
+            parts.length === 0
+              ? [0]
+              : parts.map((x) => Number.parseInt(x || "0", 10) || 0),
+          );
           break;
         default:
           break;
@@ -536,7 +575,8 @@
             this.style[target] = color256(codes[i + 2]);
             i += 2;
           } else if (mode === 2 && i + 4 < codes.length) {
-            this.style[target] = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+            this.style[target] =
+              `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
             i += 4;
           }
         }
@@ -562,7 +602,12 @@
       if (cursorCol < 0) {
         while (lastNonBlank >= 0) {
           const cell = row[lastNonBlank];
-          if (cell.ch !== " " || cell.style.bg || cell.style.inverse || cell.style.underline) {
+          if (
+            cell.ch !== " " ||
+            cell.style.bg ||
+            cell.style.inverse ||
+            cell.style.underline
+          ) {
             break;
           }
           lastNonBlank -= 1;
@@ -571,7 +616,12 @@
         lastNonBlank = Math.max(lastNonBlank, cursorCol);
         while (lastNonBlank > cursorCol) {
           const cell = row[lastNonBlank];
-          if (cell.ch !== " " || cell.style.bg || cell.style.inverse || cell.style.underline) {
+          if (
+            cell.ch !== " " ||
+            cell.style.bg ||
+            cell.style.inverse ||
+            cell.style.underline
+          ) {
             break;
           }
           lastNonBlank -= 1;

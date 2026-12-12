@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { casGetToFile, casPutFile } from "./client.mjs";
@@ -64,7 +70,11 @@ export async function hydrateBlobsFromCas(text, options = {}) {
  * Upload any `blob:sha256:<hex>` objects referenced in `text` that exist locally
  * in `~/.omp/agent/blobs/<hex>` and have not yet been uploaded to `/v1/cas`.
  */
-export async function uploadBlobsToCas(text, uploadedSet = new Set(), options = {}) {
+export async function uploadBlobsToCas(
+  text,
+  uploadedSet = new Set(),
+  options = {},
+) {
   const digests = extractBlobSha256Digests(text);
   if (digests.length === 0) return { uploaded: [], failed: [] };
 

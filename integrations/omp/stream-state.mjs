@@ -1,7 +1,18 @@
 const MAX_CARD_CHARS = 12_000;
 const MAX_INFLIGHT_CHARS = 8_000;
 
-export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export const SPINNER_FRAMES = [
+  "⠋",
+  "⠙",
+  "⠹",
+  "⠸",
+  "⠼",
+  "⠴",
+  "⠦",
+  "⠧",
+  "⠇",
+  "⠏",
+];
 // Zero-width space keeps omp's WidgetLine from collapsing blank spacer rows.
 export const WIDGET_SPACER_LINE = "\u200b";
 

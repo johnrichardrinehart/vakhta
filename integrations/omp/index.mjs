@@ -649,10 +649,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       }
     }
 
-    if (
-      drv.previousModel &&
-      typeof pi.setModel === "function"
-    ) {
+    if (drv.previousModel && typeof pi.setModel === "function") {
       try {
         await pi.setModel(drv.previousModel);
       } catch {
@@ -950,8 +947,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         cliOptions.env ?? process.env,
         { homeDir: cliOptions.homeDir },
       );
-      const driverId =
-        options.driverId || `omp-${hostname()}-${process.pid}`;
+      const driverId = options.driverId || `omp-${hostname()}-${process.pid}`;
       const doAcquire = (forceFlag) =>
         driverAcquire(
           sessionId,
@@ -981,11 +977,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             `No write/steer privilege on ${sessionId}; attaching read-only to replay history.`,
             "warning",
           );
-          await attachToSession(
-            sessionId,
-            { ...options, readOnly: true },
-            ctx,
-          );
+          await attachToSession(sessionId, { ...options, readOnly: true }, ctx);
           return;
         }
 
@@ -1023,7 +1015,8 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         }
       }
 
-      const sessionObj = acq?.session ?? match?.session ?? { session_id: sessionId };
+      const sessionObj = acq?.session ??
+        match?.session ?? { session_id: sessionId };
       const canonicalSessionId = sessionObj.session_id || sessionId;
       const canonicalMatch =
         match ??
@@ -1122,8 +1115,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         );
       }
 
-      const shouldPreserveLocal =
-        preserveCurrent && !acq?.checkpoint_text;
+      const shouldPreserveLocal = preserveCurrent && !acq?.checkpoint_text;
       let driverFilePath = null;
       let initialText = "";
       if (shouldPreserveLocal) {
@@ -1227,20 +1219,20 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             }
           })
           .catch((err) => {
-          if (driverState !== drv) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("409") || /lease|epoch|conflict/i.test(msg)) {
-            notify(
-              currentCtx,
-              `Lost driver lease for ${drv.sessionId} (${msg}); detaching.`,
-              "warning",
-            );
-            void detach(currentCtx, { leaseLost: true, silent: true });
-          } else {
-            attachedState.lastError = `heartbeat: ${msg}`;
-            syncUI(currentCtx);
-          }
-        });
+            if (driverState !== drv) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("409") || /lease|epoch|conflict/i.test(msg)) {
+              notify(
+                currentCtx,
+                `Lost driver lease for ${drv.sessionId} (${msg}); detaching.`,
+                "warning",
+              );
+              void detach(currentCtx, { leaseLost: true, silent: true });
+            } else {
+              attachedState.lastError = `heartbeat: ${msg}`;
+              syncUI(currentCtx);
+            }
+          });
       }, driverHeartbeatIntervalMs);
       drv.heartbeatTimer.unref();
 
@@ -1339,13 +1331,17 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       } else if (tok === "--tools") {
         const rawVal = String(tokens[++i] ?? "").toLowerCase();
         if (rawVal !== "remote" && rawVal !== "local") {
-          throw new Error(`Invalid --tools value '${rawVal}'; expected remote or local`);
+          throw new Error(
+            `Invalid --tools value '${rawVal}'; expected remote or local`,
+          );
         }
         tools = rawVal;
       } else if (tok.startsWith("--tools=")) {
         const rawVal = tok.slice("--tools=".length).toLowerCase();
         if (rawVal !== "remote" && rawVal !== "local") {
-          throw new Error(`Invalid --tools value '${rawVal}'; expected remote or local`);
+          throw new Error(
+            `Invalid --tools value '${rawVal}'; expected remote or local`,
+          );
         }
         tools = rawVal;
       } else if (tok === "--all") {
@@ -1516,8 +1512,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             else if (tok === "--tag") {
               params.tags = params.tags || [];
               params.tags.push(rest[++i]);
-            }
-            else if (tok === "--id") params.id = rest[++i];
+            } else if (tok === "--id") params.id = rest[++i];
             else if (tok === "--no-attach") autoAttach = false;
             else promptParts.push(tok);
           }
@@ -1543,7 +1538,10 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             (tok.startsWith("sess-") ||
               /^[a-z]+-[a-z]+-[a-z]+-\d+$/.test(tok) ||
               cachedSessions.some((e) => e?.session?.session_id === tok));
-          if (rest.length >= 2 && (looksExplicitSession(rest[0]) || !targetId)) {
+          if (
+            rest.length >= 2 &&
+            (looksExplicitSession(rest[0]) || !targetId)
+          ) {
             targetId = rest[0];
             promptTokens = rest.slice(1);
           }
@@ -1942,7 +1940,9 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           if (positional.length > 0) {
             if (
               positional[0].startsWith("sess-") ||
-              cachedSessions.some((e) => e?.session?.session_id === positional[0])
+              cachedSessions.some(
+                (e) => e?.session?.session_id === positional[0],
+              )
             ) {
               targetId = positional.shift();
             }

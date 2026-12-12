@@ -966,7 +966,7 @@ describe("vakhta omp extension lifecycle", () => {
 
     // Config precedence check for attach.default_tools
     assert.equal(
-      parseAttachDefaultToolsToml("[attach]\ndefault_tools = \"local\"\n"),
+      parseAttachDefaultToolsToml('[attach]\ndefault_tools = "local"\n'),
       "local",
     );
     assert.equal(
@@ -1053,7 +1053,9 @@ describe("vakhta omp extension lifecycle", () => {
         readFileSync(join(dir, "blobs", seedBlob), "utf8"),
         "mock-png-bytes",
       );
-      assert.ok(switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"));
+      assert.ok(
+        switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"),
+      );
       assert.deepEqual(
         extractBlobSha256Digests(readFileSync(currentSessionFile, "utf8")),
         [seedBlob],
@@ -1100,7 +1102,13 @@ describe("vakhta omp extension lifecycle", () => {
           timestamp: "2026-12-08T12:01:00.000Z",
           message: {
             role: "user",
-            content: [{ type: "image", data: `blob:sha256:${newBlob}`, mimeType: "image/png" }],
+            content: [
+              {
+                type: "image",
+                data: `blob:sha256:${newBlob}`,
+                mimeType: "image/png",
+              },
+            ],
           },
         }) +
         "\n" +
@@ -1111,7 +1119,9 @@ describe("vakhta omp extension lifecycle", () => {
           timestamp: "2026-12-08T12:01:05.000Z",
           message: {
             role: "assistant",
-            content: [{ type: "text", text: "Analyzed the pasted screenshot cleanly." }],
+            content: [
+              { type: "text", text: "Analyzed the pasted screenshot cleanly." },
+            ],
           },
         }) +
         "\n";
@@ -1145,14 +1155,26 @@ describe("vakhta omp extension lifecycle", () => {
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l).args);
-      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "acquire"));
+      assert.ok(
+        invocations.some((a) => a[0] === "driver" && a[1] === "acquire"),
+      );
       assert.ok(invocations.some((a) => a[0] === "cas" && a[1] === "get"));
       assert.ok(invocations.some((a) => a[0] === "cas" && a[1] === "put"));
-      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "checkpoint"));
-      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "heartbeat"));
-      assert.ok(invocations.some((a) => a[0] === "driver" && a[1] === "release"));
-      assert.ok(invocations.some((a) => a[0] === "llm-shim" && a[1] === "sess-alpha"));
-      assert.ok(invocations.some((a) => a[0] === "mcp" && a[1] === "sess-alpha"));
+      assert.ok(
+        invocations.some((a) => a[0] === "driver" && a[1] === "checkpoint"),
+      );
+      assert.ok(
+        invocations.some((a) => a[0] === "driver" && a[1] === "heartbeat"),
+      );
+      assert.ok(
+        invocations.some((a) => a[0] === "driver" && a[1] === "release"),
+      );
+      assert.ok(
+        invocations.some((a) => a[0] === "llm-shim" && a[1] === "sess-alpha"),
+      );
+      assert.ok(
+        invocations.some((a) => a[0] === "mcp" && a[1] === "sess-alpha"),
+      );
     } finally {
       await harness.emit("session_shutdown", {});
       rmSync(dir, { recursive: true, force: true });
@@ -1264,7 +1286,10 @@ if (cmd === "attach") {
     const harness = createHarness();
     const switchedPaths = [];
     let currentSessionFile = join(dir, "local.jsonl");
-    writeFileSync(currentSessionFile, '{"type":"session","version":3,"id":"local"}\n');
+    writeFileSync(
+      currentSessionFile,
+      '{"type":"session","version":3,"id":"local"}\n',
+    );
     harness.ctx.cwd = dir;
     harness.ctx.sessionManager = { getSessionFile: () => currentSessionFile };
     harness.ctx.switchSession = async (path) => {
@@ -1283,7 +1308,10 @@ if (cmd === "attach") {
     try {
       vakhtaExtension(harness.pi, {
         bin: mockBin,
-        env: { PATH: process.env.PATH, VAKHTA_SERVER_URL: "https://mock.local:8443" },
+        env: {
+          PATH: process.env.PATH,
+          VAKHTA_SERVER_URL: "https://mock.local:8443",
+        },
         homeDir: dir,
         mirrorDir: join(dir, "mirrors"),
         driverHeartbeatIntervalMs: 60_000,
@@ -1296,13 +1324,18 @@ if (cmd === "attach") {
       assert.equal(selectCalls.length, 1);
       assert.ok(selectCalls[0].title.includes("omp-other-99"));
       assert.ok(selectCalls[0].items[0].includes("kick omp-other-99"));
-      assert.ok(switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"));
+      assert.ok(
+        switchedPaths[switchedPaths.length - 1].endsWith("sess-alpha.jsonl"),
+      );
 
       // 403 automatically falls back to --ro native mirror so history still replays!
       await vakhtaCmd.handler("attach sess-beta", harness.ctx);
       await waitFor(() => {
         const latest = switchedPaths[switchedPaths.length - 1];
-        return latest && readFileSync(latest, "utf8").includes("Full replayed history output");
+        return (
+          latest &&
+          readFileSync(latest, "utf8").includes("Full replayed history output")
+        );
       });
 
       await vakhtaCmd.handler("detach", harness.ctx);
@@ -1408,7 +1441,10 @@ if (cmd === "mcp") {
           JSON.stringify({
             type: "message",
             id: "m1",
-            message: { role: "user", content: [{ type: "text", text: "build feature" }] },
+            message: {
+              role: "user",
+              content: [{ type: "text", text: "build feature" }],
+            },
           }) +
           "\n",
       );

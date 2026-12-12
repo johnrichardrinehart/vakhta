@@ -64,13 +64,13 @@ We evaluated two general remote-capability architectures:
 
 ### Comparison
 
-| Dimension | Native MCP-over-mTLS (`tools/list`) | Opaque mTLS Stream/Exec |
-| --- | --- | --- |
-| Tool discovery | Dynamic via `tools/list` across host tools and configured MCP servers | Requires out-of-band server listing plus MCP layered over the byte stream |
-| Control-plane privacy | `vakhtad` sees structured tool names and typed arguments in transit | `vakhtad` sees only process launch metadata and opaque bytes |
-| Auditing | Structured per-tool audit records protected by Cedar `authz` | Process-level audit only |
-| Policy enforcement | Fine-grained Cedar policy and approvals per tool call and argument | Process-launch gating only without per-tool enforcement |
-| Runner complexity | Includes an MCP router and built-in host tool server | Smaller transport-only runner |
+| Dimension             | Native MCP-over-mTLS (`tools/list`)                                   | Opaque mTLS Stream/Exec                                                   |
+| --------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Tool discovery        | Dynamic via `tools/list` across host tools and configured MCP servers | Requires out-of-band server listing plus MCP layered over the byte stream |
+| Control-plane privacy | `vakhtad` sees structured tool names and typed arguments in transit   | `vakhtad` sees only process launch metadata and opaque bytes              |
+| Auditing              | Structured per-tool audit records protected by Cedar `authz`          | Process-level audit only                                                  |
+| Policy enforcement    | Fine-grained Cedar policy and approvals per tool call and argument    | Process-launch gating only without per-tool enforcement                   |
+| Runner complexity     | Includes an MCP router and built-in host tool server                  | Smaller transport-only runner                                             |
 
 ### Rationale
 

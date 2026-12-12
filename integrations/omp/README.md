@@ -20,23 +20,23 @@ Set `VAKHTA_ATTACH_TOOLS=remote|local` or `[attach] default_tools` in `~/.config
 
 ## Commands
 
-| Command                                                                  | Action                                                      |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| `/vakhta`                                                                | Open a session picker or list sessions                      |
-| `/vakhta sessions`                                                       | List all sessions grouped by classification                 |
-| `/vakhta attach [id] [--tools remote\|local] [--force] [--ro]`           | Drive a session natively in `omp` (or observe with `--ro`)  |
-| `/vakhta switch [id] [...]`                                              | Switch to another remote session                            |
-| `/vakhta detach`                                                         | Checkpoint, release the driver lease, and restore local `omp` |
-| `/vakhta tools <remote\|local>`                                          | Switch active tools between remote host MCP and local tools |
-| `/vakhta new [--host <h>] [--pin] [--no-attach] [prompt...]`             | Create a session and attach                                 |
-| `/vakhta steer [id] <prompt>`                                            | Send one steering prompt without attaching                  |
-| `/vakhta status`                                                         | Show server URL, attachment state, and active driver lease  |
-| `/vakhta runners`                                                        | List registered runners and heartbeat state                 |
-| `/vakhta pin [id] <host> [--force]`                                      | Pin a session to a runner host                              |
-| `/vakhta unpin [id]`                                                     | Remove a session host pin                                   |
-| `/vakhta rm <id...>`                                                     | Remove one or more sessions                                 |
-| `/vakhta watch-url [id]`                                                 | Mint an ephemeral browser watch URL                         |
-| `/vakhta tab-requests [...]`                                             | List, approve, deny, or revoke tabnet requests              |
+| Command                                                        | Action                                                        |
+| -------------------------------------------------------------- | ------------------------------------------------------------- |
+| `/vakhta`                                                      | Open a session picker or list sessions                        |
+| `/vakhta sessions`                                             | List all sessions grouped by classification                   |
+| `/vakhta attach [id] [--tools remote\|local] [--force] [--ro]` | Drive a session natively in `omp` (or observe with `--ro`)    |
+| `/vakhta switch [id] [...]`                                    | Switch to another remote session                              |
+| `/vakhta detach`                                               | Checkpoint, release the driver lease, and restore local `omp` |
+| `/vakhta tools <remote\|local>`                                | Switch active tools between remote host MCP and local tools   |
+| `/vakhta new [--host <h>] [--pin] [--no-attach] [prompt...]`   | Create a session and attach                                   |
+| `/vakhta steer [id] <prompt>`                                  | Send one steering prompt without attaching                    |
+| `/vakhta status`                                               | Show server URL, attachment state, and active driver lease    |
+| `/vakhta runners`                                              | List registered runners and heartbeat state                   |
+| `/vakhta pin [id] <host> [--force]`                            | Pin a session to a runner host                                |
+| `/vakhta unpin [id]`                                           | Remove a session host pin                                     |
+| `/vakhta rm <id...>`                                           | Remove one or more sessions                                   |
+| `/vakhta watch-url [id]`                                       | Mint an ephemeral browser watch URL                           |
+| `/vakhta tab-requests [...]`                                   | List, approve, deny, or revoke tabnet requests                |
 
 Shorthand commands `/vattach [id]` and `/vdetach` map to `/vakhta attach` and `/vakhta detach`.
 

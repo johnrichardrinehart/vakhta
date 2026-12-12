@@ -142,11 +142,7 @@ export async function createSession(params = {}, options = {}) {
   return runVakhtaJson(args, options);
 }
 
-export async function updateSessionTags(
-  sessionId,
-  params = {},
-  options = {},
-) {
+export async function updateSessionTags(sessionId, params = {}, options = {}) {
   const args = ["tag", sessionId, "--json"];
   if (Array.isArray(params.add)) {
     for (const tag of params.add) {
@@ -483,7 +479,9 @@ export function spawnLlmShim(sessionId, options = {}) {
         const info = JSON.parse(line);
         finish(null, { info, child, stop });
       } catch (err) {
-        finish(new Error(`vakhta llm-shim returned invalid JSON: ${err.message}`));
+        finish(
+          new Error(`vakhta llm-shim returned invalid JSON: ${err.message}`),
+        );
       }
     });
 
@@ -548,7 +546,8 @@ export function spawnMcpBridge(sessionId, options = {}) {
       if (!line) continue;
       try {
         const msg = JSON.parse(line);
-        const key = msg?.id !== undefined && msg?.id !== null ? String(msg.id) : null;
+        const key =
+          msg?.id !== undefined && msg?.id !== null ? String(msg.id) : null;
         if (key && pending.has(key)) {
           const entry = pending.get(key);
           pending.delete(key);
@@ -570,8 +569,7 @@ export function spawnMcpBridge(sessionId, options = {}) {
   });
 
   child.on("close", (code, signal) => {
-    const detail =
-      stderrBuf.trim() || `closed (${code ?? signal ?? "eof"})`;
+    const detail = stderrBuf.trim() || `closed (${code ?? signal ?? "eof"})`;
     rejectAllPending(`vakhta mcp bridge closed: ${detail}`);
     if (!stopped) {
       options.onClose?.({ code, signal, stderr: stderrBuf.trim() });
@@ -587,7 +585,9 @@ export function spawnMcpBridge(sessionId, options = {}) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(key);
-        reject(new Error(`vakhta mcp ${method} timed out after ${reqTimeoutMs}ms`));
+        reject(
+          new Error(`vakhta mcp ${method} timed out after ${reqTimeoutMs}ms`),
+        );
       }, reqTimeoutMs);
       timer.unref();
 
