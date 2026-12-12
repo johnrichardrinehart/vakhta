@@ -625,7 +625,7 @@ mod tests {
                     session_id: SessionId::new("sess-neo"),
                     host_id: None,
                     confidentiality: ConfidentialityLevel::Confidential,
-                    ttl_ms: Some(1800_000),
+                    ttl_ms: Some(1_800_000),
                     estimated_cost_units: 300,
                     image_provenance: Some(prov.clone()),
                     spawner_ssh_pubkey: Some(

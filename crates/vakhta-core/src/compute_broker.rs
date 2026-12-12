@@ -278,7 +278,7 @@ impl ComputeBrokerState {
     pub fn list_targets(&self, tier: Option<ComputeLeaseTier>) -> Vec<ComputeTargetDescriptor> {
         self.targets
             .values()
-            .filter(|t| t.enabled && tier.map_or(true, |wanted| t.tier == wanted))
+            .filter(|t| t.enabled && tier.is_none_or(|wanted| t.tier == wanted))
             .cloned()
             .collect()
     }
@@ -440,6 +440,7 @@ impl ComputeBrokerState {
     }
 
     /// Append an immutable compute audit event.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_audit(
         &mut self,
         kind: ComputeAuditKind,

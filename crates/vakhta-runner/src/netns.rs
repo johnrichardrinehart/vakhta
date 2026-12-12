@@ -75,6 +75,7 @@ impl SessionNetnsPlan {
     }
 
     /// Return the `nsenter` prefix arguments to execute a session command inside `netns_S`.
+    #[allow(dead_code)]
     #[must_use]
     pub fn nsenter_prefix(holder_pid: u32) -> Vec<String> {
         vec![format!("--net=/proc/{holder_pid}/ns/net"), "--".to_string()]

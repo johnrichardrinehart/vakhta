@@ -580,14 +580,18 @@ async fn handle_steer(
             let mut digests = Vec::new();
             collect_blob_refs(&val, &mut digests);
             for d in digests {
-                if !cache.contains_key(&d) {
-                    let fetched =
-                        get_raw_bytes_with_headers(client, &format!("/v1/cas/{d}"), auth_headers)
-                            .await
-                            .ok()
-                            .filter(|bytes| bytes.len() <= MAX_HYDRATED_BLOB_BYTES)
-                            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
-                    cache.insert(d, fetched);
+                if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(d) {
+                    let digest = e.key();
+                    let fetched = get_raw_bytes_with_headers(
+                        client,
+                        &format!("/v1/cas/{digest}"),
+                        auth_headers,
+                    )
+                    .await
+                    .ok()
+                    .filter(|bytes| bytes.len() <= MAX_HYDRATED_BLOB_BYTES)
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+                    e.insert(fetched);
                 }
             }
             if replace_blob_refs_with_base64(&mut val, &cache) {

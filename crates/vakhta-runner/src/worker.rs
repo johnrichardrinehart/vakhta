@@ -564,8 +564,7 @@ pub fn extract_trailing_question(reply: &str) -> Option<String> {
         .map(str::trim)
         .find(|l| !l.is_empty())?;
 
-    let stripped_end =
-        last_line.trim_end_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | ')' | ']' | '`'));
+    let stripped_end = last_line.trim_end_matches(['*', '_', '"', '\'', ')', ']', '`']);
     if !stripped_end.ends_with('?') {
         return None;
     }

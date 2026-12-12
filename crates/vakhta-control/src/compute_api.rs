@@ -730,7 +730,7 @@ pub(crate) fn build_compute_catalog(
         .into_iter()
         .filter(|i| {
             i.status != vakhta_core::cloud::CloudInstanceStatus::Terminated
-                && session_filter.map_or(true, |sid| &i.session_id == sid)
+                && session_filter.is_none_or(|sid| &i.session_id == sid)
         })
         .collect();
 

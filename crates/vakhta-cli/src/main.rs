@@ -2185,6 +2185,7 @@ async fn handle_attach_sse_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_attach(
     client: &VakhtaClient,
     id: &str,

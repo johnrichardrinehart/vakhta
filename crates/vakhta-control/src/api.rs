@@ -3551,13 +3551,13 @@ async fn driver_checkpoint(
         if let Some(ref digest) = checkpoint_digest {
             session.checkpoint_cas_digest = Some(digest.clone());
         }
-        if let Some(ref model_name) = req
+        if let Some(model_name) = req
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            session.preferred_model = Some((*model_name).to_string());
+            session.preferred_model = Some(model_name.to_string());
         }
         let current_epoch = session.epoch;
         let mut emitted = Vec::new();

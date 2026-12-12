@@ -283,7 +283,7 @@ fn segment_prefix_matches(query_tokens: &[&str], candidate: &str) -> bool {
         return false;
     }
     let segs: Vec<&str> = candidate
-        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .split(['-', '_', ' '])
         .filter(|s| !s.is_empty())
         .collect();
     if segs.len() < query_tokens.len() {
@@ -372,7 +372,7 @@ fn fuzzy_typo_matches(query_tokens: &[&str], q_lower: &str, candidate: &str) -> 
         return false;
     }
     let segs: Vec<&str> = candidate
-        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .split(['-', '_', ' '])
         .filter(|s| !s.is_empty())
         .collect();
     if segs.len() < query_tokens.len() {
@@ -469,7 +469,7 @@ pub fn resolve_session_id_fuzzy<'a>(
     }
 
     let query_tokens: Vec<&str> = q_lower
-        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .split(['-', '_', ' '])
         .filter(|s| !s.is_empty())
         .collect();
 
