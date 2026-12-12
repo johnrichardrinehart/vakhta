@@ -459,6 +459,39 @@ impl OpenBaoClient {
         Ok((issued.cert_chain_pem, issued.key_pem))
     }
 
+    /// Fetch the OpenSSH public key of the configured OpenBao SSH CA (`/v1/{ssh_mount}/public_key`).
+    pub async fn read_ssh_ca_public_key(&self) -> Result<String, OpenBaoError> {
+        let url = format!(
+            "{}/v1/{}/public_key",
+            self.base_url,
+            self.config.ssh_mount.trim_matches('/')
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| OpenBaoError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(OpenBaoError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(OpenBaoError::InvalidCertificate(
+                "empty OpenBao SSH CA public key".into(),
+            ));
+        }
+        Ok(trimmed)
+    }
+
     /// Sign an OpenSSH public key via `/v1/{ssh_mount}/sign/{ssh_role}` with short-lived TTL bounds.
     pub async fn sign_ssh_public_key(
         &self,

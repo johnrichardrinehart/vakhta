@@ -314,6 +314,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cp = ControlPlane::open_with_options(snapshot_store, cas, notifier, options)?;
     cp.load_authz_from_pg().await?;
+    let provider_reload = vakhta_control::reload_compute_providers_from_openbao(&cp).await;
+    if provider_reload.openbao_ssh_ca_loaded || !provider_reload.active_providers.is_empty() {
+        eprintln!(
+            "vakhtad hydrated compute providers from OpenBao (ssh_ca={}, active={:?})",
+            provider_reload.openbao_ssh_ca_loaded, provider_reload.active_providers
+        );
+    }
     {
         let gateway = Arc::clone(cp.llm_gateway());
         tokio::spawn(async move {

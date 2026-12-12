@@ -137,6 +137,9 @@ pub enum ComputeAuditKind {
     ComputeLeaseGranted,
     ComputeLeaseRevoked,
     SessionArtifactStored,
+    QuotaExceeded,
+    QuotaUpdated,
+    ProviderConfigured,
 }
 
 /// Append-only audit entry recorded by `vakhtad` and protected by Cedar `AuditRead` authorization.
@@ -197,6 +200,218 @@ pub enum ComputeBrokerError {
     },
     #[error("requested lease TTL {requested_ms}ms must be between 1ms and {max_ms}ms")]
     InvalidTtl { requested_ms: u64, max_ms: u64 },
+    #[error("provider quota exceeded: {0}")]
+    QuotaExceeded(String),
+}
+
+const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+const THIRTY_DAYS_MS: u64 = 30 * ONE_DAY_MS;
+
+/// Administrator-configurable quota and spend guardrail for a compute or audit provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderQuotaConfig {
+    pub provider: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub max_concurrent_leases: u32,
+    pub max_daily_provisions: u32,
+    pub max_ttl_secs: u64,
+    /// Rolling 24-hour spend limit in USD cents (`0` = unmetered / no USD cap).
+    #[serde(default)]
+    pub daily_budget_usd_cents: u64,
+    /// Rolling 30-day spend limit in USD cents (`0` = unmetered / no USD cap).
+    #[serde(default)]
+    pub monthly_budget_usd_cents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vcpus_per_instance: Option<u32>,
+    #[serde(default)]
+    pub allowed_regions: Vec<String>,
+    #[serde(default)]
+    pub allowed_instance_types: Vec<String>,
+}
+
+/// Live computed usage and remaining capacity against a `ProviderQuotaConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderQuotaUsage {
+    pub active_leases: u32,
+    pub provisions_last_24h: u32,
+    pub spend_last_24h_usd_cents: u64,
+    pub spend_last_30d_usd_cents: u64,
+    pub remaining_concurrent_slots: u32,
+    pub remaining_daily_provisions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_daily_budget_usd_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_monthly_budget_usd_cents: Option<u64>,
+    pub exhausted: bool,
+    #[serde(default)]
+    pub exhausted_reasons: Vec<String>,
+}
+
+/// Combined quota policy and live usage report returned by `/v1/compute/quotas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderQuotaReport {
+    pub config: ProviderQuotaConfig,
+    pub usage: ProviderQuotaUsage,
+    pub is_custom: bool,
+}
+
+/// Persisted non-secret reference linking a compute provider in `vakhtad` to its OpenBao KV secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeProviderConnectionConfig {
+    pub provider: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_openbao_mount")]
+    pub openbao_kv_mount: String,
+    pub openbao_kv_path: String,
+    /// Non-secret driver parameters (for example `project_id`, `default_zone_suffix`, `use_spot_vm`,
+    /// `tailnet`, `api_base`, `default_image_uri`, `endpoint`).
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+fn default_openbao_mount() -> String {
+    "secret".to_string()
+}
+
+/// Rolling usage ledger entry recorded for every granted lease or cloud provision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsageRecord {
+    pub provider: String,
+    pub timestamp_ms: u64,
+    pub cost_usd_cents: u64,
+    pub session_id: SessionId,
+    pub reference_id: String,
+}
+
+/// Canonical sane default quotas across all compute tiers and providers.
+#[must_use]
+pub fn default_provider_quotas() -> BTreeMap<String, ProviderQuotaConfig> {
+    let mut map = BTreeMap::new();
+    let defaults = [
+        ProviderQuotaConfig {
+            provider: "mycelium".to_string(),
+            enabled: true,
+            max_concurrent_leases: 8,
+            max_daily_provisions: 100,
+            max_ttl_secs: 4 * 3600,
+            daily_budget_usd_cents: 0,
+            monthly_budget_usd_cents: 0,
+            max_vcpus_per_instance: None,
+            allowed_regions: vec![],
+            allowed_instance_types: vec![],
+        },
+        ProviderQuotaConfig {
+            provider: "tailscale".to_string(),
+            enabled: true,
+            max_concurrent_leases: 4,
+            max_daily_provisions: 40,
+            max_ttl_secs: 3600,
+            daily_budget_usd_cents: 0,
+            monthly_budget_usd_cents: 0,
+            max_vcpus_per_instance: None,
+            allowed_regions: vec![],
+            allowed_instance_types: vec![],
+        },
+        ProviderQuotaConfig {
+            provider: "nixbuild".to_string(),
+            enabled: true,
+            max_concurrent_leases: 2,
+            max_daily_provisions: 25,
+            max_ttl_secs: 1800,
+            daily_budget_usd_cents: 1_500,
+            monthly_budget_usd_cents: 10_000,
+            max_vcpus_per_instance: None,
+            allowed_regions: vec![],
+            allowed_instance_types: vec![],
+        },
+        ProviderQuotaConfig {
+            provider: "gce".to_string(),
+            enabled: true,
+            max_concurrent_leases: 2,
+            max_daily_provisions: 10,
+            max_ttl_secs: 2 * 3600,
+            daily_budget_usd_cents: 2_500,
+            monthly_budget_usd_cents: 15_000,
+            max_vcpus_per_instance: Some(16),
+            allowed_regions: vec![
+                "us-east4".to_string(),
+                "us-east1".to_string(),
+                "us-central1".to_string(),
+                "europe-west4".to_string(),
+            ],
+            allowed_instance_types: vec![
+                "c3d-standard-4".to_string(),
+                "c3d-standard-8".to_string(),
+                "c3d-standard-16".to_string(),
+                "n2d-standard-4".to_string(),
+                "n2d-standard-8".to_string(),
+                "c3-standard-4".to_string(),
+                "c3-standard-8".to_string(),
+            ],
+        },
+        ProviderQuotaConfig {
+            provider: "exe_dev".to_string(),
+            enabled: true,
+            max_concurrent_leases: 4,
+            max_daily_provisions: 30,
+            max_ttl_secs: 3600,
+            daily_budget_usd_cents: 1_000,
+            monthly_budget_usd_cents: 5_000,
+            max_vcpus_per_instance: Some(8),
+            allowed_regions: vec![
+                "us-east".to_string(),
+                "us-west".to_string(),
+                "eu-central".to_string(),
+            ],
+            allowed_instance_types: vec![
+                "exe-vm-sm".to_string(),
+                "exe-vm-md".to_string(),
+                "exe-vm-sev".to_string(),
+                "exe-vm-tdx".to_string(),
+            ],
+        },
+        ProviderQuotaConfig {
+            provider: "prod_audit".to_string(),
+            enabled: true,
+            max_concurrent_leases: 2,
+            max_daily_provisions: 20,
+            max_ttl_secs: 1800,
+            daily_budget_usd_cents: 0,
+            monthly_budget_usd_cents: 0,
+            max_vcpus_per_instance: None,
+            allowed_regions: vec![],
+            allowed_instance_types: vec![],
+        },
+    ];
+    for q in defaults {
+        map.insert(q.provider.clone(), q);
+    }
+    map
+}
+
+/// Normalize a provider identifier (`exe-dev` -> `exe_dev`, lowercase).
+#[must_use]
+pub fn normalize_provider_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+/// Infer vCPU count from standard GCE (`c3d-standard-8`) or exe.dev (`exe-vm-md`) instance names.
+#[must_use]
+pub fn infer_vcpus_from_instance_type(instance_type: &str) -> Option<u32> {
+    let trimmed = instance_type.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "exe-vm-sm" => return Some(2),
+        "exe-vm-md" | "exe-vm-sev" | "exe-vm-tdx" => return Some(4),
+        "exe-vm-lg" => return Some(8),
+        _ => {}
+    }
+    trimmed
+        .rsplit('-')
+        .next()
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Persisted state for compute target catalog, active direct-access leases, audit events, and CAS artifacts.
@@ -219,6 +434,15 @@ pub struct ComputeBrokerState {
     /// Sessions explicitly pre-authorized by an operator for Tailscale ACL-mutating leases.
     #[serde(default)]
     pub tailscale_preapproved_sessions: BTreeSet<SessionId>,
+    /// Administrator-configured per-provider quotas overriding `default_provider_quotas()`.
+    #[serde(default)]
+    pub provider_quotas: BTreeMap<String, ProviderQuotaConfig>,
+    /// Rolling usage history used to enforce 24-hour and 30-day provider caps.
+    #[serde(default)]
+    pub provider_usage: Vec<ProviderUsageRecord>,
+    /// Persisted OpenBao KV secret references and non-secret configs for compute providers.
+    #[serde(default)]
+    pub provider_connections: BTreeMap<String, ComputeProviderConnectionConfig>,
 }
 
 impl Default for ComputeBrokerState {
@@ -232,6 +456,9 @@ impl Default for ComputeBrokerState {
             audit_events: Vec::new(),
             artifacts: BTreeMap::new(),
             tailscale_preapproved_sessions: BTreeSet::new(),
+            provider_quotas: BTreeMap::new(),
+            provider_usage: Vec::new(),
+            provider_connections: BTreeMap::new(),
         }
     }
 }
@@ -505,6 +732,322 @@ impl ComputeBrokerState {
             .filter(|a| &a.session_id == session_id)
             .cloned()
             .collect()
+    }
+
+    /// Delete a registered compute target by ID.
+    pub fn delete_target(&mut self, target_id: &str) -> Option<ComputeTargetDescriptor> {
+        self.targets.remove(target_id)
+    }
+
+    /// Return the effective quota config for `provider` (custom override or sane default).
+    #[must_use]
+    pub fn effective_provider_quota(&self, provider: &str) -> (ProviderQuotaConfig, bool) {
+        let key = normalize_provider_key(provider);
+        if let Some(custom) = self.provider_quotas.get(&key) {
+            return (custom.clone(), true);
+        }
+        let defaults = default_provider_quotas();
+        if let Some(def) = defaults.get(&key) {
+            return (def.clone(), false);
+        }
+        (
+            ProviderQuotaConfig {
+                provider: key,
+                enabled: true,
+                max_concurrent_leases: 2,
+                max_daily_provisions: 10,
+                max_ttl_secs: 3600,
+                daily_budget_usd_cents: 1_000,
+                monthly_budget_usd_cents: 5_000,
+                max_vcpus_per_instance: Some(8),
+                allowed_regions: vec![],
+                allowed_instance_types: vec![],
+            },
+            false,
+        )
+    }
+
+    /// Upsert an administrator-configured quota for a compute provider.
+    pub fn upsert_provider_quota(
+        &mut self,
+        mut quota: ProviderQuotaConfig,
+    ) -> Result<ProviderQuotaConfig, ComputeBrokerError> {
+        let key = normalize_provider_key(&quota.provider);
+        if key.is_empty() {
+            return Err(ComputeBrokerError::InvalidRequest(
+                "provider name must not be empty".to_string(),
+            ));
+        }
+        if quota.max_ttl_secs == 0 {
+            return Err(ComputeBrokerError::InvalidRequest(
+                "max_ttl_secs must be greater than zero".to_string(),
+            ));
+        }
+        quota.provider = key.clone();
+        self.provider_quotas.insert(key, quota.clone());
+        Ok(quota)
+    }
+
+    /// Remove a custom provider quota override (falling back to defaults).
+    pub fn delete_provider_quota(&mut self, provider: &str) -> Option<ProviderQuotaConfig> {
+        self.provider_quotas
+            .remove(&normalize_provider_key(provider))
+    }
+
+    /// Upsert a persisted non-secret OpenBao KV provider connection reference.
+    pub fn upsert_provider_connection(
+        &mut self,
+        mut conn: ComputeProviderConnectionConfig,
+    ) -> Result<ComputeProviderConnectionConfig, ComputeBrokerError> {
+        let key = normalize_provider_key(&conn.provider);
+        if key.is_empty() || conn.openbao_kv_path.trim().is_empty() {
+            return Err(ComputeBrokerError::InvalidRequest(
+                "provider and openbao_kv_path are required".to_string(),
+            ));
+        }
+        conn.provider = key.clone();
+        if conn.openbao_kv_mount.trim().is_empty() {
+            conn.openbao_kv_mount = default_openbao_mount();
+        }
+        self.provider_connections.insert(key, conn.clone());
+        Ok(conn)
+    }
+
+    /// Remove a persisted provider connection reference.
+    pub fn delete_provider_connection(
+        &mut self,
+        provider: &str,
+    ) -> Option<ComputeProviderConnectionConfig> {
+        self.provider_connections
+            .remove(&normalize_provider_key(provider))
+    }
+
+    /// Record a provision/lease usage event and prune entries older than 30 days.
+    pub fn record_provider_usage(
+        &mut self,
+        provider: &str,
+        cost_usd_cents: u64,
+        session_id: SessionId,
+        reference_id: impl Into<String>,
+        timestamp_ms: u64,
+    ) {
+        let key = normalize_provider_key(provider);
+        let cutoff = timestamp_ms.saturating_sub(THIRTY_DAYS_MS);
+        self.provider_usage.retain(|r| r.timestamp_ms >= cutoff);
+        self.provider_usage.push(ProviderUsageRecord {
+            provider: key,
+            timestamp_ms,
+            cost_usd_cents,
+            session_id,
+            reference_id: reference_id.into(),
+        });
+    }
+
+    /// Compute live quota usage and headroom for `provider`.
+    #[must_use]
+    pub fn provider_quota_report(
+        &self,
+        provider: &str,
+        extra_active_instances: u32,
+        now_ms: u64,
+    ) -> ProviderQuotaReport {
+        let key = normalize_provider_key(provider);
+        let (config, is_custom) = self.effective_provider_quota(&key);
+        let active_broker_leases = self
+            .leases
+            .values()
+            .filter(|l| l.is_active(now_ms) && l.tier.as_str() == key)
+            .count() as u32;
+        let active_leases = active_broker_leases.saturating_add(extra_active_instances);
+
+        let day_cutoff = now_ms.saturating_sub(ONE_DAY_MS);
+        let month_cutoff = now_ms.saturating_sub(THIRTY_DAYS_MS);
+        let mut provisions_last_24h = 0u32;
+        let mut spend_last_24h_usd_cents = 0u64;
+        let mut spend_last_30d_usd_cents = 0u64;
+
+        for rec in &self.provider_usage {
+            if rec.provider != key {
+                continue;
+            }
+            if rec.timestamp_ms >= month_cutoff {
+                spend_last_30d_usd_cents =
+                    spend_last_30d_usd_cents.saturating_add(rec.cost_usd_cents);
+            }
+            if rec.timestamp_ms >= day_cutoff {
+                provisions_last_24h = provisions_last_24h.saturating_add(1);
+                spend_last_24h_usd_cents =
+                    spend_last_24h_usd_cents.saturating_add(rec.cost_usd_cents);
+            }
+        }
+
+        let remaining_concurrent_slots = config.max_concurrent_leases.saturating_sub(active_leases);
+        let remaining_daily_provisions = config
+            .max_daily_provisions
+            .saturating_sub(provisions_last_24h);
+        let remaining_daily_budget_usd_cents = (config.daily_budget_usd_cents > 0).then(|| {
+            config
+                .daily_budget_usd_cents
+                .saturating_sub(spend_last_24h_usd_cents)
+        });
+        let remaining_monthly_budget_usd_cents = (config.monthly_budget_usd_cents > 0).then(|| {
+            config
+                .monthly_budget_usd_cents
+                .saturating_sub(spend_last_30d_usd_cents)
+        });
+
+        let mut exhausted_reasons = Vec::new();
+        if !config.enabled {
+            exhausted_reasons.push("provider disabled by administrator quota".to_string());
+        }
+        if active_leases >= config.max_concurrent_leases {
+            exhausted_reasons.push(format!(
+                "concurrent limit reached ({active_leases}/{})",
+                config.max_concurrent_leases
+            ));
+        }
+        if provisions_last_24h >= config.max_daily_provisions {
+            exhausted_reasons.push(format!(
+                "daily provision limit reached ({provisions_last_24h}/{})",
+                config.max_daily_provisions
+            ));
+        }
+        if let Some(0) = remaining_daily_budget_usd_cents {
+            exhausted_reasons.push(format!(
+                "daily spend cap reached ({spend_last_24h_usd_cents}/{} cents)",
+                config.daily_budget_usd_cents
+            ));
+        }
+        if let Some(0) = remaining_monthly_budget_usd_cents {
+            exhausted_reasons.push(format!(
+                "monthly spend cap reached ({spend_last_30d_usd_cents}/{} cents)",
+                config.monthly_budget_usd_cents
+            ));
+        }
+
+        ProviderQuotaReport {
+            config,
+            usage: ProviderQuotaUsage {
+                active_leases,
+                provisions_last_24h,
+                spend_last_24h_usd_cents,
+                spend_last_30d_usd_cents,
+                remaining_concurrent_slots,
+                remaining_daily_provisions,
+                remaining_daily_budget_usd_cents,
+                remaining_monthly_budget_usd_cents,
+                exhausted: !exhausted_reasons.is_empty(),
+                exhausted_reasons,
+            },
+            is_custom,
+        }
+    }
+
+    /// Enforce provider quotas before granting a lease or provisioning a cloud instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_provider_quota(
+        &self,
+        provider: &str,
+        extra_active_instances: u32,
+        now_ms: u64,
+        requested_ttl_secs: u64,
+        estimated_cost_usd_cents: u64,
+        region: Option<&str>,
+        instance_type: Option<&str>,
+    ) -> Result<(), ComputeBrokerError> {
+        let report = self.provider_quota_report(provider, extra_active_instances, now_ms);
+        let cfg = &report.config;
+        let u = &report.usage;
+
+        if !cfg.enabled {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' is disabled by administrator quota",
+                cfg.provider
+            )));
+        }
+        if u.active_leases >= cfg.max_concurrent_leases {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' reached max_concurrent_leases ({}/{})",
+                cfg.provider, u.active_leases, cfg.max_concurrent_leases
+            )));
+        }
+        if u.provisions_last_24h >= cfg.max_daily_provisions {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' reached max_daily_provisions ({}/{})",
+                cfg.provider, u.provisions_last_24h, cfg.max_daily_provisions
+            )));
+        }
+        if requested_ttl_secs > cfg.max_ttl_secs {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' requested ttl_secs={} exceeds max_ttl_secs={}",
+                cfg.provider, requested_ttl_secs, cfg.max_ttl_secs
+            )));
+        }
+        if cfg.daily_budget_usd_cents > 0
+            && u.spend_last_24h_usd_cents
+                .saturating_add(estimated_cost_usd_cents)
+                > cfg.daily_budget_usd_cents
+        {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' would exceed daily_budget_usd_cents ({} + {} > {})",
+                cfg.provider,
+                u.spend_last_24h_usd_cents,
+                estimated_cost_usd_cents,
+                cfg.daily_budget_usd_cents
+            )));
+        }
+        if cfg.monthly_budget_usd_cents > 0
+            && u.spend_last_30d_usd_cents
+                .saturating_add(estimated_cost_usd_cents)
+                > cfg.monthly_budget_usd_cents
+        {
+            return Err(ComputeBrokerError::QuotaExceeded(format!(
+                "provider '{}' would exceed monthly_budget_usd_cents ({} + {} > {})",
+                cfg.provider,
+                u.spend_last_30d_usd_cents,
+                estimated_cost_usd_cents,
+                cfg.monthly_budget_usd_cents
+            )));
+        }
+        if let Some(reg) = region {
+            if !cfg.allowed_regions.is_empty() && !cfg.allowed_regions.iter().any(|r| r == reg) {
+                return Err(ComputeBrokerError::QuotaExceeded(format!(
+                    "region '{reg}' is not in allowed_regions for provider '{}'",
+                    cfg.provider
+                )));
+            }
+        }
+        if let Some(itype) = instance_type {
+            if !cfg.allowed_instance_types.is_empty()
+                && !cfg.allowed_instance_types.iter().any(|t| t == itype)
+            {
+                return Err(ComputeBrokerError::QuotaExceeded(format!(
+                    "instance_type '{itype}' is not in allowed_instance_types for provider '{}'",
+                    cfg.provider
+                )));
+            }
+            if let (Some(max_vcpus), Some(inferred)) = (
+                cfg.max_vcpus_per_instance,
+                infer_vcpus_from_instance_type(itype),
+            ) {
+                if inferred > max_vcpus {
+                    return Err(ComputeBrokerError::QuotaExceeded(format!(
+                        "instance_type '{itype}' ({inferred} vCPUs) exceeds max_vcpus_per_instance={max_vcpus} for provider '{}'",
+                        cfg.provider
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return all known provider keys (defaults + custom quotas + configured connections).
+    #[must_use]
+    pub fn all_provider_keys(&self) -> Vec<String> {
+        let mut keys: BTreeSet<String> = default_provider_quotas().into_keys().collect();
+        keys.extend(self.provider_quotas.keys().cloned());
+        keys.extend(self.provider_connections.keys().cloned());
+        keys.into_iter().collect()
     }
 }
 

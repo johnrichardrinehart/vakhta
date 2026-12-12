@@ -1007,6 +1007,81 @@ impl From<CliConfidentiality> for ConfidentialityLevel {
 enum ComputeCommands {
     /// List registered compute fabric hosts.
     Hosts,
+    /// Show the full compute catalog (targets, golden images, quotas, and providers).
+    Catalog,
+    /// Inspect per-provider compute quotas and live rolling usage.
+    Quotas {
+        /// Optional provider filter (mycelium, tailscale, nixbuild, gce, exe_dev, prod_audit).
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Dynamically configure per-provider compute quotas on vakhtad (administrator only).
+    QuotaSet {
+        /// Provider key (mycelium, tailscale, nixbuild, gce, exe_dev, prod_audit).
+        provider: String,
+        /// Enable or disable this provider (`true` or `false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Maximum concurrent active leases or instances.
+        #[arg(long)]
+        max_concurrent: Option<u32>,
+        /// Maximum provisions or leases in any rolling 24-hour window.
+        #[arg(long)]
+        max_daily: Option<u32>,
+        /// Maximum allowed lease or VM lifetime in seconds.
+        #[arg(long)]
+        max_ttl_secs: Option<u64>,
+        /// Maximum rolling 24-hour spend in USD cents (0 = uncapped).
+        #[arg(long)]
+        daily_budget_cents: Option<u64>,
+        /// Maximum rolling 30-day spend in USD cents (0 = uncapped).
+        #[arg(long)]
+        monthly_budget_cents: Option<u64>,
+        /// Optional maximum vCPUs per single cloud instance.
+        #[arg(long)]
+        max_vcpus: Option<u32>,
+        /// Restrict cloud provisions to these regions (repeatable).
+        #[arg(long = "allowed-region")]
+        allowed_regions: Vec<String>,
+        /// Restrict cloud provisions to these instance types (repeatable).
+        #[arg(long = "allowed-instance-type")]
+        allowed_instance_types: Vec<String>,
+    },
+    /// Reset a provider's quota override back to vakhtad defaults.
+    QuotaReset {
+        /// Provider key to reset.
+        provider: String,
+    },
+    /// Inspect configured external compute providers and OpenBao hydration status.
+    Providers {
+        /// Optional single provider key.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Bind a compute provider to an OpenBao KV secret path and reload it live.
+    ProviderSet {
+        /// Provider key (tailscale, gce, exe_dev, nixbuild).
+        provider: String,
+        /// OpenBao KV v2 secret path (for example `vakhta/gcp`).
+        #[arg(long)]
+        openbao_path: String,
+        /// OpenBao KV v2 mount name (default `secret`).
+        #[arg(long, default_value = "secret")]
+        openbao_mount: String,
+        /// Enable or disable this provider (`true` or `false`).
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        /// Non-secret driver settings as `KEY=VALUE` pairs (repeatable).
+        #[arg(long = "setting")]
+        settings: Vec<String>,
+    },
+    /// Reload all compute provider drivers and OpenBao SSH CA key from OpenBao.
+    ProviderReload,
+    /// Remove a custom compute provider connection from vakhtad.
+    ProviderRm {
+        /// Provider key to remove.
+        provider: String,
+    },
     /// Schedule a session workload onto an eligible compute host.
     Schedule {
         #[arg(long)]
@@ -3999,6 +4074,184 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     &client,
                     Method::GET,
                     "/v1/compute/hosts",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::Catalog => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    "/v1/compute/catalog",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::Quotas { provider } => {
+                let path = match provider {
+                    Some(p) => format!("/v1/compute/quotas/{}", p.trim()),
+                    None => "/v1/compute/quotas".to_string(),
+                };
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::QuotaSet {
+                provider,
+                enabled,
+                max_concurrent,
+                max_daily,
+                max_ttl_secs,
+                daily_budget_cents,
+                monthly_budget_cents,
+                max_vcpus,
+                allowed_regions,
+                allowed_instance_types,
+            } => {
+                let path = format!("/v1/compute/quotas/{}", provider.trim());
+                // Fetch current effective quota so partial flag updates preserve unspecified fields.
+                let current = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                let mut cfg = current
+                    .get("config")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "provider": provider.trim() }));
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("provider".to_string(), json!(provider.trim()));
+                    if let Some(v) = enabled {
+                        obj.insert("enabled".to_string(), json!(v));
+                    }
+                    if let Some(v) = max_concurrent {
+                        obj.insert("max_concurrent_leases".to_string(), json!(v));
+                    }
+                    if let Some(v) = max_daily {
+                        obj.insert("max_daily_provisions".to_string(), json!(v));
+                    }
+                    if let Some(v) = max_ttl_secs {
+                        obj.insert("max_ttl_secs".to_string(), json!(v));
+                    }
+                    if let Some(v) = daily_budget_cents {
+                        obj.insert("daily_budget_usd_cents".to_string(), json!(v));
+                    }
+                    if let Some(v) = monthly_budget_cents {
+                        obj.insert("monthly_budget_usd_cents".to_string(), json!(v));
+                    }
+                    if let Some(v) = max_vcpus {
+                        obj.insert("max_vcpus_per_instance".to_string(), json!(v));
+                    }
+                    if !allowed_regions.is_empty() {
+                        obj.insert("allowed_regions".to_string(), json!(allowed_regions));
+                    }
+                    if !allowed_instance_types.is_empty() {
+                        obj.insert(
+                            "allowed_instance_types".to_string(),
+                            json!(allowed_instance_types),
+                        );
+                    }
+                }
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::PUT,
+                    &path,
+                    Some(cfg),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::QuotaReset { provider } => {
+                let path = format!("/v1/compute/quotas/{}", provider.trim());
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::DELETE,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::Providers { provider } => {
+                let path = match provider {
+                    Some(p) => format!("/v1/compute/providers/{}", p.trim()),
+                    None => "/v1/compute/providers".to_string(),
+                };
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::GET,
+                    &path,
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::ProviderSet {
+                provider,
+                openbao_path,
+                openbao_mount,
+                enabled,
+                settings,
+            } => {
+                let mut setting_map = serde_json::Map::new();
+                for pair in settings {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err(CliError::InvalidArg(format!(
+                            "invalid --setting '{pair}': expected KEY=VALUE"
+                        )));
+                    };
+                    setting_map.insert(k.trim().to_string(), json!(v.trim()));
+                }
+                let path = format!("/v1/compute/providers/{}", provider.trim());
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::PUT,
+                    &path,
+                    Some(json!({
+                        "provider": provider.trim(),
+                        "enabled": enabled,
+                        "openbao_kv_mount": openbao_mount,
+                        "openbao_kv_path": openbao_path,
+                        "settings": setting_map,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::ProviderReload => {
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    "/v1/compute/providers/reload",
+                    None,
+                    &auth_headers,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            ComputeCommands::ProviderRm { provider } => {
+                let path = format!("/v1/compute/providers/{}", provider.trim());
+                let val = send_json_request_with_headers(
+                    &client,
+                    Method::DELETE,
+                    &path,
                     None,
                     &auth_headers,
                 )

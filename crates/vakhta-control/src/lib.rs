@@ -42,8 +42,9 @@ pub use cloud_drivers::{
 };
 pub use compute::ComputeFabric;
 pub use compute_api::{
-    ComputeCatalogResp, ComputeReapReport, PreapproveTailscaleResp, RequestComputeLeaseReq,
-    RequestComputeLeaseResp, StoreArtifactReq, reap_expired_compute,
+    ComputeCatalogResp, ComputeProviderStatusView, ComputeReapReport, PreapproveTailscaleResp,
+    ProviderReloadResp, RequestComputeLeaseReq, RequestComputeLeaseResp, StoreArtifactReq,
+    reap_expired_compute, reload_compute_providers_from_openbao,
 };
 pub use device_auth::{
     DEFAULT_DEVICE_MAX_CERT_TTL_SECS, DEVICE_CHALLENGE_TTL_MS, DeviceAuthError, DeviceAuthRegistry,

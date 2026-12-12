@@ -72,11 +72,14 @@ use crate::cloud::{
 use crate::cloud_drivers::CloudProviderDriver;
 use crate::compute::ComputeFabric;
 use crate::compute_api::{
-    compute_mcp_tool_defs, create_compute_lease, delete_compute_lease,
+    compute_mcp_tool_defs, create_compute_lease, delete_compute_lease, delete_compute_provider,
+    delete_compute_target, delete_golden_image, delete_provider_quota,
     destroy_cloud_instance_inner, execute_compute_mcp_tool, get_compute_catalog,
-    launch_approved_cloud_instance, list_compute_audit, list_session_artifacts,
-    post_session_artifact, preapprove_session_tailscale, register_golden_image,
-    upsert_compute_target,
+    get_compute_provider, get_compute_target, get_golden_image, get_provider_quota,
+    launch_approved_cloud_instance, list_compute_audit, list_compute_providers,
+    list_provider_quotas, list_session_artifacts, post_session_artifact,
+    preapprove_session_tailscale, put_compute_provider, put_compute_target, put_golden_image,
+    put_provider_quota, register_golden_image, reload_compute_providers, upsert_compute_target,
 };
 use crate::device_auth::{
     DeviceAuthError, DeviceAuthRegistry, DeviceChallengeView, EnrollDeviceInput,
@@ -210,10 +213,13 @@ pub struct ControlPlane {
     authz_state: RwLock<AuthzPolicyState>,
     tab_access: Arc<TabAccessRegistry>,
     device_auth: Arc<DeviceAuthRegistry>,
-    cloud_drivers: BTreeMap<vakhta_core::cloud::CloudProviderKind, Arc<dyn CloudProviderDriver>>,
-    tailscale_broker: Option<TailscaleBroker>,
+    cloud_drivers:
+        RwLock<BTreeMap<vakhta_core::cloud::CloudProviderKind, Arc<dyn CloudProviderDriver>>>,
+    tailscale_broker: RwLock<Option<TailscaleBroker>>,
     nebula_ca: EphemeralNebulaCa,
-    openbao_ssh_ca_pubkey: Option<String>,
+    openbao_ssh_ca_pubkey: RwLock<Option<String>>,
+    nixbuild_configured: RwLock<bool>,
+    provider_load_errors: RwLock<BTreeMap<String, String>>,
     auto_renew_hosts: Vec<String>,
     runner_cert_ttl_secs: u64,
 }
@@ -327,10 +333,12 @@ impl ControlPlane {
             authz_state: RwLock::new(AuthzPolicyState::default()),
             tab_access,
             device_auth: Arc::new(DeviceAuthRegistry::new()),
-            cloud_drivers: options.cloud_drivers,
-            tailscale_broker: options.tailscale_broker,
+            cloud_drivers: RwLock::new(options.cloud_drivers),
+            tailscale_broker: RwLock::new(options.tailscale_broker),
             nebula_ca: options.nebula_ca.unwrap_or_default(),
-            openbao_ssh_ca_pubkey: options.openbao_ssh_ca_pubkey,
+            openbao_ssh_ca_pubkey: RwLock::new(options.openbao_ssh_ca_pubkey),
+            nixbuild_configured: RwLock::new(false),
+            provider_load_errors: RwLock::new(BTreeMap::new()),
             auto_renew_hosts: options
                 .auto_renew_hosts
                 .into_iter()
@@ -815,33 +823,99 @@ impl ControlPlane {
         self.openbao_ephemeral_token.as_deref()
     }
 
-    pub(crate) fn openbao_ssh_ca_pubkey(&self) -> Option<&str> {
-        self.openbao_ssh_ca_pubkey.as_deref()
+    pub(crate) fn openbao_ssh_ca_pubkey(&self) -> Option<String> {
+        self.openbao_ssh_ca_pubkey
+            .read()
+            .expect("lock poisoned")
+            .clone()
+    }
+
+    pub(crate) fn set_openbao_ssh_ca_pubkey(&self, pubkey: Option<String>) {
+        *self.openbao_ssh_ca_pubkey.write().expect("lock poisoned") = pubkey;
     }
 
     pub(crate) fn nixbuild_policy(&self) -> &NixBuildPolicy {
         &self.nixbuild_policy
     }
 
+    pub(crate) fn nixbuild_configured(&self) -> bool {
+        *self.nixbuild_configured.read().expect("lock poisoned")
+    }
+
+    pub(crate) fn set_nixbuild_configured(&self, configured: bool) {
+        *self.nixbuild_configured.write().expect("lock poisoned") = configured;
+    }
+
     pub(crate) fn nebula_ca(&self) -> &EphemeralNebulaCa {
         &self.nebula_ca
     }
 
-    pub(crate) fn tailscale_broker(&self) -> Option<&TailscaleBroker> {
-        self.tailscale_broker.as_ref()
+    pub(crate) fn tailscale_broker(&self) -> Option<TailscaleBroker> {
+        self.tailscale_broker.read().expect("lock poisoned").clone()
+    }
+
+    pub(crate) fn set_tailscale_broker(&self, broker: Option<TailscaleBroker>) {
+        *self.tailscale_broker.write().expect("lock poisoned") = broker;
     }
 
     pub(crate) fn cloud_driver(
         &self,
         kind: vakhta_core::cloud::CloudProviderKind,
     ) -> Option<Arc<dyn CloudProviderDriver>> {
-        self.cloud_drivers.get(&kind).cloned()
+        self.cloud_drivers
+            .read()
+            .expect("lock poisoned")
+            .get(&kind)
+            .cloned()
+    }
+
+    pub(crate) fn set_cloud_driver(
+        &self,
+        kind: vakhta_core::cloud::CloudProviderKind,
+        driver: Arc<dyn CloudProviderDriver>,
+    ) {
+        self.cloud_drivers
+            .write()
+            .expect("lock poisoned")
+            .insert(kind, driver);
+    }
+
+    pub(crate) fn remove_cloud_driver(&self, kind: vakhta_core::cloud::CloudProviderKind) {
+        self.cloud_drivers
+            .write()
+            .expect("lock poisoned")
+            .remove(&kind);
     }
 
     pub(crate) fn configured_cloud_driver_kinds(
         &self,
     ) -> Vec<vakhta_core::cloud::CloudProviderKind> {
-        self.cloud_drivers.keys().copied().collect()
+        self.cloud_drivers
+            .read()
+            .expect("lock poisoned")
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn provider_load_error(&self, provider: &str) -> Option<String> {
+        self.provider_load_errors
+            .read()
+            .expect("lock poisoned")
+            .get(provider)
+            .cloned()
+    }
+
+    pub(crate) fn set_provider_load_error(&self, provider: &str, err: Option<String>) {
+        let mut guard = self.provider_load_errors.write().expect("lock poisoned");
+        match err {
+            Some(msg) => {
+                guard.insert(provider.to_string(), msg);
+            }
+            None => {
+                guard.remove(provider);
+            }
+        }
     }
 
     pub(crate) fn inner_read(&self) -> std::sync::RwLockReadGuard<'_, ControlPlaneSnapshot> {
@@ -1277,7 +1351,37 @@ pub fn build_router(state: Arc<ControlPlane>) -> Router {
         .route("/v1/compute/schedule", post(schedule_compute_workload))
         .route("/v1/compute/catalog", get(get_compute_catalog))
         .route("/v1/compute/targets", post(upsert_compute_target))
+        .route(
+            "/v1/compute/targets/{id}",
+            get(get_compute_target)
+                .put(put_compute_target)
+                .delete(delete_compute_target),
+        )
         .route("/v1/compute/images", post(register_golden_image))
+        .route(
+            "/v1/compute/images/{id}",
+            get(get_golden_image)
+                .put(put_golden_image)
+                .delete(delete_golden_image),
+        )
+        .route("/v1/compute/quotas", get(list_provider_quotas))
+        .route(
+            "/v1/compute/quotas/{provider}",
+            get(get_provider_quota)
+                .put(put_provider_quota)
+                .delete(delete_provider_quota),
+        )
+        .route("/v1/compute/providers", get(list_compute_providers))
+        .route(
+            "/v1/compute/providers/reload",
+            post(reload_compute_providers),
+        )
+        .route(
+            "/v1/compute/providers/{provider}",
+            get(get_compute_provider)
+                .put(put_compute_provider)
+                .delete(delete_compute_provider),
+        )
         .route("/v1/compute/leases", post(create_compute_lease))
         .route("/v1/compute/leases/{id}", delete(delete_compute_lease))
         .route(
@@ -3144,11 +3248,49 @@ async fn submit_nixbuild(
         ));
     }
 
-    let cap_req = cp.nixbuild_policy.to_capability_request(&req, now_ms());
+    let ts = now_ms();
+    let cap_req = cp.nixbuild_policy.to_capability_request(&req, ts);
 
     let (decision, remaining_session_budget, pending_approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
+        let requested_ttl_secs = 1800;
+        if let Err(err) = guard.compute_broker.check_provider_quota(
+            "nixbuild",
+            0,
+            ts,
+            requested_ttl_secs,
+            req.estimated_cost_units,
+            None,
+            None,
+        ) {
+            guard.compute_broker.push_audit(
+                vakhta_core::compute_broker::ComputeAuditKind::QuotaExceeded,
+                session_id.clone(),
+                format!("session:{session_id}"),
+                "nixbuild",
+                err.to_string(),
+                serde_json::json!({
+                    "provider": "nixbuild",
+                    "estimated_cost_units": req.estimated_cost_units,
+                }),
+                ts,
+            );
+            cp.persist_locked(&mut guard)?;
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                err.to_string(),
+            ));
+        }
         let decision = guard.broker.evaluate(cap_req);
+        if let BrokerDecision::Allow { ref lease_id, .. } = decision {
+            guard.compute_broker.record_provider_usage(
+                "nixbuild",
+                req.estimated_cost_units,
+                session_id.clone(),
+                lease_id.clone(),
+                ts,
+            );
+        }
         let pending = if let BrokerDecision::RequireApproval(ref approval) = decision {
             cp.restate.register(
                 approval.awakeable_id.clone(),
@@ -5878,6 +6020,50 @@ async fn provision_cloud(
 
     let (instance, approval) = {
         let mut guard = cp.inner.write().expect("lock poisoned");
+        let provider_key = spec.provider.as_str();
+        let active_cloud_for_provider = guard
+            .cloud
+            .list_instances()
+            .into_iter()
+            .filter(|i| {
+                i.provider == spec.provider
+                    && i.status != vakhta_core::cloud::CloudInstanceStatus::Terminated
+            })
+            .count() as u32;
+        let requested_ttl_secs = spec
+            .ttl_ms
+            .unwrap_or(guard.cloud.policy.default_ttl_ms)
+            .div_ceil(1000);
+        if let Err(err) = guard.compute_broker.check_provider_quota(
+            provider_key,
+            active_cloud_for_provider,
+            ts,
+            requested_ttl_secs,
+            spec.estimated_cost_units,
+            Some(&spec.region),
+            Some(&spec.instance_type),
+        ) {
+            guard.compute_broker.push_audit(
+                vakhta_core::compute_broker::ComputeAuditKind::QuotaExceeded,
+                spec.session_id.clone(),
+                format!("session:{}", spec.session_id),
+                provider_key,
+                err.to_string(),
+                serde_json::json!({
+                    "provider": provider_key,
+                    "region": spec.region,
+                    "instance_type": spec.instance_type,
+                    "requested_ttl_secs": requested_ttl_secs,
+                    "estimated_cost_units": spec.estimated_cost_units,
+                }),
+                ts,
+            );
+            cp.persist_locked(&mut guard)?;
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                err.to_string(),
+            ));
+        }
         let _ = guard.cloud.validate_provision(&spec)?;
         let decision = guard.broker.evaluate(cap_req);
         match decision {
@@ -5891,6 +6077,13 @@ async fn provision_cloud(
                     guard
                         .cloud
                         .create_pending(&spec, approval.approval_id.clone(), ts)?;
+                guard.compute_broker.record_provider_usage(
+                    provider_key,
+                    spec.estimated_cost_units,
+                    spec.session_id.clone(),
+                    instance.instance_id.clone(),
+                    ts,
+                );
                 cp.persist_locked(&mut guard)?;
                 (instance, *approval)
             }

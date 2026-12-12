@@ -17,8 +17,8 @@ use vakhta_core::cloud::{CloudProviderKind, GoldenImageSpec, ImageProvenance};
 use vakhta_core::compute_broker::{
     ComputeAuditEvent, ComputeAuditKind, ComputeLeaseTier, ComputeTargetDescriptor,
 };
-use vakhta_storage::cas::{MemoryObjectStore, MultiBackendCas, ObjectStore};
-use vakhta_storage::snapshot::MemorySnapshotStore;
+use vakhta_storage::cas::{FsObjectStore, MemoryObjectStore, MultiBackendCas, ObjectStore};
+use vakhta_storage::snapshot::{JsonFileSnapshotStore, MemorySnapshotStore};
 
 const SAMPLE_ED25519_PUB: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestSpawnerKeyForUz801 uz801-0";
@@ -199,6 +199,7 @@ async fn centralized_compute_brokering_mcp_tailscale_gce_openbao_and_cas_artifac
                 project_id: "vakhta-gcp".to_string(),
                 default_zone_suffix: "a".to_string(),
                 bearer_token: "gcp-token".to_string(),
+                service_account_json: None,
                 use_spot_vm: true,
             })
             .unwrap(),
@@ -644,4 +645,320 @@ async fn centralized_compute_brokering_mcp_tailscale_gce_openbao_and_cas_artifac
     bao_srv.abort();
     ts_srv.abort();
     gce_srv.abort();
+}
+
+#[tokio::test]
+async fn provider_quotas_enforcement_openbao_hydration_and_terraform_crud() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state.json");
+    let store = Arc::new(JsonFileSnapshotStore::new(&state_path));
+    let cas = Arc::new(MultiBackendCas::new(
+        vec![Arc::new(
+            FsObjectStore::new("local", dir.path().join("cas")).unwrap(),
+        )],
+        1,
+    ));
+
+    // Mock OpenBao server serving SSH CA public key + KV v2 secrets for tailscale, gcp, exedev, nixbuild.
+    let bao_app = Router::new()
+        .route(
+            "/v1/ssh/public_key",
+            get(|| async { "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockOpenBaoSshCaKey vakhta-ca\n" }),
+        )
+        .route(
+            "/v1/secret/data/vakhta/tailscale",
+            get(|| async {
+                Json(json!({
+                    "data": {
+                        "data": {
+                            "tailnet": "example.ts.net",
+                            "oauth_client_id": "ts-client-secret-id",
+                            "oauth_client_secret": "tskey-client-SUPER-SECRET-TOKEN"
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v1/secret/data/vakhta/gcp",
+            get(|| async {
+                Json(json!({
+                    "data": {
+                        "data": {
+                            "project_id": "vakhta-prod-123",
+                            "bearer_token": "ya29.SUPER-SECRET-GCP-TOKEN"
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v1/secret/data/vakhta/exedev",
+            get(|| async {
+                Json(json!({
+                    "data": {
+                        "data": {
+                            "api_token": "exedev-SUPER-SECRET-API-KEY"
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v1/secret/data/vakhta/nixbuild",
+            get(|| async {
+                Json(json!({
+                    "data": {
+                        "data": {
+                            "ssh_private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPER-SECRET-NIXBUILD\n-----END OPENSSH PRIVATE KEY-----"
+                        }
+                    }
+                }))
+            }),
+        );
+    let bao_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bao_addr = bao_listener.local_addr().unwrap();
+    let bao_srv = tokio::spawn(async move { axum::serve(bao_listener, bao_app).await.unwrap() });
+
+    let openbao = OpenBaoClient::new(OpenBaoConfig::new(format!("http://{bao_addr}"))).unwrap();
+    let opts = ControlPlaneOptions {
+        openbao: Some(openbao),
+        openbao_ephemeral_token: Some("hvs.mock-root".to_string()),
+        ..ControlPlaneOptions::default()
+    };
+
+    let cp = ControlPlane::open_with_options(store, cas, Arc::new(RecordingNotifier::new()), opts)
+        .unwrap();
+    let router = build_router(Arc::clone(&cp));
+
+    // 1. Default quotas are returned for all 6 tiers/providers.
+    let (st, quotas_json) = json_req(&router, "GET", "/v1/compute/quotas", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let quotas = quotas_json.as_array().unwrap();
+    for expected in [
+        "mycelium",
+        "tailscale",
+        "nixbuild",
+        "gce",
+        "exe_dev",
+        "prod_audit",
+    ] {
+        assert!(
+            quotas
+                .iter()
+                .any(|q| q["config"]["provider"] == expected && q["config"]["enabled"] == true),
+            "missing default enabled quota for {expected}"
+        );
+    }
+
+    // 2. Bind all 4 external providers to OpenBao via admin PUT /v1/compute/providers/{provider}.
+    for (prov, path, settings) in [
+        ("tailscale", "vakhta/tailscale", json!({})),
+        (
+            "gce",
+            "vakhta/gcp",
+            json!({ "default_zone_suffix": "b", "use_spot_vm": "true" }),
+        ),
+        (
+            "exe_dev",
+            "vakhta/exedev",
+            json!({ "api_base": "https://api.exe.dev" }),
+        ),
+        ("nixbuild", "vakhta/nixbuild", json!({})),
+    ] {
+        let (st, resp) = json_req(
+            &router,
+            "PUT",
+            &format!("/v1/compute/providers/{prov}"),
+            Some(json!({
+                "provider": prov,
+                "enabled": true,
+                "openbao_kv_mount": "secret",
+                "openbao_kv_path": path,
+                "settings": settings,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "PUT provider {prov} failed: {resp}");
+        assert_eq!(
+            resp["driver_active"], true,
+            "driver not active for {prov}: {resp}"
+        );
+        assert_eq!(resp["configured_in_openbao"], true);
+    }
+
+    // Verify raw secrets NEVER touch state.json on disk.
+    let raw_state = std::fs::read_to_string(&state_path).unwrap();
+    for secret_needle in [
+        "tskey-client-SUPER-SECRET-TOKEN",
+        "ya29.SUPER-SECRET-GCP-TOKEN",
+        "exedev-SUPER-SECRET-API-KEY",
+        "SUPER-SECRET-NIXBUILD",
+    ] {
+        assert!(
+            !raw_state.contains(secret_needle),
+            "state.json must never persist secret '{secret_needle}'"
+        );
+    }
+
+    // 3. Full CRUD on targets and golden images (required by terraform-provider-vakhta).
+    let (st, created_target) = json_req(
+        &router,
+        "PUT",
+        "/v1/compute/targets/framie-tf",
+        Some(json!({
+            "target_id": "framie-tf",
+            "tier": "mycelium",
+            "endpoint": "10.77.0.2",
+            "port": 22,
+            "default_principal": "vakhta-builder",
+            "allowed_principals": ["vakhta-builder"],
+            "arch": "x86_64-linux",
+            "ram_mib": 32768,
+            "enabled": true,
+            "description": "Terraform-managed Tier 0 builder"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created_target["target_id"], "framie-tf");
+
+    let (st, fetched_target) =
+        json_req(&router, "GET", "/v1/compute/targets/framie-tf", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_target["endpoint"], "10.77.0.2");
+
+    let (st, created_img) = json_req(
+        &router,
+        "PUT",
+        "/v1/compute/images/tf-gce-cvm",
+        Some(json!({
+            "image_id": "tf-gce-cvm",
+            "provider": "gce",
+            "arch": "x86_64-linux",
+            "description": "Terraform-managed GCE Confidential VM golden image",
+            "provider_image_uri": "projects/vakhta-prod-123/global/images/nixos-cvm-v1",
+            "provenance": {
+                "image_id": "tf-gce-cvm",
+                "flake_ref": "git+https://github.com/johnrichardrinehart/vakhta?rev=deadbeef",
+                "drv_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gce.drv",
+                "toplevel_path": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system",
+                "image_digest": "sha256:cccc"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created_img["image_id"], "tf-gce-cvm");
+
+    let (st, fetched_img) = json_req(&router, "GET", "/v1/compute/images/tf-gce-cvm", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_img["provider"], "gce");
+
+    // 4. Tighten mycelium quota to max_concurrent=1, max_ttl_secs=600 and verify hard enforcement.
+    let (st, updated_q) = json_req(
+        &router,
+        "PUT",
+        "/v1/compute/quotas/mycelium",
+        Some(json!({
+            "provider": "mycelium",
+            "enabled": true,
+            "max_concurrent_leases": 1,
+            "max_daily_provisions": 5,
+            "max_ttl_secs": 600,
+            "daily_budget_usd_cents": 0,
+            "monthly_budget_usd_cents": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_q["is_custom"], true);
+    assert_eq!(updated_q["config"]["max_concurrent_leases"], 1);
+
+    // Request exceeding max_ttl_secs=600 is rejected with 429 Too Many Requests.
+    let (st, ttl_err) = json_req(
+        &router,
+        "POST",
+        "/v1/compute/leases",
+        Some(json!({
+            "session_id": "sess-quota-test",
+            "target_id": "framie-tf",
+            "ssh_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@uz801",
+            "ttl_secs": 1800,
+            "justification": "exceed ttl"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "expected 429: {ttl_err}");
+
+    // Disable mycelium quota -> rejected with 403 Forbidden.
+    let (st, _) = json_req(
+        &router,
+        "PUT",
+        "/v1/compute/quotas/mycelium",
+        Some(json!({
+            "provider": "mycelium",
+            "enabled": false,
+            "max_concurrent_leases": 1,
+            "max_daily_provisions": 5,
+            "max_ttl_secs": 600,
+            "daily_budget_usd_cents": 0,
+            "monthly_budget_usd_cents": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, dis_err) = json_req(
+        &router,
+        "POST",
+        "/v1/compute/leases",
+        Some(json!({
+            "session_id": "sess-quota-test",
+            "target_id": "framie-tf",
+            "ssh_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@uz801",
+            "ttl_secs": 300,
+            "justification": "disabled check"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403: {dis_err}");
+
+    // Reset quota back to default -> is_custom becomes false.
+    let (st, reset_q) = json_req(&router, "DELETE", "/v1/compute/quotas/mycelium", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reset_q["is_custom"], false);
+    assert_eq!(reset_q["config"]["enabled"], true);
+
+    // Delete target & golden image cleanly.
+    let (st, _) = json_req(&router, "DELETE", "/v1/compute/targets/framie-tf", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_req(&router, "GET", "/v1/compute/targets/framie-tf", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = json_req(&router, "DELETE", "/v1/compute/images/tf-gce-cvm", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_req(&router, "GET", "/v1/compute/images/tf-gce-cvm", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Audit log recorded QuotaUpdated, QuotaExceeded, and ProviderConfigured.
+    let (st, audit_json) = json_req(&router, "GET", "/v1/compute/audit", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let events: Vec<ComputeAuditEvent> = serde_json::from_value(audit_json).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ComputeAuditKind::QuotaUpdated)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ComputeAuditKind::QuotaExceeded)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ComputeAuditKind::ProviderConfigured)
+    );
+
+    bao_srv.abort();
 }

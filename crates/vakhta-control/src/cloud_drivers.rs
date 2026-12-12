@@ -1,11 +1,17 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use reqwest::Client;
+use rustls::SignatureScheme;
+use rustls_pki_types::PrivateKeyDer;
+use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use vakhta_core::cloud::{CloudInstance, CloudProviderKind, ImageProvenance};
 use vakhta_core::compute::ConfidentialityLevel;
 
@@ -160,10 +166,26 @@ pub struct GceDriverConfig {
     pub project_id: String,
     #[serde(default = "default_gce_zone_suffix")]
     pub default_zone_suffix: String,
-    /// Pre-minted or static OAuth2 access token (populated from OpenBao/GCP SA token exchange).
+    /// Pre-minted or static OAuth2 access token (optional when `service_account_json` is provided).
+    #[serde(default)]
     pub bearer_token: String,
+    /// Optional raw GCP Service Account JSON key used to mint short-lived OAuth2 tokens via RS256 JWT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_json: Option<String>,
     #[serde(default = "default_true")]
     pub use_spot_vm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GcpServiceAccountKey {
+    client_email: String,
+    private_key: String,
+    #[serde(default = "default_gcp_token_uri")]
+    token_uri: String,
+}
+
+fn default_gcp_token_uri() -> String {
+    "https://oauth2.googleapis.com/token".to_string()
 }
 
 fn default_gce_api_base() -> String {
@@ -184,6 +206,7 @@ pub struct GceConfidentialDriver {
     config: GceDriverConfig,
     base_url: String,
     http: Client,
+    cached_token: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl GceConfidentialDriver {
@@ -192,6 +215,18 @@ impl GceConfidentialDriver {
         if base_url.is_empty() || config.project_id.trim().is_empty() {
             return Err(CloudDriverError::InvalidConfig(
                 "api_base and project_id are required for GCE driver".to_string(),
+            ));
+        }
+        if config.bearer_token.trim().is_empty()
+            && config
+                .service_account_json
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(CloudDriverError::InvalidConfig(
+                "GCE driver requires either bearer_token or service_account_json".to_string(),
             ));
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -203,7 +238,101 @@ impl GceConfidentialDriver {
             config,
             base_url,
             http,
+            cached_token: Arc::new(Mutex::new(None)),
         })
+    }
+
+    async fn resolve_bearer_token(&self) -> Result<String, CloudDriverError> {
+        if !self.config.bearer_token.trim().is_empty() {
+            return Ok(self.config.bearer_token.clone());
+        }
+        let raw_sa = self.config.service_account_json.as_deref().ok_or_else(|| {
+            CloudDriverError::InvalidConfig("missing service_account_json".into())
+        })?;
+        {
+            let guard = self.cached_token.lock().await;
+            if let Some((ref tok, exp)) = *guard {
+                if Instant::now() < exp {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+        let sa: GcpServiceAccountKey = serde_json::from_str(raw_sa).map_err(|err| {
+            CloudDriverError::InvalidConfig(format!("parse GCP service_account_json: {err}"))
+        })?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": sa.client_email,
+                "scope": "https://www.googleapis.com/auth/compute",
+                "aud": sa.token_uri,
+                "iat": now_secs,
+                "exp": now_secs + 3600,
+            }))
+            .map_err(|err| CloudDriverError::InvalidConfig(err.to_string()))?,
+        );
+        let signing_input = format!("{header}.{claims}");
+        let key_der = PrivateKeyDer::from_pem_slice(sa.private_key.as_bytes()).map_err(|err| {
+            CloudDriverError::InvalidConfig(format!("parse GCP SA private_key PEM: {err}"))
+        })?;
+        let signing_key =
+            rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der).map_err(|err| {
+                CloudDriverError::InvalidConfig(format!("load GCP SA RSA key: {err}"))
+            })?;
+        let signer = signing_key
+            .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
+            .ok_or_else(|| {
+                CloudDriverError::InvalidConfig("GCP SA key does not support RS256".into())
+            })?;
+        let sig = signer.sign(signing_input.as_bytes()).map_err(|err| {
+            CloudDriverError::InvalidConfig(format!("sign GCP OAuth2 JWT assertion: {err}"))
+        })?;
+        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
+        let assertion = format!("{signing_input}.{sig_b64}");
+        let resp = self
+            .http
+            .post(&sa.token_uri)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("assertion", assertion.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|err| CloudDriverError::Http(err.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| CloudDriverError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(CloudDriverError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|err| CloudDriverError::Http(format!("decode GCP OAuth2 response: {err}")))?;
+        let token = val["access_token"]
+            .as_str()
+            .ok_or_else(|| {
+                CloudDriverError::Http("GCP OAuth2 response missing access_token".into())
+            })?
+            .to_string();
+        let expires_in = val["expires_in"]
+            .as_u64()
+            .unwrap_or(3600)
+            .saturating_sub(120);
+        let mut guard = self.cached_token.lock().await;
+        *guard = Some((
+            token.clone(),
+            Instant::now() + Duration::from_secs(expires_in.max(60)),
+        ));
+        Ok(token)
     }
 
     fn resolve_zone(&self, region: &str) -> String {
@@ -311,10 +440,11 @@ impl CloudProviderDriver for GceConfidentialDriver {
                 "{}/compute/v1/projects/{}/zones/{zone}/instances",
                 self.base_url, self.config.project_id
             );
+            let token = self.resolve_bearer_token().await?;
             let resp = self
                 .http
                 .post(&url)
-                .bearer_auth(&self.config.bearer_token)
+                .bearer_auth(&token)
                 .json(&payload)
                 .send()
                 .await
@@ -367,10 +497,11 @@ impl CloudProviderDriver for GceConfidentialDriver {
                 "{}/compute/v1/projects/{}/zones/{zone}/instances/{provider_instance_id}",
                 self.base_url, self.config.project_id
             );
+            let token = self.resolve_bearer_token().await?;
             let resp = self
                 .http
                 .delete(&url)
-                .bearer_auth(&self.config.bearer_token)
+                .bearer_auth(&token)
                 .send()
                 .await
                 .map_err(|err| CloudDriverError::Http(err.to_string()))?;
@@ -647,6 +778,7 @@ mod tests {
             project_id: "vakhta-proj".to_string(),
             default_zone_suffix: "a".to_string(),
             bearer_token: "gcp-tok".to_string(),
+            service_account_json: None,
             use_spot_vm: true,
         })
         .expect("driver");

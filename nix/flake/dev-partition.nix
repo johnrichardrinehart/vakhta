@@ -74,6 +74,7 @@
         vakhta-runner = config.packages.vakhta-runner;
         vakhtad = config.packages.vakhtad;
         vakhta-relay = config.packages.vakhta-relay;
+        terraform-provider-vakhta = config.packages.terraform-provider-vakhta;
         clippy = pkgs.rustPlatform.buildRustPackage {
           pname = "vakhta-clippy";
           version = "0.1.0";

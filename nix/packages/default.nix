@@ -29,6 +29,11 @@
         fileset = ../../integrations/omp;
       };
 
+      terraformProviderSrc = pkgs.lib.fileset.toSource {
+        root = ../../terraform-provider-vakhta;
+        fileset = ../../terraform-provider-vakhta;
+      };
+
       mkSingleBinary =
         {
           pname,
@@ -97,6 +102,23 @@
           cargoPackage = "vakhta-relay";
           binName = "vakhta-relay";
           description = "Blind WebSocket-to-UDP edge relay for vakhta";
+        };
+
+        terraform-provider-vakhta = pkgs.buildGoModule {
+          pname = "terraform-provider-vakhta";
+          version = "0.1.0";
+          src = terraformProviderSrc;
+          vendorHash = "sha256-agAcmG+t8d4raXi1B37uVjiI9Z2N3H3hXdnnsKuCKJ4=";
+          env.CGO_ENABLED = 0;
+          ldflags = [
+            "-s"
+            "-w"
+            "-X main.version=0.1.0"
+          ];
+          meta = {
+            description = "Terraform / OpenTofu provider for managing vakhtad compute providers, quotas, targets, and golden images";
+            mainProgram = "terraform-provider-vakhta";
+          };
         };
 
         vakhta-tabnet-wasm = pkgs.stdenv.mkDerivation {

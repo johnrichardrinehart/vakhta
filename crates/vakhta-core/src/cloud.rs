@@ -523,6 +523,17 @@ impl CloudRegistry {
         self.image_catalog.values().cloned().collect()
     }
 
+    /// Look up a registered golden image by ID.
+    #[must_use]
+    pub fn get_golden_image(&self, image_id: &str) -> Option<&GoldenImageSpec> {
+        self.image_catalog.get(image_id)
+    }
+
+    /// Remove a registered golden image by ID.
+    pub fn delete_golden_image(&mut self, image_id: &str) -> Option<GoldenImageSpec> {
+        self.image_catalog.remove(image_id)
+    }
+
     fn alloc_seq(&mut self) -> u64 {
         let seq = self.next_sequence.max(1);
         self.next_sequence = seq.saturating_add(1);

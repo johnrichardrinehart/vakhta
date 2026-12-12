@@ -15,7 +15,8 @@ use vakhta_core::cloud::{
 use vakhta_core::compute::ConfidentialityLevel;
 use vakhta_core::compute_broker::{
     ArtifactKind, ComputeAuditEvent, ComputeAuditKind, ComputeLease, ComputeLeaseTier,
-    ComputeTargetDescriptor, SessionArtifact,
+    ComputeProviderConnectionConfig, ComputeTargetDescriptor, ProviderQuotaConfig,
+    ProviderQuotaReport, SessionArtifact, normalize_provider_key,
 };
 use vakhta_core::identity::{HardwareCsrMetadata, HardwareKeyKind};
 use vakhta_core::now_ms;
@@ -23,11 +24,38 @@ use vakhta_core::session::{HostId, SessionId};
 
 use crate::api::{ApiError, ControlPlane};
 use crate::authz::{AuthzResource, VakhtaAction};
-use crate::cloud_drivers::CloudLaunchRequest;
+use crate::cloud_drivers::{
+    CloudLaunchRequest, ExeDevDriver, ExeDevDriverConfig, GceConfidentialDriver, GceDriverConfig,
+};
 use crate::mtls::MtlsPeerIdentity;
 use crate::nebula_ca::EphemeralNebulaPeerBundle;
 use crate::nixbuild::NixBuildPolicy;
 use crate::openbao::{SignSshRequest, SignedSshCert};
+use crate::repos::DEFAULT_OPENBAO_KV_MOUNT;
+use crate::tailscale::{DEFAULT_TAILSCALE_API_BASE, TailscaleBroker, TailscaleBrokerConfig};
+
+/// Public status view for a configured compute provider (never contains secret material).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeProviderStatusView {
+    pub provider: String,
+    pub enabled: bool,
+    pub configured_in_openbao: bool,
+    pub driver_active: bool,
+    pub openbao_kv_mount: String,
+    pub openbao_kv_path: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Summary returned by `reload_compute_providers_from_openbao` and `POST /v1/compute/providers/reload`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderReloadResp {
+    pub openbao_ssh_ca_loaded: bool,
+    pub active_providers: Vec<String>,
+    pub providers: Vec<ComputeProviderStatusView>,
+}
 
 /// Full compute catalog returned by `GET /v1/compute/catalog` and `vakhta_list_compute`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +66,12 @@ pub struct ComputeCatalogResp {
     pub configured_cloud_drivers: Vec<CloudProviderKind>,
     pub tailscale_broker_configured: bool,
     pub openbao_ssh_ca_configured: bool,
+    #[serde(default)]
+    pub nixbuild_configured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_quotas: Vec<ProviderQuotaReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configured_providers: Vec<ComputeProviderStatusView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_leases: Vec<ComputeLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -529,6 +563,47 @@ pub(crate) async fn execute_compute_mcp_tool(
 
             let (instance, approval) = {
                 let mut guard = cp.inner_write();
+                let provider_key = provider.as_str();
+                let active_cloud_for_provider = guard
+                    .cloud
+                    .list_instances()
+                    .into_iter()
+                    .filter(|i| {
+                        i.provider == provider
+                            && i.status != vakhta_core::cloud::CloudInstanceStatus::Terminated
+                    })
+                    .count() as u32;
+                let requested_ttl_secs = spec
+                    .ttl_ms
+                    .unwrap_or(guard.cloud.policy.default_ttl_ms)
+                    .div_ceil(1000);
+                if let Err(err) = guard.compute_broker.check_provider_quota(
+                    provider_key,
+                    active_cloud_for_provider,
+                    ts,
+                    requested_ttl_secs,
+                    estimated_cost_units,
+                    Some(&region),
+                    Some(&instance_type),
+                ) {
+                    guard.compute_broker.push_audit(
+                        ComputeAuditKind::QuotaExceeded,
+                        sid.clone(),
+                        format!("session:{sid}"),
+                        provider_key,
+                        err.to_string(),
+                        json!({
+                            "provider": provider_key,
+                            "region": region,
+                            "instance_type": instance_type,
+                            "requested_ttl_secs": requested_ttl_secs,
+                            "estimated_cost_units": estimated_cost_units,
+                        }),
+                        ts,
+                    );
+                    cp.persist_snapshot_locked(&mut guard)?;
+                    return Ok(Some(mcp_err(rpc_id, err.to_string())));
+                }
                 if let Err(err) = guard.cloud.validate_provision(&spec) {
                     return Ok(Some(mcp_err(rpc_id, err.to_string())));
                 }
@@ -547,6 +622,13 @@ pub(crate) async fn execute_compute_mcp_tool(
                             Ok(i) => i,
                             Err(err) => return Ok(Some(mcp_err(rpc_id, err.to_string()))),
                         };
+                        guard.compute_broker.record_provider_usage(
+                            provider_key,
+                            estimated_cost_units,
+                            sid.clone(),
+                            inst.instance_id.clone(),
+                            ts,
+                        );
                         guard.compute_broker.push_audit(
                             ComputeAuditKind::CloudProvisionRequested,
                             sid.clone(),
@@ -734,6 +816,9 @@ pub(crate) fn build_compute_catalog(
         })
         .collect();
 
+    let provider_quotas = collect_provider_quota_reports_locked(&guard, ts);
+    let configured_providers = collect_provider_status_views(cp, &guard);
+
     ComputeCatalogResp {
         targets,
         golden_images,
@@ -741,6 +826,9 @@ pub(crate) fn build_compute_catalog(
         configured_cloud_drivers: cp.configured_cloud_driver_kinds(),
         tailscale_broker_configured: cp.tailscale_broker().is_some(),
         openbao_ssh_ca_configured: cp.openbao().is_some() && cp.openbao_token().is_some(),
+        nixbuild_configured: cp.nixbuild_configured(),
+        provider_quotas,
+        configured_providers,
         active_leases,
         active_cloud_instances,
     }
@@ -792,6 +880,43 @@ pub(crate) async fn request_compute_lease_inner(
             .requires_human_approval(t.tier, &sid, &p);
         (t.clone(), p, host_id, needs_approval)
     };
+
+    // Enforce administrator-configured provider quota before approval or minting credentials.
+    {
+        let mut guard = cp.inner_write();
+        let provider_key = target.tier.as_str();
+        if let Err(err) = guard.compute_broker.check_provider_quota(
+            provider_key,
+            0,
+            ts,
+            ttl_secs,
+            req.estimated_cost_units,
+            None,
+            None,
+        ) {
+            guard.compute_broker.push_audit(
+                ComputeAuditKind::QuotaExceeded,
+                sid.clone(),
+                actor,
+                target.target_id.clone(),
+                err.to_string(),
+                json!({
+                    "provider": provider_key,
+                    "target_id": target.target_id,
+                    "requested_ttl_secs": ttl_secs,
+                    "estimated_cost_units": req.estimated_cost_units,
+                }),
+                ts,
+            );
+            cp.persist_snapshot_locked(&mut guard)?;
+            let status = if err.to_string().contains("disabled by administrator quota") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            return Err(ApiError::new(status, err.to_string()));
+        }
+    }
 
     let cap = match target.tier {
         ComputeLeaseTier::Tailscale => Capability::TailscaleLease,
@@ -1006,6 +1131,13 @@ pub(crate) async fn request_compute_lease_inner(
             ts,
             ttl_ms,
         );
+        guard.compute_broker.record_provider_usage(
+            target.tier.as_str(),
+            req.estimated_cost_units,
+            sid.clone(),
+            lease.lease_id.clone(),
+            ts,
+        );
         guard.compute_broker.push_audit(
             ComputeAuditKind::ComputeLeaseGranted,
             sid.clone(),
@@ -1204,7 +1336,7 @@ pub(crate) async fn launch_approved_cloud_instance(
         provenance: provenance.clone(),
         provider_image_uri,
         spawner_ssh_pubkey: instance.spawner_ssh_pubkey.clone(),
-        openbao_ssh_ca_pubkey: cp.openbao_ssh_ca_pubkey().map(ToString::to_string),
+        openbao_ssh_ca_pubkey: cp.openbao_ssh_ca_pubkey(),
         worker_nebula: mesh.as_ref().map(|m| m.worker.clone()),
         ttl_secs,
     };
@@ -1607,4 +1739,884 @@ pub(crate) async fn post_session_artifact(
     let sid = cp.resolve_session_id_pub(&principal, &id)?;
     let art = store_session_artifact_inner(&cp, &sid, req, &principal.spiffe_id).await?;
     Ok(Json(art))
+}
+
+fn active_cloud_instances_for_provider(
+    guard: &vakhta_storage::snapshot::ControlPlaneSnapshot,
+    provider_key: &str,
+) -> u32 {
+    guard
+        .cloud
+        .list_instances()
+        .into_iter()
+        .filter(|inst| {
+            inst.provider.as_str() == provider_key
+                && inst.status != vakhta_core::cloud::CloudInstanceStatus::Terminated
+        })
+        .count() as u32
+}
+
+pub(crate) fn collect_provider_quota_reports_locked(
+    guard: &vakhta_storage::snapshot::ControlPlaneSnapshot,
+    ts: u64,
+) -> Vec<ProviderQuotaReport> {
+    guard
+        .compute_broker
+        .all_provider_keys()
+        .into_iter()
+        .map(|key| {
+            let extra = active_cloud_instances_for_provider(guard, &key);
+            guard.compute_broker.provider_quota_report(&key, extra, ts)
+        })
+        .collect()
+}
+
+fn default_provider_kv_path(provider: &str) -> Option<&'static str> {
+    match provider {
+        "tailscale" => Some("vakhta/tailscale"),
+        "gce" => Some("vakhta/gcp"),
+        "exe_dev" => Some("vakhta/exedev"),
+        "nixbuild" => Some("vakhta/nixbuild"),
+        _ => None,
+    }
+}
+
+fn known_external_providers(guard: &vakhta_storage::snapshot::ControlPlaneSnapshot) -> Vec<String> {
+    let mut keys: std::collections::BTreeSet<String> = ["tailscale", "gce", "exe_dev", "nixbuild"]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    keys.extend(guard.compute_broker.provider_connections.keys().cloned());
+    keys.into_iter().collect()
+}
+
+fn is_provider_driver_active(cp: &ControlPlane, provider: &str) -> bool {
+    match provider {
+        "tailscale" => cp.tailscale_broker().is_some(),
+        "gce" => cp.cloud_driver(CloudProviderKind::Gce).is_some(),
+        "exe_dev" => cp.cloud_driver(CloudProviderKind::ExeDev).is_some(),
+        "nixbuild" => cp.nixbuild_configured(),
+        "mycelium" | "prod_audit" => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn collect_provider_status_views(
+    cp: &ControlPlane,
+    guard: &vakhta_storage::snapshot::ControlPlaneSnapshot,
+) -> Vec<ComputeProviderStatusView> {
+    known_external_providers(guard)
+        .into_iter()
+        .map(|provider| {
+            let conn = guard.compute_broker.provider_connections.get(&provider);
+            let driver_active = is_provider_driver_active(cp, &provider);
+            let last_error = cp.provider_load_error(&provider);
+            let (enabled, mount, path, settings) = match conn {
+                Some(c) => (
+                    c.enabled,
+                    c.openbao_kv_mount.clone(),
+                    c.openbao_kv_path.clone(),
+                    c.settings.clone(),
+                ),
+                None => (
+                    true,
+                    DEFAULT_OPENBAO_KV_MOUNT.to_string(),
+                    default_provider_kv_path(&provider)
+                        .unwrap_or("")
+                        .to_string(),
+                    BTreeMap::new(),
+                ),
+            };
+            ComputeProviderStatusView {
+                provider,
+                enabled,
+                configured_in_openbao: driver_active,
+                driver_active,
+                openbao_kv_mount: mount,
+                openbao_kv_path: path,
+                settings,
+                last_error,
+            }
+        })
+        .collect()
+}
+
+fn kv_str(
+    kv: &serde_json::Map<String, Value>,
+    settings: &BTreeMap<String, String>,
+    keys: &[&str],
+) -> Option<String> {
+    for &k in keys {
+        if let Some(v) = kv.get(k).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(v) = settings.get(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn kv_bool(
+    kv: &serde_json::Map<String, Value>,
+    settings: &BTreeMap<String, String>,
+    key: &str,
+    default_val: bool,
+) -> bool {
+    if let Some(v) = kv.get(key) {
+        if let Some(b) = v.as_bool() {
+            return b;
+        }
+        if let Some(s) = v.as_str() {
+            return matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+    }
+    if let Some(s) = settings.get(key) {
+        return matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    default_val
+}
+
+/// Hydrate live compute provider drivers and the OpenBao SSH CA public key directly from OpenBao.
+///
+/// Secrets are fetched from OpenBao KV v2 into memory only and are never persisted to `state.json`.
+pub async fn reload_compute_providers_from_openbao(cp: &ControlPlane) -> ProviderReloadResp {
+    let mut openbao_ssh_ca_loaded = cp.openbao_ssh_ca_pubkey().is_some();
+
+    let (openbao, token) = match (
+        cp.openbao().cloned(),
+        cp.openbao_token().map(ToString::to_string),
+    ) {
+        (Some(client), Some(tok)) => (client, tok),
+        _ => {
+            let guard = cp.inner_read();
+            let providers = collect_provider_status_views(cp, &guard);
+            let active_providers = providers
+                .iter()
+                .filter(|p| p.driver_active)
+                .map(|p| p.provider.clone())
+                .collect();
+            return ProviderReloadResp {
+                openbao_ssh_ca_loaded,
+                active_providers,
+                providers,
+            };
+        }
+    };
+
+    if let Ok(pubkey) = openbao.read_ssh_ca_public_key().await {
+        cp.set_openbao_ssh_ca_pubkey(Some(pubkey));
+        openbao_ssh_ca_loaded = true;
+    }
+
+    let specs: Vec<ComputeProviderConnectionConfig> = {
+        let guard = cp.inner_read();
+        known_external_providers(&guard)
+            .into_iter()
+            .filter_map(|provider| {
+                if let Some(conn) = guard.compute_broker.provider_connections.get(&provider) {
+                    Some(conn.clone())
+                } else {
+                    default_provider_kv_path(&provider).map(|path| {
+                        ComputeProviderConnectionConfig {
+                            provider,
+                            enabled: true,
+                            openbao_kv_mount: DEFAULT_OPENBAO_KV_MOUNT.to_string(),
+                            openbao_kv_path: path.to_string(),
+                            settings: BTreeMap::new(),
+                        }
+                    })
+                }
+            })
+            .collect()
+    };
+
+    for spec in specs {
+        let key = normalize_provider_key(&spec.provider);
+        if !spec.enabled {
+            match key.as_str() {
+                "tailscale" => cp.set_tailscale_broker(None),
+                "gce" => cp.remove_cloud_driver(CloudProviderKind::Gce),
+                "exe_dev" => cp.remove_cloud_driver(CloudProviderKind::ExeDev),
+                "nixbuild" => cp.set_nixbuild_configured(false),
+                _ => {}
+            }
+            cp.set_provider_load_error(&key, None);
+            continue;
+        }
+
+        let kv = match openbao
+            .read_kv_v2_data(&token, &spec.openbao_kv_mount, &spec.openbao_kv_path)
+            .await
+        {
+            Ok(data) => data,
+            Err(err) => {
+                // Only surface an error when explicitly configured in provider_connections.
+                let is_explicit = {
+                    let guard = cp.inner_read();
+                    guard.compute_broker.provider_connections.contains_key(&key)
+                };
+                if is_explicit {
+                    cp.set_provider_load_error(&key, Some(err.to_string()));
+                } else {
+                    cp.set_provider_load_error(&key, None);
+                }
+                continue;
+            }
+        };
+
+        match key.as_str() {
+            "tailscale" => {
+                let tailnet = kv_str(&kv, &spec.settings, &["tailnet", "tailscale_tailnet"]);
+                let client_id = kv_str(
+                    &kv,
+                    &spec.settings,
+                    &["oauth_client_id", "client_id", "tailscale_oauth_client_id"],
+                );
+                let client_secret = kv_str(
+                    &kv,
+                    &spec.settings,
+                    &[
+                        "oauth_client_secret",
+                        "client_secret",
+                        "tailscale_oauth_client_secret",
+                    ],
+                );
+                let api_base = kv_str(&kv, &spec.settings, &["api_base"])
+                    .unwrap_or_else(|| DEFAULT_TAILSCALE_API_BASE.to_string());
+                match (tailnet, client_id, client_secret) {
+                    (Some(tailnet), Some(oauth_client_id), Some(oauth_client_secret)) => {
+                        match TailscaleBroker::new(TailscaleBrokerConfig {
+                            api_base,
+                            tailnet,
+                            oauth_client_id,
+                            oauth_client_secret,
+                        }) {
+                            Ok(broker) => {
+                                cp.set_tailscale_broker(Some(broker));
+                                cp.set_provider_load_error(&key, None);
+                            }
+                            Err(err) => {
+                                cp.set_tailscale_broker(None);
+                                cp.set_provider_load_error(&key, Some(err.to_string()));
+                            }
+                        }
+                    }
+                    _ => {
+                        cp.set_tailscale_broker(None);
+                        cp.set_provider_load_error(
+                            &key,
+                            Some("OpenBao secret missing tailnet, oauth_client_id, or oauth_client_secret".to_string()),
+                        );
+                    }
+                }
+            }
+            "gce" => {
+                let service_account_json = kv_str(
+                    &kv,
+                    &spec.settings,
+                    &["service_account_json", "sa_json", "credentials_json"],
+                )
+                .or_else(|| {
+                    // Support storing raw SA JSON fields directly in the KV object.
+                    if kv.contains_key("client_email") && kv.contains_key("private_key") {
+                        serde_json::to_string(&kv).ok()
+                    } else {
+                        None
+                    }
+                });
+                let bearer_token = kv_str(&kv, &spec.settings, &["bearer_token", "access_token"])
+                    .unwrap_or_default();
+                let project_id = kv_str(&kv, &spec.settings, &["project_id"]).or_else(|| {
+                    service_account_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|v| {
+                            v.get("project_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                });
+                let api_base = kv_str(&kv, &spec.settings, &["api_base"])
+                    .unwrap_or_else(|| "https://compute.googleapis.com".to_string());
+                let default_zone_suffix = kv_str(&kv, &spec.settings, &["default_zone_suffix"])
+                    .unwrap_or_else(|| "a".to_string());
+                let use_spot_vm = kv_bool(&kv, &spec.settings, "use_spot_vm", true);
+                match project_id {
+                    Some(project_id) => match GceConfidentialDriver::new(GceDriverConfig {
+                        api_base,
+                        project_id,
+                        default_zone_suffix,
+                        bearer_token,
+                        service_account_json,
+                        use_spot_vm,
+                    }) {
+                        Ok(driver) => {
+                            cp.set_cloud_driver(CloudProviderKind::Gce, Arc::new(driver));
+                            cp.set_provider_load_error(&key, None);
+                        }
+                        Err(err) => {
+                            cp.remove_cloud_driver(CloudProviderKind::Gce);
+                            cp.set_provider_load_error(&key, Some(err.to_string()));
+                        }
+                    },
+                    None => {
+                        cp.remove_cloud_driver(CloudProviderKind::Gce);
+                        cp.set_provider_load_error(
+                            &key,
+                            Some("OpenBao GCP secret missing project_id".to_string()),
+                        );
+                    }
+                }
+            }
+            "exe_dev" => {
+                let api_base = kv_str(&kv, &spec.settings, &["api_base"])
+                    .unwrap_or_else(|| "https://api.exe.dev".to_string());
+                let bearer_token =
+                    kv_str(&kv, &spec.settings, &["api_token", "bearer_token", "token"]);
+                let default_image_uri = kv_str(&kv, &spec.settings, &["default_image_uri"])
+                    .unwrap_or_else(|| {
+                        "ghcr.io/johnrichardrinehart/exe.dev-nixos:latest".to_string()
+                    });
+                match bearer_token {
+                    Some(bearer_token) => match ExeDevDriver::new(ExeDevDriverConfig {
+                        api_base,
+                        bearer_token,
+                        default_image_uri,
+                    }) {
+                        Ok(driver) => {
+                            cp.set_cloud_driver(CloudProviderKind::ExeDev, Arc::new(driver));
+                            cp.set_provider_load_error(&key, None);
+                        }
+                        Err(err) => {
+                            cp.remove_cloud_driver(CloudProviderKind::ExeDev);
+                            cp.set_provider_load_error(&key, Some(err.to_string()));
+                        }
+                    },
+                    None => {
+                        cp.remove_cloud_driver(CloudProviderKind::ExeDev);
+                        cp.set_provider_load_error(
+                            &key,
+                            Some(
+                                "OpenBao exe.dev secret missing api_token or bearer_token"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
+            "nixbuild" => {
+                let has_key = kv_str(
+                    &kv,
+                    &spec.settings,
+                    &["ssh_private_key", "private_key", "token", "ssh_key"],
+                )
+                .is_some();
+                if has_key {
+                    cp.set_nixbuild_configured(true);
+                    cp.set_provider_load_error(&key, None);
+                } else {
+                    cp.set_nixbuild_configured(false);
+                    cp.set_provider_load_error(
+                        &key,
+                        Some(
+                            "OpenBao nixbuild secret missing ssh_private_key or token".to_string(),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                cp.set_provider_load_error(&key, None);
+            }
+        }
+    }
+
+    let guard = cp.inner_read();
+    let providers = collect_provider_status_views(cp, &guard);
+    let active_providers = providers
+        .iter()
+        .filter(|p| p.driver_active)
+        .map(|p| p.provider.clone())
+        .collect();
+    ProviderReloadResp {
+        openbao_ssh_ca_loaded,
+        active_providers,
+        providers,
+    }
+}
+
+fn sync_cloud_policy_from_quota(
+    guard: &mut vakhta_storage::snapshot::ControlPlaneSnapshot,
+    quota: &ProviderQuotaConfig,
+) {
+    let provider_kind = match quota.provider.as_str() {
+        "gce" => Some(CloudProviderKind::Gce),
+        "exe_dev" => Some(CloudProviderKind::ExeDev),
+        "hetzner" => Some(CloudProviderKind::Hetzner),
+        "fly_sprites" => Some(CloudProviderKind::FlySprites),
+        "modal" => Some(CloudProviderKind::Modal),
+        _ => None,
+    };
+    if let Some(kind) = provider_kind {
+        let entry = guard.cloud.policy.providers.entry(kind).or_insert_with(|| {
+            vakhta_core::cloud::ProviderAllowlist {
+                regions: Vec::new(),
+                instance_types: Vec::new(),
+            }
+        });
+        if !quota.allowed_regions.is_empty() {
+            entry.regions = quota.allowed_regions.clone();
+        }
+        if !quota.allowed_instance_types.is_empty() {
+            entry.instance_types = quota.allowed_instance_types.clone();
+        }
+    }
+}
+
+pub(crate) async fn get_compute_target(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+) -> Result<Json<ComputeTargetDescriptor>, ApiError> {
+    let guard = cp.inner_read();
+    let target = guard
+        .compute_broker
+        .targets
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("compute target '{id}' not found"),
+            )
+        })?;
+    Ok(Json(target))
+}
+
+pub(crate) async fn put_compute_target(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut target): Json<ComputeTargetDescriptor>,
+) -> Result<Json<ComputeTargetDescriptor>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::RunnerManage,
+        AuthzResource::Runner {
+            host_id: id.clone(),
+            owner_spiffe_id: principal.spiffe_id.clone(),
+            tenancy: "personal".to_string(),
+            isolation_tier: target.tier.as_str().to_string(),
+            allow_collaborators: false,
+        },
+    )?;
+    target.target_id = id;
+    let mut guard = cp.inner_write();
+    let saved = guard
+        .compute_broker
+        .upsert_target(target)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    cp.persist_snapshot_locked(&mut guard)?;
+    Ok(Json(saved))
+}
+
+pub(crate) async fn delete_compute_target(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ComputeTargetDescriptor>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::RunnerManage,
+        AuthzResource::Runner {
+            host_id: id.clone(),
+            owner_spiffe_id: principal.spiffe_id.clone(),
+            tenancy: "personal".to_string(),
+            isolation_tier: "compute".to_string(),
+            allow_collaborators: false,
+        },
+    )?;
+    let mut guard = cp.inner_write();
+    let removed = guard.compute_broker.delete_target(&id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("compute target '{id}' not found"),
+        )
+    })?;
+    cp.persist_snapshot_locked(&mut guard)?;
+    Ok(Json(removed))
+}
+
+pub(crate) async fn get_golden_image(
+    State(cp): State<Arc<ControlPlane>>,
+    Path(id): Path<String>,
+) -> Result<Json<GoldenImageSpec>, ApiError> {
+    let guard = cp.inner_read();
+    let image = guard.cloud.get_golden_image(&id).cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("golden image '{id}' not found"),
+        )
+    })?;
+    Ok(Json(image))
+}
+
+pub(crate) async fn put_golden_image(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut spec): Json<GoldenImageSpec>,
+) -> Result<Json<GoldenImageSpec>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::RunnerManage,
+        AuthzResource::Runner {
+            host_id: id.clone(),
+            owner_spiffe_id: principal.spiffe_id.clone(),
+            tenancy: "personal".to_string(),
+            isolation_tier: spec.provider.as_str().to_string(),
+            allow_collaborators: false,
+        },
+    )?;
+    spec.image_id = id;
+    let mut guard = cp.inner_write();
+    guard
+        .cloud
+        .register_golden_image(spec.clone())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    cp.persist_snapshot_locked(&mut guard)?;
+    Ok(Json(spec))
+}
+
+pub(crate) async fn delete_golden_image(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<GoldenImageSpec>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::RunnerManage,
+        AuthzResource::Runner {
+            host_id: id.clone(),
+            owner_spiffe_id: principal.spiffe_id.clone(),
+            tenancy: "personal".to_string(),
+            isolation_tier: "cloud".to_string(),
+            allow_collaborators: false,
+        },
+    )?;
+    let mut guard = cp.inner_write();
+    let removed = guard.cloud.delete_golden_image(&id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("golden image '{id}' not found"),
+        )
+    })?;
+    cp.persist_snapshot_locked(&mut guard)?;
+    Ok(Json(removed))
+}
+
+pub(crate) async fn list_provider_quotas(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProviderQuotaReport>>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: "compute-quotas".to_string(),
+        },
+    )?;
+    let ts = now_ms();
+    let guard = cp.inner_read();
+    Ok(Json(collect_provider_quota_reports_locked(&guard, ts)))
+}
+
+pub(crate) async fn get_provider_quota(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<ProviderQuotaReport>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: format!("compute-quota:{key}"),
+        },
+    )?;
+    let ts = now_ms();
+    let guard = cp.inner_read();
+    let extra = active_cloud_instances_for_provider(&guard, &key);
+    Ok(Json(
+        guard.compute_broker.provider_quota_report(&key, extra, ts),
+    ))
+}
+
+pub(crate) async fn put_provider_quota(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(mut quota): Json<ProviderQuotaConfig>,
+) -> Result<Json<ProviderQuotaReport>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("compute-quota:{key}"),
+        },
+    )?;
+    quota.provider = key.clone();
+    let ts = now_ms();
+    let mut guard = cp.inner_write();
+    let saved = guard
+        .compute_broker
+        .upsert_provider_quota(quota)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    sync_cloud_policy_from_quota(&mut guard, &saved);
+    guard.compute_broker.push_audit(
+        ComputeAuditKind::QuotaUpdated,
+        SessionId::new("admin"),
+        &principal.spiffe_id,
+        key.clone(),
+        format!(
+            "updated quota for provider '{key}' (enabled={}, max_concurrent={}, max_daily={}, daily_budget_cents={}, monthly_budget_cents={})",
+            saved.enabled,
+            saved.max_concurrent_leases,
+            saved.max_daily_provisions,
+            saved.daily_budget_usd_cents,
+            saved.monthly_budget_usd_cents
+        ),
+        serde_json::to_value(&saved).unwrap_or(Value::Null),
+        ts,
+    );
+    cp.persist_snapshot_locked(&mut guard)?;
+    let extra = active_cloud_instances_for_provider(&guard, &key);
+    Ok(Json(
+        guard.compute_broker.provider_quota_report(&key, extra, ts),
+    ))
+}
+
+pub(crate) async fn delete_provider_quota(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<ProviderQuotaReport>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("compute-quota:{key}"),
+        },
+    )?;
+    let ts = now_ms();
+    let mut guard = cp.inner_write();
+    let _ = guard.compute_broker.delete_provider_quota(&key);
+    guard.compute_broker.push_audit(
+        ComputeAuditKind::QuotaUpdated,
+        SessionId::new("admin"),
+        &principal.spiffe_id,
+        key.clone(),
+        format!("reset quota for provider '{key}' to defaults"),
+        json!({ "provider": key, "reset_to_default": true }),
+        ts,
+    );
+    cp.persist_snapshot_locked(&mut guard)?;
+    let extra = active_cloud_instances_for_provider(&guard, &key);
+    Ok(Json(
+        guard.compute_broker.provider_quota_report(&key, extra, ts),
+    ))
+}
+
+pub(crate) async fn list_compute_providers(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ComputeProviderStatusView>>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: "compute-providers".to_string(),
+        },
+    )?;
+    let guard = cp.inner_read();
+    Ok(Json(collect_provider_status_views(&cp, &guard)))
+}
+
+pub(crate) async fn get_compute_provider(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<ComputeProviderStatusView>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyRead,
+        AuthzResource::Policy {
+            target: format!("compute-provider:{key}"),
+        },
+    )?;
+    let guard = cp.inner_read();
+    let view = collect_provider_status_views(&cp, &guard)
+        .into_iter()
+        .find(|p| p.provider == key)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("compute provider '{key}' not found"),
+            )
+        })?;
+    Ok(Json(view))
+}
+
+pub(crate) async fn put_compute_provider(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(mut conn): Json<ComputeProviderConnectionConfig>,
+) -> Result<Json<ComputeProviderStatusView>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("compute-provider:{key}"),
+        },
+    )?;
+    conn.provider = key.clone();
+    let ts = now_ms();
+    {
+        let mut guard = cp.inner_write();
+        let saved = guard
+            .compute_broker
+            .upsert_provider_connection(conn)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        guard.compute_broker.push_audit(
+            ComputeAuditKind::ProviderConfigured,
+            SessionId::new("admin"),
+            &principal.spiffe_id,
+            key.clone(),
+            format!(
+                "configured provider '{key}' from OpenBao {}/{} (enabled={})",
+                saved.openbao_kv_mount, saved.openbao_kv_path, saved.enabled
+            ),
+            serde_json::to_value(&saved).unwrap_or(Value::Null),
+            ts,
+        );
+        cp.persist_snapshot_locked(&mut guard)?;
+    }
+
+    let reload = reload_compute_providers_from_openbao(&cp).await;
+    let view = reload
+        .providers
+        .into_iter()
+        .find(|p| p.provider == key)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("provider '{key}' missing after reload"),
+            )
+        })?;
+    Ok(Json(view))
+}
+
+pub(crate) async fn delete_compute_provider(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<ComputeProviderStatusView>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    let key = normalize_provider_key(&provider);
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: format!("compute-provider:{key}"),
+        },
+    )?;
+    let ts = now_ms();
+    {
+        let mut guard = cp.inner_write();
+        let _ = guard.compute_broker.delete_provider_connection(&key);
+        guard.compute_broker.push_audit(
+            ComputeAuditKind::ProviderConfigured,
+            SessionId::new("admin"),
+            &principal.spiffe_id,
+            key.clone(),
+            format!("removed custom provider connection for '{key}'"),
+            json!({ "provider": key, "deleted": true }),
+            ts,
+        );
+        cp.persist_snapshot_locked(&mut guard)?;
+    }
+
+    match key.as_str() {
+        "tailscale" => cp.set_tailscale_broker(None),
+        "gce" => cp.remove_cloud_driver(CloudProviderKind::Gce),
+        "exe_dev" => cp.remove_cloud_driver(CloudProviderKind::ExeDev),
+        "nixbuild" => cp.set_nixbuild_configured(false),
+        _ => {}
+    }
+    cp.set_provider_load_error(&key, None);
+    let reload = reload_compute_providers_from_openbao(&cp).await;
+    let view = reload
+        .providers
+        .into_iter()
+        .find(|p| p.provider == key)
+        .unwrap_or(ComputeProviderStatusView {
+            provider: key,
+            enabled: false,
+            configured_in_openbao: false,
+            driver_active: false,
+            openbao_kv_mount: DEFAULT_OPENBAO_KV_MOUNT.to_string(),
+            openbao_kv_path: String::new(),
+            settings: BTreeMap::new(),
+            last_error: None,
+        });
+    Ok(Json(view))
+}
+
+pub(crate) async fn reload_compute_providers(
+    State(cp): State<Arc<ControlPlane>>,
+    peer: Option<Extension<MtlsPeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<Json<ProviderReloadResp>, ApiError> {
+    let principal = cp.caller_principal_pub(peer.as_deref(), &headers)?;
+    cp.authorize_pub(
+        &principal,
+        VakhtaAction::AuthzPolicyManage,
+        AuthzResource::Policy {
+            target: "compute-providers".to_string(),
+        },
+    )?;
+    Ok(Json(reload_compute_providers_from_openbao(&cp).await))
 }
