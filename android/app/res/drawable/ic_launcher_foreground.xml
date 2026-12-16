@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vakhta watchtower chevron ("V") with amber lighthouse beacon and cyan telemetry arcs.
+     108dp adaptive icon canvas; all artwork stays inside the 66dp safe zone (21..87). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <!-- Upper radar/telemetry signal arcs radiating from the watch beacon -->
+  <path android:strokeColor="#5FA8FF" android:strokeAlpha="0.72" android:strokeWidth="2.6" android:strokeLineCap="round" android:pathData="M39.5,29.5 A20,20 0 0,1 68.5,29.5"/>
+  <path android:strokeColor="#56D4DD" android:strokeWidth="2.8" android:strokeLineCap="round" android:pathData="M44.5,35.2 A13,13 0 0,1 63.5,35.2"/>
+  <!-- Left geometric V wing converging cleanly to apex (54, 82) -->
+  <path android:fillColor="#4E95F5" android:pathData="M27,34.5 L34.5,34.5 L54,73.5 L54,82 L49.5,82 Z"/>
+  <!-- Left inner cyan bevel -->
+  <path android:fillColor="#56D4DD" android:pathData="M34.5,34.5 L39,34.5 L54,66.5 L54,73.5 Z"/>
+  <!-- Right geometric V wing converging cleanly to apex (54, 82) -->
+  <path android:fillColor="#2A65C2" android:pathData="M81,34.5 L73.5,34.5 L54,73.5 L54,82 L58.5,82 Z"/>
+  <!-- Right inner electric-blue bevel -->
+  <path android:fillColor="#5FA8FF" android:pathData="M73.5,34.5 L69,34.5 L54,66.5 L54,73.5 Z"/>
+  <!-- Amber-gold lighthouse / watch beacon halo -->
+  <path android:fillColor="#F59E0B" android:fillAlpha="0.24" android:pathData="M54,46.5 m-9.5,0 a9.5,9.5 0 1,0 19,0 a9.5,9.5 0 1,0 -19,0"/>
+  <!-- Amber-gold diamond beacon -->
+  <path android:fillColor="#FBBF24" android:pathData="M54,38.2 L61.4,46.5 L54,54.8 L46.6,46.5 Z"/>
+  <!-- Hot core glint -->
+  <path android:fillColor="#FEF3C7" android:pathData="M54,42.2 L57.7,46.5 L54,50.8 L50.3,46.5 Z"/>
+</vector>

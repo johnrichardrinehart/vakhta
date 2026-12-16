@@ -9,6 +9,7 @@
     {
       config,
       pkgs,
+      system,
       ...
     }:
     let
@@ -22,6 +23,18 @@
           ../../tabnet
         ];
       };
+      androidBundle =
+        if system == "x86_64-linux" then
+          let
+            android = import ../android.nix { inherit inputs system; };
+          in
+          import ../packages/android.nix {
+            pkgs = android.androidPkgs;
+            inherit android;
+            inherit (inputs) self;
+          }
+        else
+          { };
     in
     {
       treefmt = {
@@ -29,6 +42,7 @@
         flakeCheck = false;
         programs = {
           deadnix.enable = true;
+          ktfmt.enable = true;
           nixfmt.enable = true;
           prettier.enable = true;
           rustfmt.enable = true;
@@ -36,10 +50,12 @@
           shfmt.enable = true;
           statix.enable = true;
           taplo.enable = true;
+          xmllint.enable = true;
         };
         settings = {
           global.excludes = [ "Cargo.lock" ];
           formatter = {
+            ktfmt.options = [ "--kotlinlang-style" ];
             shellcheck.includes = [
               "*.sh"
               ".envrc"
@@ -97,6 +113,9 @@
             touch "$out"
           '';
         };
+      }
+      // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        inherit (androidBundle) vakhta-android vakhta-android-tests;
       };
 
       devShells.default = pkgs.mkShell {

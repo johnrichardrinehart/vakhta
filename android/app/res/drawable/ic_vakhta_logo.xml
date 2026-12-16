@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Compact badge logo used in the app header. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="108" android:viewportHeight="108">
+  <path android:fillColor="#0D1220" android:strokeColor="#273452" android:strokeWidth="3" android:pathData="M24,6 H84 A18,18 0 0,1 102,24 V84 A18,18 0 0,1 84,102 H24 A18,18 0 0,1 6,84 V24 A18,18 0 0,1 24,6 Z"/>
+  <path android:strokeColor="#1D2C4A" android:strokeWidth="1.6" android:pathData="M54,54 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0"/>
+  <path android:strokeColor="#5FA8FF" android:strokeAlpha="0.72" android:strokeWidth="3.2" android:strokeLineCap="round" android:pathData="M36.5,26.5 A23,23 0 0,1 71.5,26.5"/>
+  <path android:strokeColor="#56D4DD" android:strokeWidth="3.4" android:strokeLineCap="round" android:pathData="M42.5,33.2 A15,15 0 0,1 65.5,33.2"/>
+  <path android:fillColor="#4E95F5" android:pathData="M22,32.5 L31,32.5 L54,77 L54,87 L48.5,87 Z"/>
+  <path android:fillColor="#56D4DD" android:pathData="M31,32.5 L36.5,32.5 L54,68.5 L54,77 Z"/>
+  <path android:fillColor="#2A65C2" android:pathData="M86,32.5 L77,32.5 L54,77 L54,87 L59.5,87 Z"/>
+  <path android:fillColor="#5FA8FF" android:pathData="M77,32.5 L71.5,32.5 L54,68.5 L54,77 Z"/>
+  <path android:fillColor="#F59E0B" android:fillAlpha="0.24" android:pathData="M54,46 m-11,0 a11,11 0 1,0 22,0 a11,11 0 1,0 -22,0"/>
+  <path android:fillColor="#FBBF24" android:pathData="M54,36.5 L62.5,46 L54,55.5 L45.5,46 Z"/>
+  <path android:fillColor="#FEF3C7" android:pathData="M54,41 L58.2,46 L54,51 L49.8,46 Z"/>
+</vector>

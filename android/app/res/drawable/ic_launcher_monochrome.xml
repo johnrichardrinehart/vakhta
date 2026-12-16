@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome adaptive icon silhouette for Android 13+ themed icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <path android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:pathData="M39.5,29.5 A20,20 0 0,1 68.5,29.5"/>
+  <path android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:pathData="M44.5,35.2 A13,13 0 0,1 63.5,35.2"/>
+  <path android:fillColor="#FFFFFF" android:pathData="M27,34.5 L39,34.5 L54,66.5 L69,34.5 L81,34.5 L58.5,82 L49.5,82 Z"/>
+  <path android:fillColor="#FFFFFF" android:pathData="M54,38.5 L61,46.5 L54,54.5 L47,46.5 Z"/>
+</vector>
