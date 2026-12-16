@@ -9,9 +9,173 @@
   cargoLockFile,
 }:
 let
+  inherit (pkgs) lib;
   pkgsMusl = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
-  aarch64Glibc = inputs.nixpkgs.legacyPackages.aarch64-linux;
-  ompAarch64 = inputs.llm-agents.packages.aarch64-linux.omp;
+  pkgsCrossGlibc = pkgs.pkgsCross.aarch64-multiplatform;
+  aarch64Glibc = pkgsCrossGlibc;
+
+  llmAgentsBuild = (inputs.llm-agents.overlays.shared-nixpkgs pkgs pkgs).llm-agents;
+  ompNative = llmAgentsBuild.omp;
+  bun2nixLib = (inputs.llm-agents.inputs.bun2nix.overlays.default pkgs pkgs).bun2nix;
+
+  # Unmodified upstream aarch64-linux Bun runtime matching llm-agents's pinned
+  # bun-bin version, seeded into $BUN_INSTALL_CACHE_DIR so host x86_64-linux
+  # bun cross-compiles omp's standalone aarch64-linux binary offline.
+  bunBinHashes = builtins.fromJSON (
+    builtins.readFile "${inputs.llm-agents}/packages/bun-bin/hashes.json"
+  );
+  bunBinAarch64Target = "bun-linux-aarch64-v${bunBinHashes.version}";
+  bunBinAarch64 = pkgs.stdenvNoCC.mkDerivation {
+    pname = "bun-bin-aarch64-linux";
+    inherit (bunBinHashes) version;
+    src = pkgs.fetchurl {
+      url = "https://github.com/oven-sh/bun/releases/download/bun-v${bunBinHashes.version}/bun-linux-aarch64.zip";
+      hash = bunBinHashes.hashes."aarch64-linux";
+    };
+    nativeBuildInputs = [ pkgs.unzip ];
+    dontFixup = true;
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 bun "$out/share/bun-bin/${bunBinAarch64Target}"
+      runHook postInstall
+    '';
+  };
+
+  # Cross-compile omp (Rust omp-natives cdylib + Bun standalone binary) from
+  # source on the build platform (x86_64-linux) for aarch64-unknown-linux-gnu.
+  # Works with any consumer nixpkgs revision and needs no aarch64-linux builder.
+  ompAarch64 = pkgsCrossGlibc.stdenv.mkDerivation {
+    pname = "omp-aarch64-cross";
+    inherit (ompNative)
+      version
+      src
+      cargoDeps
+      postUnpack
+      postPatch
+      ;
+    bunDeps = bun2nixLib.fetchBunDeps {
+      bunNix = "${inputs.llm-agents}/packages/omp/bun.nix";
+    };
+
+    nativeBuildInputs = [
+      bun2nixLib.hook
+      pkgs.bun
+      llmAgentsBuild.unpinCargoMsrvHook
+      pkgsCrossGlibc.buildPackages.rustc
+      pkgsCrossGlibc.buildPackages.cargo
+      pkgsCrossGlibc.rustPlatform.cargoSetupHook
+      pkgsCrossGlibc.rustPlatform.bindgenHook
+      pkgsCrossGlibc.buildPackages.pkg-config
+      pkgs.cmake
+      pkgs.ninja
+      pkgs.zig
+    ];
+
+    depsBuildBuild = [
+      pkgs.oniguruma
+      pkgs.zstd
+      pkgs.zlib
+    ];
+
+    buildInputs = [
+      pkgsCrossGlibc.oniguruma
+      pkgsCrossGlibc.zstd
+      pkgsCrossGlibc.stdenv.cc.cc.lib
+      pkgsCrossGlibc.zlib
+    ];
+
+    env = {
+      RUSTC_BOOTSTRAP = 1;
+      CARGO_UNSTABLE_TRIM_PATHS = "true";
+      CARGO_PROFILE_RELEASE_LTO = "thin";
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = 16;
+      RUSTONIG_SYSTEM_LIBONIG = "1";
+      ZSTD_SYS_USE_PKG_CONFIG = "1";
+      PKG_CONFIG_ALLOW_CROSS = "1";
+      # Separate host (build.rs) and target (aarch64-unknown-linux-gnu) pkg-config
+      # paths so syntect/onig_sys in omp-natives's build script links host libonig
+      # while the cdylib target links aarch64 libonig/libzstd/libz.
+      HOST_PKG_CONFIG = "${pkgs.pkg-config}/bin/pkg-config";
+      HOST_PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
+        pkgs.oniguruma
+        pkgs.zstd
+        pkgs.zlib
+      ];
+      PKG_CONFIG_x86_64_unknown_linux_gnu = "${pkgs.pkg-config}/bin/pkg-config";
+      PKG_CONFIG_PATH_x86_64_unknown_linux_gnu = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
+        pkgs.oniguruma
+        pkgs.zstd
+        pkgs.zlib
+      ];
+      PKG_CONFIG_aarch64_unknown_linux_gnu = "${pkgsCrossGlibc.buildPackages.pkg-config}/bin/${pkgsCrossGlibc.stdenv.cc.targetPrefix}pkg-config";
+      PKG_CONFIG_PATH_aarch64_unknown_linux_gnu = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
+        pkgsCrossGlibc.oniguruma
+        pkgsCrossGlibc.zstd
+        pkgsCrossGlibc.zlib
+      ];
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${pkgsCrossGlibc.stdenv.cc}/bin/${pkgsCrossGlibc.stdenv.cc.targetPrefix}cc";
+      CC_aarch64_unknown_linux_gnu = "${pkgsCrossGlibc.stdenv.cc}/bin/${pkgsCrossGlibc.stdenv.cc.targetPrefix}cc";
+      CXX_aarch64_unknown_linux_gnu = "${pkgsCrossGlibc.stdenv.cc}/bin/${pkgsCrossGlibc.stdenv.cc.targetPrefix}c++";
+      AR_aarch64_unknown_linux_gnu = "${pkgsCrossGlibc.stdenv.cc.bintools.bintools_bin}/bin/${pkgsCrossGlibc.stdenv.cc.targetPrefix}ar";
+    };
+
+    dontUseCmakeConfigure = true;
+    dontUseBunBuild = true;
+    dontUseBunInstall = true;
+    dontRunLifecycleScripts = true;
+    # Bun embeds JS in a trailing ELF section and omp is launched via our
+    # explicit ld-linux-aarch64.so.1 shim; skip stripping and patchelf.
+    dontStrip = true;
+    dontFixup = true;
+    doInstallCheck = false;
+
+    buildPhase = ''
+      runHook preBuild
+
+      export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}"
+
+      echo "Cross-compiling Rust native addon (aarch64-unknown-linux-gnu)..."
+      cargo build --release -p omp-natives \
+        --target aarch64-unknown-linux-gnu \
+        --target-dir target
+
+      mkdir -p packages/natives/native
+      cp target/aarch64-unknown-linux-gnu/release/libpi_natives.so \
+        packages/natives/native/pi_natives.linux-arm64.node
+
+      # The loader rejects an addon without the post-link release stamp.
+      bun scripts/stamp-native-version.ts \
+        packages/natives/native/pi_natives.linux-arm64.node --no-sign
+
+      echo "Generating docs index..."
+      bun packages/coding-agent/scripts/generate-docs-index.ts --generate
+
+      echo "Generating embedded stats dashboard..."
+      bun --cwd packages/stats scripts/generate-client-bundle.ts --generate
+      bun ${inputs.llm-agents}/packages/omp/normalize-embedded-client.ts \
+        packages/stats/src/embedded-client.generated.txt
+
+      echo "Generating export viewer..."
+      bun packages/collab-web/scripts/build-export-viewer.ts
+
+      export BUN_INSTALL_CACHE_DIR="$TMPDIR/bun-cache"
+      mkdir -p "$BUN_INSTALL_CACHE_DIR"
+      cp ${bunBinAarch64}/share/bun-bin/* "$BUN_INSTALL_CACHE_DIR"/
+
+      echo "Cross-compiling standalone omp binary (${bunBinAarch64Target})..."
+      (cd packages/coding-agent && bun ${inputs.llm-agents}/packages/omp/compile-standalone.ts ${bunBinAarch64Target})
+
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/lib/omp"
+      cp dist/omp "$out/lib/omp/omp"
+      cp packages/natives/native/pi_natives.linux-arm64.node "$out/lib/omp/"
+      runHook postInstall
+    '';
+  };
 
   # Wrap host go with CGO_ENABLED=0 so aws-lc's CMake codegen succeeds when
   # cross-compiling to aarch64-unknown-linux-musl.
