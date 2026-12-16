@@ -101,7 +101,29 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
     let (status, app_js) = raw_http(relay_addr, "GET", "/tabnet/app.js", None).await;
     assert_eq!(status, 200);
     assert!(app_js.contains("/ws/udp"));
-    assert!(app_js.contains("/ws/tabnet/shell"));
+
+    // Verify server-side /ws/tabnet/shell is removed (404) and HTTP Range / HEAD work on /tabnet/*.
+    let (shell_status, _) = raw_http(relay_addr, "GET", "/ws/tabnet/shell", None).await;
+    assert_eq!(shell_status, 404);
+
+    let (head_status, head_headers, head_body) =
+        raw_http_with_headers(relay_addr, "HEAD", "/tabnet/app.js", &[], None).await;
+    assert_eq!(head_status, 200);
+    assert!(head_body.is_empty());
+    assert!(head_headers.contains("Accept-Ranges: bytes"));
+    assert!(head_headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+
+    let (range_status, range_headers, range_body) = raw_http_with_headers(
+        relay_addr,
+        "GET",
+        "/tabnet/app.js",
+        &[("Range", "bytes=0-15")],
+        None,
+    )
+    .await;
+    assert_eq!(range_status, 206);
+    assert_eq!(range_body.len(), 16);
+    assert!(range_headers.contains("Content-Range: bytes 0-15/"));
 
     // 4. Reject invalid invite secret (401) and non-guest SPIFFE principal (403).
     let (status, _) = raw_http(

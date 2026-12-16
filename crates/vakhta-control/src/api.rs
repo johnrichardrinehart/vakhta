@@ -92,7 +92,7 @@ use crate::llm_proxy::{
     UpdateProviderModelsReq,
 };
 use crate::mtls::MtlsPeerIdentity;
-use crate::nebula_ca::EphemeralNebulaCa;
+use crate::nebula_ca::{EphemeralNebulaCa, VakhtaNebulaNetworkCa};
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
     AgentQuestionNotification, ApprovalNotification, ApprovalNotifier, EscalationAlert,
@@ -150,6 +150,10 @@ pub struct ControlPlaneOptions {
     pub tailscale_broker: Option<TailscaleBroker>,
     /// Optional session-private ephemeral Nebula CA signer.
     pub nebula_ca: Option<EphemeralNebulaCa>,
+    /// Optional dedicated `vakhta` Nebula VPN CA signer for ephemeral tabnet/Android peers.
+    pub vakhta_nebula_ca: Option<VakhtaNebulaNetworkCa>,
+    /// Optional PEM-encoded mTLS client/server CA certificate distributed to approved clients.
+    pub mtls_client_ca_pem: Option<String>,
     /// Optional OpenBao SSH CA public key injected into cloud-init `TrustedUserCAKeys`.
     pub openbao_ssh_ca_pubkey: Option<String>,
     /// Host ID patterns authorized for automatic runner mTLS certificate renewal (e.g. `uz801-*`).
@@ -217,6 +221,8 @@ pub struct ControlPlane {
         RwLock<BTreeMap<vakhta_core::cloud::CloudProviderKind, Arc<dyn CloudProviderDriver>>>,
     tailscale_broker: RwLock<Option<TailscaleBroker>>,
     nebula_ca: EphemeralNebulaCa,
+    vakhta_nebula_ca: Option<VakhtaNebulaNetworkCa>,
+    mtls_client_ca_pem: Option<String>,
     openbao_ssh_ca_pubkey: RwLock<Option<String>>,
     nixbuild_configured: RwLock<bool>,
     provider_load_errors: RwLock<BTreeMap<String, String>>,
@@ -336,6 +342,8 @@ impl ControlPlane {
             cloud_drivers: RwLock::new(options.cloud_drivers),
             tailscale_broker: RwLock::new(options.tailscale_broker),
             nebula_ca: options.nebula_ca.unwrap_or_default(),
+            vakhta_nebula_ca: options.vakhta_nebula_ca,
+            mtls_client_ca_pem: options.mtls_client_ca_pem,
             openbao_ssh_ca_pubkey: RwLock::new(options.openbao_ssh_ca_pubkey),
             nixbuild_configured: RwLock::new(false),
             provider_load_errors: RwLock::new(BTreeMap::new()),
@@ -5353,7 +5361,40 @@ async fn approve_tab_request(
         } else {
             (None, None)
         };
-    cp.tab_access.finalize_approval(&id, cert_pem, key_pem);
+    let nebula_group = if view
+        .device_enrollment
+        .as_ref()
+        .is_some_and(|d| d.key_kind.starts_with("android"))
+        || view
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| ua.to_ascii_lowercase().contains("android"))
+    {
+        "android-client"
+    } else {
+        "tabnet-client"
+    };
+    let nebula_bundle = cp.vakhta_nebula_ca.as_ref().and_then(|ca| {
+        match ca.mint_client_peer(&id, nebula_group, grant_ttl_secs, now_ms()) {
+            Ok(bundle) => Some(bundle),
+            Err(err) => {
+                eprintln!("vakhtad: warning: failed to mint vakhta Nebula cert for {id}: {err}");
+                None
+            }
+        }
+    });
+    let control_plane_url = cp
+        .vakhta_nebula_ca
+        .as_ref()
+        .map(|ca| ca.control_plane_url().to_string());
+    cp.tab_access.finalize_approval_bundle(
+        &id,
+        cp.mtls_client_ca_pem.clone(),
+        cert_pem,
+        key_pem,
+        control_plane_url,
+        nebula_bundle,
+    );
 
     let enrolled_device = if req.enroll_device {
         if let Some(ref enroll) = view.device_enrollment {
@@ -5790,14 +5831,49 @@ async fn exchange_device_challenge(
             } else {
                 (None, None)
             };
-            cp.tab_access
-                .finalize_approval(&view.request_id, cert_pem, key_pem);
+            let nebula_group = if device.key_kind.starts_with("android") {
+                "android-client"
+            } else {
+                "tabnet-client"
+            };
+            let nebula_bundle = cp.vakhta_nebula_ca.as_ref().and_then(|ca| {
+                match ca.mint_client_peer(&view.request_id, nebula_group, effective_ttl_secs, ts) {
+                    Ok(bundle) => Some(bundle),
+                    Err(err) => {
+                        eprintln!(
+                            "vakhtad: warning: failed to mint vakhta Nebula cert for {}: {err}",
+                            view.request_id
+                        );
+                        None
+                    }
+                }
+            });
+            let control_plane_url = cp
+                .vakhta_nebula_ca
+                .as_ref()
+                .map(|ca| ca.control_plane_url().to_string());
+            cp.tab_access.finalize_approval_bundle(
+                &view.request_id,
+                cp.mtls_client_ca_pem.clone(),
+                cert_pem.clone(),
+                key_pem.clone(),
+                control_plane_url.clone(),
+                nebula_bundle.clone(),
+            );
 
             Ok(Json(serde_json::json!({
                 "device_id": device.device_id,
                 "key_kind": device.key_kind,
                 "request": view,
                 "grant_token": grant_token,
+                "credentials": {
+                    "spiffe_id": grant_spiffe_id,
+                    "ca_cert_pem": cp.mtls_client_ca_pem,
+                    "client_cert_pem": cert_pem,
+                    "client_key_pem": key_pem,
+                    "control_plane_url": control_plane_url,
+                    "nebula": nebula_bundle,
+                },
             })))
         }
         other => Err(ApiError::new(

@@ -539,35 +539,11 @@ in
             ${pkgs.openssl}/bin/openssl rand -hex 24 > /run/vakhta/relay-invite.secret
           fi
           invite="$(tr -d '\r\n' < /run/vakhta/relay-invite.secret)"
-          mkdir -p /run/vakhta/tab-shells
-          chmod 0700 /run/vakhta/tab-shells
-          sandbox_path="${
-            lib.makeBinPath (
-              lib.optionals (cfg.relay.cliPackage != null) [ cfg.relay.cliPackage ]
-              ++ lib.optionals (cfg.relay.ompPackage != null) [
-                cfg.relay.ompPackage
-                pkgs.nodejs
-              ]
-              ++ [
-                pkgs.bashInteractive
-                pkgs.coreutils
-                pkgs.ncurses
-                pkgs.jq
-                pkgs.gnugrep
-                pkgs.less
-                pkgs.gnused
-                pkgs.gawk
-              ]
-            )
-          }"
           args=(
             serve
             --listen "${cfg.relay.listenAddress}"
             --invite-secret "$invite"
             --control-plane-url "${if cfg.mtls.enable then "https" else "http"}://127.0.0.1:8443"
-            --shell-bin "${pkgs.bashInteractive}/bin/bash"
-            --shell-path "$sandbox_path"
-            --shell-work-root /run/vakhta/tab-shells
           )
           ${lib.optionalString (cfg.relay.doorbellCodeFile != null) ''
             if [ -r ${lib.escapeShellArg cfg.relay.doorbellCodeFile} ]; then

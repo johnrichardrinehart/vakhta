@@ -71,6 +71,8 @@ pub use mtls::{
 };
 pub use nebula_ca::{
     EphemeralNebulaCa, EphemeralNebulaMesh, EphemeralNebulaPeerBundle, NebulaCaError,
+    TabNebulaPeerBundle, VakhtaNebulaNetworkCa, VakhtaNebulaNetworkConfig,
+    render_client_nebula_config,
 };
 pub use nixbuild::{NixBuildGrant, NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 pub use notifier::{

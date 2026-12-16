@@ -10,7 +10,7 @@ use vakhta_control::{
     ApprovalNotifier, ControlPlane, ControlPlaneOptions, DEFAULT_MODEL_REFRESH_TTL_MS,
     DEFAULT_OPENBAO_KV_MOUNT, HttpNtfyNotifier, HttpTieredNotifier, MtlsServerConfig, NtfyAuth,
     OpenBaoClient, OpenBaoConfig, OpenBaoNtfySource, RecordingNotifier, RestateClient,
-    RestateWireConfig, build_router, serve_mtls,
+    RestateWireConfig, VakhtaNebulaNetworkCa, VakhtaNebulaNetworkConfig, build_router, serve_mtls,
 };
 use vakhta_storage::cas::{FsObjectStore, MultiBackendCas, ObjectStore, S3BackendConfig};
 use vakhta_storage::pg::PgProjectionStore;
@@ -265,6 +265,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tls_cert_file = non_empty_env("VAKHTA_TLS_CERT_FILE");
     let tls_key_file = non_empty_env("VAKHTA_TLS_KEY_FILE");
     let client_ca_file = non_empty_env("VAKHTA_MTLS_CLIENT_CA_FILE");
+    if let Some(ref ca_path) = client_ca_file {
+        options.mtls_client_ca_pem = Some(read_secret_file(ca_path)?);
+    }
+
+    if let (Some(neb_ca_crt), Some(neb_ca_key)) = (
+        non_empty_env("VAKHTA_NEBULA_CA_CERT_FILE"),
+        non_empty_env("VAKHTA_NEBULA_CA_KEY_FILE"),
+    ) {
+        let network_cidr =
+            non_empty_env("VAKHTA_NEBULA_CIDR").unwrap_or_else(|| "10.78.0.0/16".to_string());
+        let lighthouse_overlay_ip =
+            non_empty_env("VAKHTA_NEBULA_LIGHTHOUSE_IP").unwrap_or_else(|| "10.78.0.1".to_string());
+        let lighthouse_endpoint = non_empty_env("VAKHTA_NEBULA_LIGHTHOUSE_ENDPOINT")
+            .unwrap_or_else(|| "159.89.35.215:4243".to_string());
+        let control_plane_url = non_empty_env("VAKHTA_NEBULA_CONTROL_URL")
+            .unwrap_or_else(|| format!("https://{lighthouse_overlay_ip}:8443"));
+        let nebula_cert_bin = PathBuf::from(
+            non_empty_env("VAKHTA_NEBULA_CERT_BIN").unwrap_or_else(|| "nebula-cert".to_string()),
+        );
+        eprintln!(
+            "vakhtad vakhta-nebula CA enabled (cidr={network_cidr}, lighthouse={lighthouse_overlay_ip} @ {lighthouse_endpoint})"
+        );
+        options.vakhta_nebula_ca = Some(VakhtaNebulaNetworkCa::new(VakhtaNebulaNetworkConfig {
+            ca_crt_path: PathBuf::from(neb_ca_crt),
+            ca_key_path: PathBuf::from(neb_ca_key),
+            network_cidr,
+            lighthouse_overlay_ip,
+            lighthouse_endpoint,
+            control_plane_url,
+            nebula_cert_bin,
+        }));
+    }
 
     let mtls_cfg = match (tls_cert_file, tls_key_file) {
         (Some(cert), Some(key)) => {

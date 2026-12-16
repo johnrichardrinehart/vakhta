@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 use vakhta_core::now_ms;
 
 use crate::authz::VakhtaAction;
+use crate::nebula_ca::TabNebulaPeerBundle;
 
 /// Default lifetime for an unanswered knock request before default-deny expiry (5 minutes).
 pub const DEFAULT_KNOCK_TTL_MS: u64 = 5 * 60 * 1000;
@@ -135,15 +136,22 @@ pub struct TabAccessRequestView {
     pub device_enrollment: Option<TabDeviceEnrollment>,
 }
 
-/// Secret credentials returned only to the authenticated relay sandbox spawner.
+/// Secret credentials returned to the approved client (browser `unkernel` or Android app)
+/// upon presenting a valid `grant_token`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabShellCredentials {
     pub request: TabAccessRequestView,
     pub spiffe_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_cert_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nebula: Option<TabNebulaPeerBundle>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,8 +159,11 @@ struct TabAccessRecord {
     view: TabAccessRequestView,
     claim_secret: String,
     grant_token: Option<String>,
+    ca_cert_pem: Option<String>,
     client_cert_pem: Option<String>,
     client_key_pem: Option<String>,
+    control_plane_url: Option<String>,
+    nebula: Option<TabNebulaPeerBundle>,
     audit_log: Vec<TabAuditEntry>,
 }
 
@@ -303,8 +314,11 @@ impl TabAccessRegistry {
             view: view.clone(),
             claim_secret: claim_secret.clone(),
             grant_token: None,
+            ca_cert_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
+            control_plane_url: None,
+            nebula: None,
             audit_log: Vec::new(),
         };
 
@@ -685,8 +699,11 @@ impl TabAccessRegistry {
             view: view.clone(),
             claim_secret,
             grant_token: Some(grant_token.clone()),
+            ca_cert_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
+            control_plane_url: None,
+            nebula: None,
             audit_log: Vec::new(),
         };
 
@@ -709,11 +726,28 @@ impl TabAccessRegistry {
         cert_pem: Option<String>,
         key_pem: Option<String>,
     ) {
+        self.finalize_approval_bundle(request_id, None, cert_pem, key_pem, None, None);
+    }
+
+    /// Attach ephemeral SPIFFE mTLS cert/key, CA cert, control-plane overlay URL, and ephemeral
+    /// Nebula VPN peer bundle, then notify waiting SSE subscribers.
+    pub fn finalize_approval_bundle(
+        &self,
+        request_id: &str,
+        ca_cert_pem: Option<String>,
+        cert_pem: Option<String>,
+        key_pem: Option<String>,
+        control_plane_url: Option<String>,
+        nebula: Option<TabNebulaPeerBundle>,
+    ) {
         let maybe_ev = {
             let mut guard = self.records.write().expect("tab_access lock poisoned");
             if let Some(rec) = guard.get_mut(request_id) {
+                rec.ca_cert_pem = ca_cert_pem;
                 rec.client_cert_pem = cert_pem;
                 rec.client_key_pem = key_pem;
+                rec.control_plane_url = control_plane_url;
+                rec.nebula = nebula;
                 Some(TabStatusEvent {
                     view: rec.view.clone(),
                     grant_token: rec.grant_token.clone(),
@@ -760,8 +794,11 @@ impl TabAccessRegistry {
         Ok(TabShellCredentials {
             request: rec.view.clone(),
             spiffe_id,
+            ca_cert_pem: rec.ca_cert_pem.clone(),
             client_cert_pem: rec.client_cert_pem.clone(),
             client_key_pem: rec.client_key_pem.clone(),
+            control_plane_url: rec.control_plane_url.clone(),
+            nebula: rec.nebula.clone(),
         })
     }
 
@@ -811,8 +848,11 @@ impl TabAccessRegistry {
         refresh_expiry(rec, current_ms);
         rec.view.status = TabAccessStatus::Revoked;
         rec.view.denied_reason = reason.filter(|s| !s.trim().is_empty());
+        rec.ca_cert_pem = None;
         rec.client_cert_pem = None;
         rec.client_key_pem = None;
+        rec.control_plane_url = None;
+        rec.nebula = None;
         rec.grant_token = None;
         let view = rec.view.clone();
         drop(guard);
@@ -940,8 +980,11 @@ fn refresh_expiry(rec: &mut TabAccessRecord, current_ms: u64) {
                 .is_some_and(|exp| current_ms >= exp) =>
         {
             rec.view.status = TabAccessStatus::Expired;
+            rec.ca_cert_pem = None;
             rec.client_cert_pem = None;
             rec.client_key_pem = None;
+            rec.control_plane_url = None;
+            rec.nebula = None;
             rec.grant_token = None;
         }
         _ => {}

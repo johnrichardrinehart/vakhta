@@ -70,15 +70,6 @@ enum Commands {
         /// Optional doorbell code required to submit public knock requests.
         #[arg(long, env = "VAKHTA_RELAY_DOORBELL_CODE")]
         doorbell_code: Option<String>,
-        /// Shell binary spawned inside approved in-VM tabnet sandboxes.
-        #[arg(long, env = "VAKHTA_TABNET_SHELL_BIN")]
-        shell_bin: Option<PathBuf>,
-        /// Restricted `PATH` exported inside approved in-VM tabnet sandboxes.
-        #[arg(long, env = "VAKHTA_TABNET_SHELL_PATH")]
-        shell_path: Option<String>,
-        /// Ephemeral RAM work directory for per-tab sandbox homes and certs.
-        #[arg(long, env = "VAKHTA_TABNET_SHELL_WORK_ROOT")]
-        shell_work_root: Option<PathBuf>,
     },
 
     /// Bind a local zero-root UDP socket and tunnel opaque Nebula packets over WebSocket.
@@ -114,9 +105,6 @@ async fn run(cli: Cli) -> Result<(), RelayError> {
             tls_cert,
             tls_key,
             doorbell_code,
-            shell_bin,
-            shell_path,
-            shell_work_root,
         } => {
             let mut config = RelayConfig::new(allow_peers, signing_secret, invite_secret);
             config.default_ttl_secs = default_ttl_secs.min(MAX_TICKET_TTL_SECS);
@@ -124,9 +112,6 @@ async fn run(cli: Cli) -> Result<(), RelayError> {
             config.public_ws_base = public_ws_base;
             config.tabnet_dir = tabnet_dir;
             config.doorbell_code = doorbell_code;
-            config.shell_bin = shell_bin;
-            config.shell_path = shell_path;
-            config.shell_work_root = shell_work_root;
             config.control_plane = control_plane_url.map(|server| ClientConnectionConfig {
                 server,
                 tls_ca,
