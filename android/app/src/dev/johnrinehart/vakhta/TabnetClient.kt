@@ -9,6 +9,7 @@ import dev.johnrinehart.vakhta.core.KnockSubmitResponse
 import dev.johnrinehart.vakhta.core.MiniJson
 import dev.johnrinehart.vakhta.core.Rfc6455WebSocket
 import dev.johnrinehart.vakhta.core.SseParser
+import dev.johnrinehart.vakhta.core.TabClientCredentials
 import dev.johnrinehart.vakhta.core.TabStatusEvent
 import dev.johnrinehart.vakhta.core.TabnetUrls
 import java.io.BufferedReader
@@ -202,19 +203,30 @@ object TabnetClient {
         }
     }
 
-    fun connectShell(
+    fun fetchCredentials(
         serverUrl: String,
         requestId: String,
         grantToken: String,
-        cols: Int,
-        rows: Int,
-        listener: Rfc6455WebSocket.Listener,
-    ): Rfc6455WebSocket =
-        Rfc6455WebSocket.connect(
-            url = TabnetUrls.shellWsUrl(serverUrl, requestId, grantToken, cols, rows),
-            listener = listener,
-            threadName = "vakhta-shell-ws",
-        )
+    ): TabClientCredentials {
+        val conn = openConnection(TabnetUrls.knockCredentialsUrl(serverUrl, requestId), "POST")
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-Tab-Grant-Token", grantToken)
+        try {
+            val payload =
+                MiniJson.stringify(linkedMapOf("grant_token" to grantToken))
+                    .toByteArray(StandardCharsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val status = conn.responseCode
+            val body = readBody(conn, status)
+            if (status !in 200..299) {
+                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
+            }
+            return TabClientCredentials.fromJson(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     fun connectBlindRelay(
         serverUrl: String,

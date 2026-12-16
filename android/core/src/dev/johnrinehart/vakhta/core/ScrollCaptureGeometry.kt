@@ -12,10 +12,10 @@ import kotlin.math.roundToInt
  *
  * Document vertical coordinate space (`docY`):
  * - `docY = 0` is the top edge above the oldest scrollback row's top padding.
- * - Row `absRow` (`0 <= absRow < totalRows`) occupies
- *   `[padV + absRow * cellHeight, padV + (absRow + 1) * cellHeight)`.
- * - When pinned to the live bottom (`initialScrollOffsetPx == 0`), the viewport top is at
- *   `docY = scrollbackRows * cellHeight`.
+ * - Row `absRow` (`0 <= absRow < totalRows`) occupies `[padV + absRow * cellHeight, padV +
+ *   (absRow + 1) * cellHeight)`.
+ * - When pinned to the live bottom (`initialScrollOffsetPx == 0`), the viewport top is at `docY =
+ *   scrollbackRows * cellHeight`.
  * - When scrolled all the way up (`initialScrollOffsetPx == maxScrollPx`), the viewport top is at
  *   `docY = 0`.
  */

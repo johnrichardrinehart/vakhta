@@ -7,7 +7,15 @@ let
     inherit system;
     config = {
       android_sdk.accept_license = true;
-      allowUnfreePredicate = pkg: (pkg.meta.homepage or null) == "https://developer.android.com/tools";
+      allowUnfreePredicate =
+        pkg:
+        let
+          homepage = pkg.meta.homepage or "";
+          pname = pkg.pname or pkg.name or "";
+        in
+        homepage == "https://developer.android.com/tools"
+        || homepage == "https://developer.android.com/ndk"
+        || builtins.match ".*android-ndk.*" pname != null;
     };
   };
 

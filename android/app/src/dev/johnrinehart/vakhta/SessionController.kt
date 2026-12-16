@@ -1,20 +1,21 @@
 package dev.johnrinehart.vakhta
 
 import android.content.Context
+import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
 import dev.johnrinehart.vakhta.core.DeviceExchangeRequest
 import dev.johnrinehart.vakhta.core.KnockConfig
 import dev.johnrinehart.vakhta.core.KnockRequest
 import dev.johnrinehart.vakhta.core.RelayTicketPayload
-import dev.johnrinehart.vakhta.core.Rfc6455WebSocket
-import dev.johnrinehart.vakhta.core.ShellClientMessage
+import dev.johnrinehart.vakhta.core.TabClientCredentials
 import dev.johnrinehart.vakhta.core.TabRequestView
 import dev.johnrinehart.vakhta.core.TabStatusEvent
 import dev.johnrinehart.vakhta.core.TabnetUrls
 import dev.johnrinehart.vakhta.core.TimeFormatting
 import dev.johnrinehart.vakhta.core.Vt100Terminal
 import java.io.Closeable
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 
@@ -55,6 +56,7 @@ data class SessionUiState(
     val partialGrantWarning: String? = null,
     val connState: ShellConnState = ShellConnState.CONNECTING,
     val connStatusText: String = "",
+    val vpnConsentNeeded: Boolean = false,
 )
 
 /**
@@ -92,13 +94,12 @@ class SessionController(private val appContext: Context) {
     private var knockSseHandle: Closeable? = null
     private var sseRetryRunnable: Runnable? = null
 
-    private var shellWs: Rfc6455WebSocket? = null
-    private var relayWs: Rfc6455WebSocket? = null
-    private var shellExplicitClose: Boolean = false
+    @Volatile private var localPtyMasterFd: Int = -1
+    @Volatile private var localPtyPid: Int = -1
+    private var localPtyReaderThread: Thread? = null
+    private var pendingVpnCreds: TabClientCredentials? = null
+    private var pendingVpnRelayTicket: String? = null
     private var shellAttemptGen: Long = 0L
-    private var disconnectedSinceMs: Long = 0L
-    private var shellReconnectRunnable: Runnable? = null
-    private var keepaliveRunnable: Runnable? = null
     private var tickerRunnable: Runnable? = null
     private var lastCols: Int = 80
     private var lastRows: Int = 24
@@ -131,9 +132,9 @@ class SessionController(private val appContext: Context) {
     }
 
     /**
-     * Determine whether this device's hardware key is already enrolled on `serverUrl`.
-     * Uses the local cache first; if not yet cached as enrolled, runs a single lightweight probe
-     * against the device challenge endpoint so already-enrolled devices switch to one-tap Sign In.
+     * Determine whether this device's hardware key is already enrolled on `serverUrl`. Uses the
+     * local cache first; if not yet cached as enrolled, runs a single lightweight probe against the
+     * device challenge endpoint so already-enrolled devices switch to one-tap Sign In.
      */
     fun refreshHardwareEnrollment(serverUrl: String, fingerprint: String) {
         val norm =
@@ -241,7 +242,8 @@ class SessionController(private val appContext: Context) {
                                 requestedTtlSecs = ttlSecs,
                                 requestedSessionIds = requestedSessionIds,
                                 requestedPermissions = requestedPermissions,
-                                reason = reason.ifBlank { "Android ${identity.securityLabel} auth" },
+                                reason =
+                                    reason.ifBlank { "Android ${identity.securityLabel} auth" },
                             ),
                     )
                 profileStore.setHardwareEnrolled(norm, identity.fingerprint, true)
@@ -249,7 +251,12 @@ class SessionController(private val appContext: Context) {
                     activeServerUrl = norm
                     activeClaimSecret = null
                     updateState { copy(submitting = false, hardwareEnrolled = true) }
-                    enterApprovedSession(resp.request, resp.grantToken, resp.relayTicket)
+                    enterApprovedSession(
+                        resp.request,
+                        resp.grantToken,
+                        resp.relayTicket,
+                        resp.credentials,
+                    )
                 }
             } catch (e: ApiException) {
                 val msg =
@@ -399,6 +406,7 @@ class SessionController(private val appContext: Context) {
         view: TabRequestView,
         grantToken: String,
         relayTicket: String?,
+        inlineCreds: TabClientCredentials? = null,
     ) {
         closeKnockSse()
         activeRequestId = view.requestId
@@ -411,7 +419,6 @@ class SessionController(private val appContext: Context) {
             if (expiresAtMs <= 0L && payload != null && payload.expiresAtMs > 0L) {
                 expiresAtMs = payload.expiresAtMs
             }
-            connectBlindRelay(activeServerUrl, relayTicket)
         }
         activeExpiresAtMs = expiresAtMs
 
@@ -448,204 +455,171 @@ class SessionController(private val appContext: Context) {
                 grantedSessionIds = view.grantedSessionIds,
                 partialGrantWarning = effectiveWarning,
                 connState = ShellConnState.CONNECTING,
-                connStatusText = "Connecting…",
+                connStatusText = "Starting local Linux…",
             )
         }
         lastNotifSec = -1L
-        disconnectedSinceMs = 0L
         SessionForegroundService.startOrUpdate(
             appContext,
             "vakhta shell active",
             if (ttlText.isNotEmpty()) "Grant TTL $ttlText • ${view.requestId}" else view.requestId,
         )
         startTicker()
-        connectShellWs(activeServerUrl, view.requestId, grantToken, activeGraceSecs)
+        startLocalShellAndVpn(activeServerUrl, view.requestId, grantToken, relayTicket, inlineCreds)
     }
 
-    private fun connectBlindRelay(serverUrl: String, ticket: String) {
-        closeRelayWs()
-        io.execute {
-            try {
-                val ws = TabnetClient.connectBlindRelay(serverUrl, ticket)
-                mainHandler.post {
-                    if (state.phase == SessionPhase.ACTIVE_SHELL && !shellExplicitClose) {
-                        relayWs = ws
-                    } else {
-                        ws.close(1000, "tab closed")
-                    }
-                }
-            } catch (_: Throwable) {
-                // Blind UDP relay is optional when using sandbox shell WS.
-            }
+    fun onVpnConsentGranted() {
+        val creds = pendingVpnCreds ?: return
+        val ticket = pendingVpnRelayTicket
+        pendingVpnCreds = null
+        pendingVpnRelayTicket = null
+        updateState { copy(vpnConsentNeeded = false) }
+        launchVpnService(creds, ticket)
+    }
+
+    private fun launchVpnService(creds: TabClientCredentials, fallbackRelayTicket: String?) {
+        val neb = creds.nebula ?: return
+        if (neb.cidr.isBlank() || neb.configYaml.isBlank()) return
+        val effectiveTicket = creds.relayTicket ?: fallbackRelayTicket
+        if (VpnService.prepare(appContext) != null) {
+            pendingVpnCreds = creds
+            pendingVpnRelayTicket = effectiveTicket
+            updateState { copy(vpnConsentNeeded = true) }
+            return
         }
+        VakhtaVpnService.start(
+            context = appContext,
+            overlayCidr = neb.cidr,
+            networkCidr = neb.networkCidr,
+            configYaml = neb.configYaml,
+            lighthouseIp = neb.lighthouseOverlayIp,
+            lighthouseEndpoint = neb.lighthouseEndpoint,
+            serverUrl = activeServerUrl,
+            relayTicket = effectiveTicket,
+        )
     }
 
-    private fun connectShellWs(
+    private fun startLocalShellAndVpn(
         serverUrl: String,
         requestId: String,
         grantToken: String,
-        graceSecs: Long,
+        fallbackRelayTicket: String?,
+        inlineCreds: TabClientCredentials?,
     ) {
-        closeShellWs(explicit = false)
-        shellExplicitClose = false
+        closeLocalPty()
         val attemptGen = ++shellAttemptGen
         val cols = lastCols
         val rows = lastRows
-        updateState {
-            copy(connState = ShellConnState.CONNECTING, connStatusText = "connecting…")
-        }
+
+        terminal.write(
+            "\u001b[2m[vakhta] Preparing local ARM64 Linux shell & Nebula VPN…\u001b[0m\r\n"
+        )
 
         io.execute {
-            val wsListener =
-                object : Rfc6455WebSocket.Listener {
-                    override fun onOpen(ws: Rfc6455WebSocket) {
-                        mainHandler.post {
-                            if (attemptGen != shellAttemptGen || shellExplicitClose) return@post
-                            shellWs = ws
-                            disconnectedSinceMs = 0L
-                            updateState {
-                                copy(connState = ShellConnState.LIVE, connStatusText = "live")
-                            }
-                            sendShellResize(lastCols, lastRows)
-                            startKeepalive()
-                        }
-                    }
-
-                    override fun onText(ws: Rfc6455WebSocket, text: String) {
-                        if (attemptGen != shellAttemptGen) return
-                        terminal.write(text)
-                    }
-
-                    override fun onClosed(ws: Rfc6455WebSocket, code: Int, reason: String) {
-                        mainHandler.post {
-                            if (attemptGen != shellAttemptGen) return@post
-                            if (shellWs === ws) {
-                                shellWs = null
-                            }
-                            stopKeepalive()
-                            scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
-                        }
-                    }
+            try {
+                val creds =
+                    inlineCreds ?: TabnetClient.fetchCredentials(serverUrl, requestId, grantToken)
+                if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
+                    return@execute
                 }
 
-            try {
-                val ws =
-                    TabnetClient.connectShell(
-                        serverUrl = serverUrl,
-                        requestId = requestId,
-                        grantToken = grantToken,
+                mainHandler.post { launchVpnService(creds, fallbackRelayTicket) }
+
+                val prepared = LocalShellEnv.prepare(appContext, requestId, creds)
+                val spawned =
+                    NativePty.spawn(
+                        exePath = prepared.bashExe,
+                        argv = prepared.argv,
+                        envp = prepared.envp,
+                        cwd = prepared.homeDir,
                         cols = cols,
                         rows = rows,
-                        listener = wsListener,
                     )
-                mainHandler.post {
-                    if (
-                        attemptGen != shellAttemptGen ||
-                            state.phase != SessionPhase.ACTIVE_SHELL ||
-                            shellExplicitClose ||
-                            activeRequestId != requestId
-                    ) {
-                        ws.close(1000, "cancelled")
-                        return@post
-                    }
-                    shellWs = ws
-                    if (ws.isOpen && state.connState == ShellConnState.CONNECTING) {
-                        disconnectedSinceMs = 0L
-                        updateState {
-                            copy(connState = ShellConnState.LIVE, connStatusText = "live")
-                        }
-                        sendShellResize(lastCols, lastRows)
-                        startKeepalive()
-                    }
-                }
-            } catch (e: Rfc6455WebSocket.HandshakeRejectedException) {
-                mainHandler.post {
-                    if (attemptGen != shellAttemptGen) return@post
-                    if (e.statusCode in setOf(400, 401, 403, 404, 410)) {
-                        val detail = TabnetUrls.parseErrorBody(e.responseBody, e.statusCode)
-                        disconnectSession("Shell session ended: $detail")
-                    } else {
-                        scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
-                    }
-                }
-            } catch (_: Throwable) {
-                mainHandler.post {
-                    if (attemptGen != shellAttemptGen) return@post
-                    scheduleReconnectIfAllowed(serverUrl, requestId, grantToken, graceSecs)
-                }
-            }
-        }
-    }
+                        ?: throw IllegalStateException(
+                            "NativePty.spawn failed for ${prepared.bashExe}"
+                        )
+                val masterFd = spawned[0]
+                val pid = spawned[1]
 
-    private fun scheduleReconnectIfAllowed(
-        serverUrl: String,
-        requestId: String,
-        grantToken: String,
-        graceSecs: Long,
-    ) {
-        if (
-            shellExplicitClose ||
-                state.phase != SessionPhase.ACTIVE_SHELL ||
-                activeRequestId != requestId ||
-                activeGrantToken != grantToken
-        ) {
-            updateState { copy(connState = ShellConnState.CLOSED, connStatusText = "closed") }
-            return
-        }
-        val now = System.currentTimeMillis()
-        if (activeExpiresAtMs > 0L && now >= activeExpiresAtMs) {
-            disconnectSession("Ephemeral shell grant expired.")
-            return
-        }
-        if (disconnectedSinceMs == 0L) {
-            disconnectedSinceMs = now
-        }
-        val elapsedMs = now - disconnectedSinceMs
-        val graceMs = graceSecs * 1_000L
-        if (elapsedMs >= graceMs + 2_000L) {
-            disconnectSession("Connection lost: reconnect grace (${graceSecs}s) expired.")
-            return
-        }
-        val remGraceSecs = ((graceMs - elapsedMs) / 1_000L).coerceAtLeast(1L)
-        updateState {
-            copy(
-                connState = ShellConnState.RECONNECTING,
-                connStatusText = "retry ${remGraceSecs}s",
-            )
-        }
-        cancelShellReconnect()
-        val retry = Runnable {
-            if (
-                !shellExplicitClose &&
-                    state.phase == SessionPhase.ACTIVE_SHELL &&
-                    activeRequestId == requestId
-            ) {
-                connectShellWs(serverUrl, requestId, grantToken, graceSecs)
+                if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
+                    NativePty.killChild(pid, 15)
+                    NativePty.closeFd(masterFd)
+                    return@execute
+                }
+
+                localPtyMasterFd = masterFd
+                localPtyPid = pid
+                updateState { copy(connState = ShellConnState.LIVE, connStatusText = "local") }
+
+                val reader =
+                    Thread(
+                        {
+                            val buf = ByteArray(4096)
+                            try {
+                                while (
+                                    attemptGen == shellAttemptGen && localPtyMasterFd == masterFd
+                                ) {
+                                    val n = NativePty.readFd(masterFd, buf, 0, buf.size)
+                                    if (n <= 0) break
+                                    terminal.write(String(buf, 0, n, StandardCharsets.UTF_8))
+                                }
+                            } catch (_: Throwable) {} finally {
+                                mainHandler.post {
+                                    if (
+                                        attemptGen == shellAttemptGen &&
+                                            localPtyMasterFd == masterFd
+                                    ) {
+                                        closeLocalPty()
+                                        updateState {
+                                            copy(
+                                                connState = ShellConnState.CLOSED,
+                                                connStatusText = "exited",
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "vakhta-local-pty-reader",
+                    )
+                reader.isDaemon = true
+                localPtyReaderThread = reader
+                reader.start()
+            } catch (e: Throwable) {
+                mainHandler.post {
+                    if (attemptGen != shellAttemptGen) return@post
+                    terminal.write(
+                        "\u001b[31m[vakhta] Local shell start failed: ${e.message ?: e.javaClass.simpleName}\u001b[0m\r\n"
+                    )
+                    updateState {
+                        copy(connState = ShellConnState.CLOSED, connStatusText = "failed")
+                    }
+                }
             }
         }
-        shellReconnectRunnable = retry
-        mainHandler.postDelayed(retry, 2_000L)
     }
 
     fun sendShellInput(data: String) {
         if (data.isEmpty()) return
-        val ws = shellWs ?: return
-        val msg = ShellClientMessage.input(data)
-        io.execute { ws.sendText(msg) }
+        val fd = localPtyMasterFd
+        if (fd < 0) return
+        val bytes = data.toByteArray(StandardCharsets.UTF_8)
+        io.execute {
+            if (localPtyMasterFd == fd) {
+                NativePty.writeFd(fd, bytes, 0, bytes.size)
+            }
+        }
     }
 
     fun sendShellResize(cols: Int, rows: Int) {
         val c = cols.coerceIn(20, 240)
         val r = rows.coerceIn(6, 120)
-        val changed = (c != lastCols || r != lastRows)
         lastCols = c
         lastRows = r
         terminal.resize(c, r)
-        val ws = shellWs ?: return
-        if (!ws.isOpen) return
-        if (changed || state.connState == ShellConnState.LIVE) {
-            val msg = ShellClientMessage.resize(c, r)
-            io.execute { ws.sendText(msg) }
+        val fd = localPtyMasterFd
+        if (fd >= 0) {
+            NativePty.resize(fd, c, r)
         }
     }
 
@@ -655,17 +629,18 @@ class SessionController(private val appContext: Context) {
         val server = activeServerUrl
 
         closeKnockSse()
-        closeShellWs(explicit = true)
-        closeRelayWs()
+        closeLocalPty()
+        VakhtaVpnService.stop(appContext)
+        LocalShellEnv.wipeSecrets(appContext)
         stopTicker()
-        stopKeepalive()
         SessionForegroundService.stop(appContext)
 
+        pendingVpnCreds = null
+        pendingVpnRelayTicket = null
         activeRequestId = null
         activeClaimSecret = null
         activeGrantToken = null
         activeExpiresAtMs = 0L
-        disconnectedSinceMs = 0L
         shellAttemptGen++
 
         if (!reqId.isNullOrBlank() && !secret.isNullOrBlank()) {
@@ -688,6 +663,7 @@ class SessionController(private val appContext: Context) {
                 partialGrantWarning = null,
                 connState = ShellConnState.CLOSED,
                 connStatusText = "",
+                vpnConsentNeeded = false,
             )
         }
     }
@@ -758,25 +734,19 @@ class SessionController(private val appContext: Context) {
         tickerRunnable = null
     }
 
-    private fun startKeepalive() {
-        stopKeepalive()
-        val runnable =
-            object : Runnable {
-                override fun run() {
-                    val ws = shellWs
-                    if (ws != null && ws.isOpen && state.phase == SessionPhase.ACTIVE_SHELL) {
-                        io.execute { ws.sendText(ShellClientMessage.ping()) }
-                        mainHandler.postDelayed(this, 25_000L)
-                    }
-                }
-            }
-        keepaliveRunnable = runnable
-        mainHandler.postDelayed(runnable, 25_000L)
-    }
-
-    private fun stopKeepalive() {
-        keepaliveRunnable?.let { mainHandler.removeCallbacks(it) }
-        keepaliveRunnable = null
+    private fun closeLocalPty() {
+        val pid = localPtyPid
+        localPtyPid = -1
+        if (pid > 1) {
+            NativePty.killChild(pid, 15)
+        }
+        val fd = localPtyMasterFd
+        localPtyMasterFd = -1
+        if (fd >= 0) {
+            NativePty.closeFd(fd)
+        }
+        localPtyReaderThread?.interrupt()
+        localPtyReaderThread = null
     }
 
     private fun closeKnockSse() {
@@ -786,35 +756,6 @@ class SessionController(private val appContext: Context) {
             knockSseHandle?.close()
         } catch (_: Throwable) {}
         knockSseHandle = null
-    }
-
-    private fun cancelShellReconnect() {
-        shellReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-        shellReconnectRunnable = null
-    }
-
-    private fun closeShellWs(explicit: Boolean) {
-        shellExplicitClose = explicit
-        cancelShellReconnect()
-        stopKeepalive()
-        val ws = shellWs
-        shellWs = null
-        if (ws != null) {
-            io.execute {
-                ws.close(
-                    if (explicit) 1000 else 1001,
-                    if (explicit) "user disconnect" else "closing",
-                )
-            }
-        }
-    }
-
-    private fun closeRelayWs() {
-        val ws = relayWs
-        relayWs = null
-        if (ws != null) {
-            io.execute { ws.close(1000, "tab closed") }
-        }
     }
 
     private fun updateState(transform: SessionUiState.() -> SessionUiState) {

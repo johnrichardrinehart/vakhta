@@ -41,8 +41,8 @@ data class HardwareKeyIdentity(
 
 /**
  * Hardware-backed ECDSA P-256 identity stored in Android Keystore, preferring StrongBox Secure
- * Element when available and enforcing hardware device-PIN authentication (`AUTH_DEVICE_CREDENTIAL`)
- * prior to signing.
+ * Element when available and enforcing hardware device-PIN authentication
+ * (`AUTH_DEVICE_CREDENTIAL`) prior to signing.
  */
 object HardwareKeyAuth {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -77,8 +77,9 @@ object HardwareKeyAuth {
         val (keyKind, hardwareBacked, pinEnforced, securityLabel) =
             inspectSecurityLevel(entry.privateKey, usedStrongBox)
 
-        val chain = ks.getCertificateChain(KEY_ALIAS)?.map { DeviceKeyFormat.certDerToPem(it.encoded) }
-            ?: emptyList()
+        val chain =
+            ks.getCertificateChain(KEY_ALIAS)?.map { DeviceKeyFormat.certDerToPem(it.encoded) }
+                ?: emptyList()
         val deviceModel =
             listOf(Build.MANUFACTURER, Build.MODEL)
                 .map { it.orEmpty().trim() }
@@ -101,7 +102,9 @@ object HardwareKeyAuth {
         }
 
         return HardwareKeyIdentity(
-            label = if (pinEnforced) "$deviceModel ($securityLabel · PIN)" else "$deviceModel ($securityLabel)",
+            label =
+                if (pinEnforced) "$deviceModel ($securityLabel · PIN)"
+                else "$deviceModel ($securityLabel)",
             keyKind = keyKind,
             algorithm = "ecdsa_p256_sha256",
             publicKeyPem = publicKeyPem,
@@ -114,9 +117,9 @@ object HardwareKeyAuth {
     }
 
     /**
-     * Sign `signingPayload` directly inside StrongBox or TEE hardware and return standard Base64
-     * of the ASN.1 DER ECDSA-SHA256 signature. Requires a fresh hardware Gatekeeper PIN AuthToken
-     * when `pinEnforced` is true.
+     * Sign `signingPayload` directly inside StrongBox or TEE hardware and return standard Base64 of
+     * the ASN.1 DER ECDSA-SHA256 signature. Requires a fresh hardware Gatekeeper PIN AuthToken when
+     * `pinEnforced` is true.
      */
     fun signChallenge(signingPayload: String): String {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -133,16 +136,22 @@ object HardwareKeyAuth {
     private fun generateKeyPair(): Boolean {
         val challenge = "vakhta-device-enroll-v2".toByteArray(StandardCharsets.UTF_8)
         // 1. Prefer StrongBox + hardware PIN gate + Key Attestation.
-        if (tryGenerate(strongBox = true, requirePin = true, attestationChallenge = challenge)) return true
+        if (tryGenerate(strongBox = true, requirePin = true, attestationChallenge = challenge))
+            return true
         // 2. StrongBox + hardware PIN gate without attestation challenge.
-        if (tryGenerate(strongBox = true, requirePin = true, attestationChallenge = null)) return true
+        if (tryGenerate(strongBox = true, requirePin = true, attestationChallenge = null))
+            return true
         // 3. Hardware TEE + hardware PIN gate + Key Attestation.
-        if (tryGenerate(strongBox = false, requirePin = true, attestationChallenge = challenge)) return false
+        if (tryGenerate(strongBox = false, requirePin = true, attestationChallenge = challenge))
+            return false
         // 4. Hardware TEE + hardware PIN gate without attestation challenge.
-        if (tryGenerate(strongBox = false, requirePin = true, attestationChallenge = null)) return false
+        if (tryGenerate(strongBox = false, requirePin = true, attestationChallenge = null))
+            return false
         // 5. Fallback when device has no lockscreen PIN configured: StrongBox/TEE without PIN gate.
-        if (tryGenerate(strongBox = true, requirePin = false, attestationChallenge = challenge)) return true
-        if (tryGenerate(strongBox = false, requirePin = false, attestationChallenge = challenge)) return false
+        if (tryGenerate(strongBox = true, requirePin = false, attestationChallenge = challenge))
+            return true
+        if (tryGenerate(strongBox = false, requirePin = false, attestationChallenge = challenge))
+            return false
         val spec =
             KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -182,8 +191,7 @@ object HardwareKeyAuth {
             if (attestationChallenge != null) {
                 builder.setAttestationChallenge(attestationChallenge)
             }
-            val kpg =
-                KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
             kpg.initialize(builder.build())
             kpg.generateKeyPair()
             true
@@ -220,8 +228,7 @@ object HardwareKeyAuth {
                     else -> KeyLevelInfo("android_tee", false, pinEnforced, "Keystore")
                 }
             } else {
-                @Suppress("DEPRECATION")
-                val inHw = info.isInsideSecureHardware
+                @Suppress("DEPRECATION") val inHw = info.isInsideSecureHardware
                 if (justCreatedStrongBox) {
                     KeyLevelInfo("android_strongbox", true, pinEnforced, "StrongBox")
                 } else if (inHw) {

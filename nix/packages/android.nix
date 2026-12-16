@@ -1,12 +1,17 @@
 # Pure Nix Android APK build, signing, adb installer, and JVM core tests for vakhta.
+# Bundles the shared aarch64 Linux userspace (static musl tools + glibc-shimmed omp),
+# JNI local PTY library (libvakhta_pty.so), and static ARM64 VpnService Nebula binary
+# (libvakhta_nebula.so) so Android runs bash, ip, vakhta, omp, and Nebula VPN on-device.
 {
   pkgs,
   android,
+  guestUserland ? null,
   self ? { },
 }:
 let
   inherit (pkgs)
     lib
+    stdenv
     stdenvNoCC
     jdk17_headless
     kotlin
@@ -16,10 +21,71 @@ let
     gnugrep
     ;
 
+  androidCross = pkgs.pkgsCross.aarch64-android-prebuilt;
+
+  # JNI PTY helper compiled against Android bionic (API 28+ arm64-v8a).
+  libvakhta-pty = androidCross.stdenv.mkDerivation {
+    pname = "libvakhta-pty";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../../android/native/pty;
+      fileset = ../../android/native/pty;
+    };
+    buildPhase = ''
+      runHook preBuild
+      $CC -shared -fPIC -O2 -Wall -Wextra \
+        -I${jdk17_headless}/include \
+        -I${jdk17_headless}/include/linux \
+        -o libvakhta_pty.so vakhta_pty.c
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libvakhta_pty.so "$out/lib/libvakhta_pty.so"
+      runHook postInstall
+    '';
+  };
+
+  # Static ARM64 Nebula binary accepting Android VpnService inherited TUN fd (-tun-fd).
+  # Built directly against nixpkgs's slackhq/nebula source and vendored goModules offline.
+  vakhta-nebula-android = stdenv.mkDerivation {
+    pname = "vakhta-nebula-android";
+    version = pkgs.nebula.version;
+    src = pkgs.nebula.src;
+    nativeBuildInputs = [ pkgs.go ];
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$TMPDIR"
+      export GOCACHE="$TMPDIR/go-cache"
+      export GOPATH="$TMPDIR/go-path"
+      export GOPROXY=off
+      export CGO_ENABLED=0
+      export GOOS=linux
+      export GOARCH=arm64
+
+      cp -r --no-preserve=mode "${pkgs.nebula.goModules}" vendor
+      mkdir -p cmd/vakhta-nebula-android
+      cp "${../../android/native/nebula/main.go}" cmd/vakhta-nebula-android/main.go
+
+      go build -mod=vendor -buildvcs=false -trimpath -ldflags="-s -w" \
+        -o vakhta-nebula-android ./cmd/vakhta-nebula-android
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 vakhta-nebula-android "$out/bin/vakhta-nebula-android"
+      runHook postInstall
+    '';
+  };
+
   rawLastMod = self.lastModifiedDate or "19700101000000";
   commitTimestampUtc =
     if builtins.stringLength rawLastMod == 14 then
-      "${builtins.substring 0 4 rawLastMod}-${builtins.substring 4 2 rawLastMod}-${builtins.substring 6 2 rawLastMod}T${builtins.substring 8 2 rawLastMod}:${builtins.substring 10 2 rawLastMod}:${builtins.substring 12 2 rawLastMod}Z"
+      "${builtins.substring 0 4 rawLastMod}-${builtins.substring 4 2 rawLastMod}-${
+        builtins.substring 6 2 rawLastMod
+      }T${builtins.substring 8 2 rawLastMod}:${builtins.substring 10 2 rawLastMod}:${
+        builtins.substring 12 2 rawLastMod
+      }Z"
     else
       rawLastMod;
   gitShortRev = self.shortRev or self.dirtyShortRev or "unknown";
@@ -28,8 +94,8 @@ let
 
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
-    version = "0.1.0";
-    versionCode = 9;
+    version = "0.2.0";
+    versionCode = 10;
 
     src = lib.fileset.toSource {
       root = ../..;
@@ -46,64 +112,108 @@ let
     ];
 
     buildPhase = ''
-      runHook preBuild
+            runHook preBuild
 
-      mkdir -p build/gen/dev/johnrinehart/vakhta build/classes build/dex
+            mkdir -p build/gen/dev/johnrinehart/vakhta build/classes build/dex \
+              build/assets/vakhta-omp-extension build/assets/terminfo/x \
+              build/apk-extra/lib/arm64-v8a
 
-      cat > build/gen/dev/johnrinehart/vakhta/BuildMetadata.java <<'EOF'
-package dev.johnrinehart.vakhta;
+            cat > build/gen/dev/johnrinehart/vakhta/BuildMetadata.java <<'EOF'
+      package dev.johnrinehart.vakhta;
 
-public final class BuildMetadata {
-    public static final String VERSION_NAME = "0.1.0";
-    public static final int VERSION_CODE = 9;
-    public static final String GIT_SHORT_REV = "${gitShortRev}";
-    public static final String GIT_FULL_REV = "${gitFullRev}";
-    public static final boolean GIT_DIRTY = ${if gitDirty then "true" else "false"};
-    public static final String COMMIT_TIMESTAMP_UTC = "${commitTimestampUtc}";
-    public static final int MIN_SDK = ${toString android.minSdk};
-    public static final int TARGET_SDK = ${toString android.targetSdk};
-    public static final String COMPILE_SDK = "${android.compileSdk}";
-}
-EOF
+      public final class BuildMetadata {
+          public static final String VERSION_NAME = "0.2.0";
+          public static final int VERSION_CODE = 10;
+          public static final String GIT_SHORT_REV = "${gitShortRev}";
+          public static final String GIT_FULL_REV = "${gitFullRev}";
+          public static final boolean GIT_DIRTY = ${if gitDirty then "true" else "false"};
+          public static final String COMMIT_TIMESTAMP_UTC = "${commitTimestampUtc}";
+          public static final int MIN_SDK = ${toString android.minSdk};
+          public static final int TARGET_SDK = ${toString android.targetSdk};
+          public static final String COMPILE_SDK = "${android.compileSdk}";
+      }
+      EOF
 
-      ${android.buildTools}/aapt2 compile --dir android/app/res -o build/resources.zip
-      ${android.buildTools}/aapt2 link \
-        -I ${android.androidJar} \
-        --manifest android/app/AndroidManifest.xml \
-        --min-sdk-version ${toString android.minSdk} \
-        --target-sdk-version ${toString android.targetSdk} \
-        --version-code "$versionCode" \
-        --version-name "$version" \
-        --java build/gen \
-        -o build/linked.apk \
-        build/resources.zip
+            # Stage architecture-independent runtime assets (omp extension, terminfo, CA bundle).
+            cp -rL "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/extension/." build/assets/vakhta-omp-extension/
+            if [ -f "${guestUserland.vakhta-guest-userland}/share/terminfo/x/xterm-256color" ]; then
+              cp -L "${guestUserland.vakhta-guest-userland}/share/terminfo/x/xterm-256color" build/assets/terminfo/x/xterm-256color
+            fi
+            cp -L "${guestUserland.vakhta-guest-userland}/etc/ssl/certs/ca-certificates.crt" build/assets/ca-certificates.crt
 
-      find build/gen -name '*.java' -print0 \
-        | xargs -0 javac --release 17 -nowarn -d build/classes
+            # Stage arm64-v8a native JNI, static musl binaries, and glibc-shimmed omp libs under lib/arm64-v8a
+            # so Android 10+ SELinux (targetSdk 36) permits execve() and PROT_EXEC mmap() from nativeLibraryDir.
+            LIBDIR="build/apk-extra/lib/arm64-v8a"
+            cp -L "${libvakhta-pty}/lib/libvakhta_pty.so" "$LIBDIR/libvakhta_pty.so"
+            cp -L "${vakhta-nebula-android}/bin/vakhta-nebula-android" "$LIBDIR/libvakhta_nebula.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/bash" "$LIBDIR/libvakhta_bash.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/busybox" "$LIBDIR/libvakhta_busybox.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/ip" "$LIBDIR/libvakhta_ip.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/jq" "$LIBDIR/libvakhta_jq.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/vakhta" "$LIBDIR/libvakhta_cli.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/clear" "$LIBDIR/libvakhta_clear.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/tput" "$LIBDIR/libvakhta_tput.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/bin/omp" "$LIBDIR/libvakhta_omp.so"
+            if [ -f "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib/pi_natives.linux-arm64.node" ]; then
+              cp -L "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib/pi_natives.linux-arm64.node" "$LIBDIR/libvakhta_pi_natives.so"
+            fi
 
-      kotlinc \
-        -Werror \
-        -no-jdk \
-        -no-reflect \
-        -jvm-target 17 \
-        -classpath ${android.androidJar}:build/classes \
-        -d build/classes \
-        android/core/src android/app/src
+            OMPLIB="${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib"
+            cp -L "$OMPLIB/ld-linux-aarch64.so.1" "$LIBDIR/libvakhta_glibc_ld.so"
+            cp -L "$OMPLIB/libc.so.6" "$LIBDIR/libvakhta_glibc_libc.so"
+            cp -L "$OMPLIB/libm.so.6" "$LIBDIR/libvakhta_glibc_libm.so"
+            cp -L "$OMPLIB/libpthread.so.0" "$LIBDIR/libvakhta_glibc_libpthread.so"
+            cp -L "$OMPLIB/libdl.so.2" "$LIBDIR/libvakhta_glibc_libdl.so"
+            cp -L "$OMPLIB/librt.so.1" "$LIBDIR/libvakhta_glibc_librt.so"
+            cp -L "$OMPLIB/libresolv.so.2" "$LIBDIR/libvakhta_glibc_libresolv.so"
+            cp -L "$OMPLIB/libzstd.so.1" "$LIBDIR/libvakhta_glibc_libzstd.so"
+            cp -L "$OMPLIB/libonig.so.5" "$LIBDIR/libvakhta_glibc_libonig.so"
+            cp -L "$OMPLIB/libgcc_s.so.1" "$LIBDIR/libvakhta_glibc_libgcc_s.so"
+            cp -L "$OMPLIB/libstdc++.so.6" "$LIBDIR/libvakhta_glibc_libstdcxx.so"
+            cp -L "$OMPLIB/libz.so.1" "$LIBDIR/libvakhta_glibc_libz.so"
+            chmod 0755 "$LIBDIR"/*.so
 
-      jar --create --file build/classes.jar -C build/classes .
-      ${android.buildTools}/d8 \
-        --release \
-        --min-api ${toString android.minSdk} \
-        --lib ${android.androidJar} \
-        --output build/dex \
-        build/classes.jar ${kotlin}/lib/kotlin-stdlib.jar
+            ${android.buildTools}/aapt2 compile --dir android/app/res -o build/resources.zip
+            ${android.buildTools}/aapt2 link \
+              -I ${android.androidJar} \
+              --manifest android/app/AndroidManifest.xml \
+              -A build/assets \
+              --min-sdk-version ${toString android.minSdk} \
+              --target-sdk-version ${toString android.targetSdk} \
+              --version-code "$versionCode" \
+              --version-name "$version" \
+              --java build/gen \
+              -o build/linked.apk \
+              build/resources.zip
 
-      cp build/linked.apk build/unaligned.apk
-      touch --date=@$SOURCE_DATE_EPOCH build/dex/classes.dex
-      (cd build/dex && zip -X -q ../unaligned.apk classes.dex)
-      ${android.buildTools}/zipalign -P 16 -f 4 build/unaligned.apk build/vakhta-unsigned.apk
+            find build/gen -name '*.java' -print0 \
+              | xargs -0 javac --release 17 -nowarn -d build/classes
 
-      runHook postBuild
+            kotlinc \
+              -Werror \
+              -no-jdk \
+              -no-reflect \
+              -jvm-target 17 \
+              -classpath ${android.androidJar}:build/classes \
+              -d build/classes \
+              android/core/src android/app/src
+
+            jar --create --file build/classes.jar -C build/classes .
+            ${android.buildTools}/d8 \
+              --release \
+              --min-api ${toString android.minSdk} \
+              --lib ${android.androidJar} \
+              --output build/dex \
+              build/classes.jar ${kotlin}/lib/kotlin-stdlib.jar
+
+            cp build/linked.apk build/unaligned.apk
+            touch --date=@$SOURCE_DATE_EPOCH build/dex/classes.dex
+            (cd build/dex && zip -X -q ../unaligned.apk classes.dex)
+            find build/apk-extra -exec touch --date=@$SOURCE_DATE_EPOCH {} +
+            (cd build/apk-extra && zip -X -q -r ../unaligned.apk lib)
+            ${android.buildTools}/zipalign -P 16 -f 4 build/unaligned.apk build/vakhta-unsigned.apk
+
+            runHook postBuild
     '';
 
     installPhase = ''
@@ -113,7 +223,7 @@ EOF
     '';
 
     meta = {
-      description = "Unsigned vakhta Android APK";
+      description = "Unsigned vakhta Android APK with local arm64-v8a Linux userspace and Nebula VPN";
       platforms = [ "x86_64-linux" ];
     };
   };
@@ -170,6 +280,8 @@ EOF
 in
 {
   inherit
+    libvakhta-pty
+    vakhta-nebula-android
     vakhta-android
     vakhta-android-sign
     vakhta-android-install

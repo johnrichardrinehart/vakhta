@@ -127,9 +127,16 @@ private fun testProtocolModelsAndUrls() {
         TabnetUrls.knockConfigUrl("vakhta.johnrinehart.dev/"),
     )
     assertEquals(
-        "wss://vakhta.johnrinehart.dev/ws/tabnet/shell?request_id=tab-1&grant_token=a%20b&cols=80&rows=24",
-        TabnetUrls.shellWsUrl("https://vakhta.johnrinehart.dev/", "tab-1", "a b", 80, 24),
+        "https://vakhta.johnrinehart.dev/v1/tabnet/knock/tab-1/credentials",
+        TabnetUrls.knockCredentialsUrl("https://vakhta.johnrinehart.dev/", "tab-1"),
     )
+    val creds =
+        TabClientCredentials.fromJson(
+            """{"spiffe_id":"spiffe://vakhta.internal/guest/tab-1","ca_cert_pem":"CA","client_cert_pem":"CERT","client_key_pem":"KEY","control_plane_url":"https://10.78.0.1:8443","relay_ticket":"tkt-1","nebula":{"overlay_ip":"10.78.128.1","cidr":"10.78.128.1/16","network_cidr":"10.78.0.0/16","group":"android-client","lighthouse_overlay_ip":"10.78.0.1","lighthouse_endpoint":"159.89.35.215:4243","control_plane_url":"https://10.78.0.1:8443","ca_crt_pem":"NCA","host_crt_pem":"NCRT","host_key_pem":"NKEY","config_yaml":"pki: {}","expires_at_ms":9999}}"""
+        )
+    assertEquals("10.78.128.1", creds.nebula?.overlayIp)
+    assertEquals("10.78.0.0/16", creds.nebula?.networkCidr)
+    assertEquals("https://10.78.0.1:8443", creds.controlPlaneUrl)
     assertEquals(
         "ws://127.0.0.1:8080/ws/udp?ticket=t.1",
         TabnetUrls.udpRelayWsUrl("http://127.0.0.1:8080", "t.1"),
@@ -627,7 +634,8 @@ private fun testScrollCaptureGeometry() {
     // Request strictly above oldest scrollback returns null.
     assertNull(pinned.clampCaptureArea(0, -4800, 1080, -4000))
 
-    // Tiny slice strictly inside top padding [0, 18) yields an empty row range (firstRow > lastRow).
+    // Tiny slice strictly inside top padding [0, 18) yields an empty row range (firstRow >
+    // lastRow).
     val padOnly = pinned.clampCaptureArea(0, -4000, 1080, -3990)
     assertNotNull(padOnly)
     assertEquals(10, padOnly.height)

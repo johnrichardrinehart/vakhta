@@ -13,6 +13,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -375,7 +376,9 @@ class MainActivity : Activity(), SessionController.Listener {
                     serverUrlInput.setText(norm)
                     store.setServerUrl(norm)
                     controller.refreshKnockConfig(norm)
-                    hardwareIdentity?.let { controller.refreshHardwareEnrollment(norm, it.fingerprint) }
+                    hardwareIdentity?.let {
+                        controller.refreshHardwareEnrollment(norm, it.fingerprint)
+                    }
                     Toast.makeText(this, "Server set to $norm", Toast.LENGTH_SHORT).show()
                 } catch (e: Throwable) {
                     Toast.makeText(this, "Invalid URL: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -875,36 +878,37 @@ class MainActivity : Activity(), SessionController.Listener {
 
         extraKeysBar =
             ExtraKeysBar(
-                context = this,
-                initialStacked = store.isExtraKeysStacked(),
-                onSpecialKey = { key ->
-                    val ctrl = extraKeysBar.consumeCtrl()
-                    val alt = extraKeysBar.consumeAlt()
-                    val seq =
-                        KeyEncoder.encodeSpecial(
-                            key = key,
-                            applicationCursorKeys = controller.terminal.applicationCursorKeys,
-                            ctrl = ctrl,
-                            alt = alt,
-                        )
-                    terminalView.scrollToBottom()
-                    controller.sendShellInput(seq)
-                },
-                onRawSeq = { seq ->
-                    terminalView.scrollToBottom()
-                    controller.sendShellInput(seq)
-                },
-                onPaste = { pasteFromClipboard() },
-                onFontStep = { delta ->
-                    val next = (terminalView.getFontSizeSp() + delta).coerceIn(8f, 24f)
-                    terminalView.setFontSizeSp(next, notify = true)
-                },
-                onLayoutModeChanged = { stacked -> store.setExtraKeysStacked(stacked) },
-            ).apply {
-                if (Build.VERSION.SDK_INT >= 31) {
-                    scrollCaptureHint = View.SCROLL_CAPTURE_HINT_EXCLUDE_DESCENDANTS
+                    context = this,
+                    initialStacked = store.isExtraKeysStacked(),
+                    onSpecialKey = { key ->
+                        val ctrl = extraKeysBar.consumeCtrl()
+                        val alt = extraKeysBar.consumeAlt()
+                        val seq =
+                            KeyEncoder.encodeSpecial(
+                                key = key,
+                                applicationCursorKeys = controller.terminal.applicationCursorKeys,
+                                ctrl = ctrl,
+                                alt = alt,
+                            )
+                        terminalView.scrollToBottom()
+                        controller.sendShellInput(seq)
+                    },
+                    onRawSeq = { seq ->
+                        terminalView.scrollToBottom()
+                        controller.sendShellInput(seq)
+                    },
+                    onPaste = { pasteFromClipboard() },
+                    onFontStep = { delta ->
+                        val next = (terminalView.getFontSizeSp() + delta).coerceIn(8f, 24f)
+                        terminalView.setFontSizeSp(next, notify = true)
+                    },
+                    onLayoutModeChanged = { stacked -> store.setExtraKeysStacked(stacked) },
+                )
+                .apply {
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        scrollCaptureHint = View.SCROLL_CAPTURE_HINT_EXCLUDE_DESCENDANTS
+                    }
                 }
-            }
 
         container.addView(
             terminalView,
@@ -992,6 +996,14 @@ class MainActivity : Activity(), SessionController.Listener {
                         state.connStatusText
                     }
 
+                if (state.vpnConsentNeeded) {
+                    val prep = VpnService.prepare(this)
+                    if (prep != null) {
+                        @Suppress("DEPRECATION") startActivityForResult(prep, 1002)
+                    } else {
+                        controller.onVpnConsentGranted()
+                    }
+                }
                 if (lastPhase != SessionPhase.ACTIVE_SHELL) {
                     terminalView.post {
                         terminalView.recomputeDimsIfLaidOut()
@@ -1031,9 +1043,11 @@ class MainActivity : Activity(), SessionController.Listener {
         val enrollment =
             if (store.isEnrollOnKnockEnabled()) {
                 try {
-                    val id = hardwareIdentity ?: HardwareKeyAuth.ensureIdentity().also {
-                        hardwareIdentity = it
-                    }
+                    val id =
+                        hardwareIdentity
+                            ?: HardwareKeyAuth.ensureIdentity().also {
+                                hardwareIdentity = it
+                            }
                     id.toEnrollmentPayload(requesterName)
                 } catch (_: Throwable) {
                     null
@@ -1087,7 +1101,8 @@ class MainActivity : Activity(), SessionController.Listener {
 
         if (enrolled && missing.isNotEmpty()) {
             primaryActionBtn.text =
-                if (state.submitting) "Requesting escalation…" else getString(R.string.request_escalation_btn)
+                if (state.submitting) "Requesting escalation…"
+                else getString(R.string.request_escalation_btn)
             secondaryActionBtn.visibility = View.VISIBLE
             escalationBanner.visibility = View.VISIBLE
             escalationBanner.text =
@@ -1137,9 +1152,11 @@ class MainActivity : Activity(), SessionController.Listener {
 
         val enrollment =
             try {
-                val id = hardwareIdentity ?: HardwareKeyAuth.ensureIdentity().also {
-                    hardwareIdentity = it
-                }
+                val id =
+                    hardwareIdentity
+                        ?: HardwareKeyAuth.ensureIdentity().also {
+                            hardwareIdentity = it
+                        }
                 id.toEnrollmentPayload(requesterName)
             } catch (_: Throwable) {
                 null
@@ -1182,7 +1199,10 @@ class MainActivity : Activity(), SessionController.Listener {
                             runHardwareSignIn(filterToEnrolled)
                         }
 
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        override fun onAuthenticationError(
+                            errorCode: Int,
+                            errString: CharSequence,
+                        ) {
                             errorBanner.visibility = View.VISIBLE
                             errorBanner.text = "PIN verification cancelled: $errString"
                         }
@@ -1250,6 +1270,14 @@ class MainActivity : Activity(), SessionController.Listener {
             )
             .apply { isDaemon = true }
             .start()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1002 && resultCode == RESULT_OK) {
+            controller.onVpnConsentGranted()
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

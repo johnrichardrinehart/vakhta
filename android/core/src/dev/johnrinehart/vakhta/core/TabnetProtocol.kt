@@ -197,12 +197,71 @@ data class DeviceExchangeRequest(
     }
 }
 
+data class TabNebulaBundle(
+    val overlayIp: String,
+    val cidr: String,
+    val networkCidr: String,
+    val group: String,
+    val lighthouseOverlayIp: String,
+    val lighthouseEndpoint: String,
+    val controlPlaneUrl: String,
+    val caCrtPem: String,
+    val hostCrtPem: String,
+    val hostKeyPem: String,
+    val configYaml: String,
+    val expiresAtMs: Long,
+) {
+    companion object {
+        fun fromMap(map: Map<String, Any?>): TabNebulaBundle =
+            TabNebulaBundle(
+                overlayIp = map.str("overlay_ip").orEmpty(),
+                cidr = map.str("cidr").orEmpty(),
+                networkCidr = map.str("network_cidr") ?: "10.78.0.0/16",
+                group = map.str("group") ?: "android-client",
+                lighthouseOverlayIp = map.str("lighthouse_overlay_ip") ?: "10.78.0.1",
+                lighthouseEndpoint = map.str("lighthouse_endpoint").orEmpty(),
+                controlPlaneUrl = map.str("control_plane_url") ?: "https://10.78.0.1:8443",
+                caCrtPem = map.str("ca_crt_pem").orEmpty(),
+                hostCrtPem = map.str("host_crt_pem").orEmpty(),
+                hostKeyPem = map.str("host_key_pem").orEmpty(),
+                configYaml = map.str("config_yaml").orEmpty(),
+                expiresAtMs = map.long("expires_at_ms") ?: 0L,
+            )
+    }
+}
+
+data class TabClientCredentials(
+    val spiffeId: String,
+    val caCertPem: String?,
+    val clientCertPem: String?,
+    val clientKeyPem: String?,
+    val controlPlaneUrl: String?,
+    val nebula: TabNebulaBundle?,
+    val relayTicket: String?,
+) {
+    companion object {
+        fun fromMap(map: Map<String, Any?>): TabClientCredentials =
+            TabClientCredentials(
+                spiffeId = map.str("spiffe_id").orEmpty(),
+                caCertPem = map.str("ca_cert_pem"),
+                clientCertPem = map.str("client_cert_pem"),
+                clientKeyPem = map.str("client_key_pem"),
+                controlPlaneUrl = map.str("control_plane_url"),
+                nebula = map.obj("nebula")?.let { TabNebulaBundle.fromMap(it) },
+                relayTicket = map.str("relay_ticket"),
+            )
+
+        fun fromJson(raw: String): TabClientCredentials = fromMap(MiniJson.parseObject(raw))
+    }
+}
+
 data class DeviceExchangeResponse(
     val deviceId: String,
     val keyKind: String,
     val request: TabRequestView,
     val grantToken: String,
     val relayTicket: String?,
+    val credentials: TabClientCredentials? = null,
 ) {
     companion object {
         fun fromJson(raw: String): DeviceExchangeResponse {
@@ -213,12 +272,14 @@ data class DeviceExchangeResponse(
             val grantToken =
                 map.str("grant_token")
                     ?: throw MiniJson.ParseException("missing 'grant_token' in device exchange")
+            val creds = map.obj("credentials")?.let { TabClientCredentials.fromMap(it) }
             return DeviceExchangeResponse(
                 deviceId = map.str("device_id").orEmpty(),
                 keyKind = map.str("key_kind").orEmpty(),
                 request = TabRequestView.fromMap(reqMap),
                 grantToken = grantToken,
                 relayTicket = map.str("relay_ticket"),
+                credentials = creds,
             )
         }
     }
@@ -490,20 +551,11 @@ object TabnetUrls {
     fun knockEventsUrl(base: String, requestId: String, claimSecret: String): String =
         "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/events?claim_secret=${enc(claimSecret)}"
 
+    fun knockCredentialsUrl(base: String, requestId: String): String =
+        "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/credentials"
+
     fun knockDisconnectUrl(base: String, requestId: String, secret: String): String =
         "${normalizeBaseUrl(base)}/v1/tabnet/knock/${enc(requestId)}/disconnect?grant_token=${enc(secret)}"
-
-    fun shellWsUrl(
-        base: String,
-        requestId: String,
-        grantToken: String,
-        cols: Int,
-        rows: Int,
-    ): String =
-        "${toWebSocketBase(base)}/ws/tabnet/shell" +
-            "?request_id=${enc(requestId)}" +
-            "&grant_token=${enc(grantToken)}" +
-            "&cols=$cols&rows=$rows"
 
     fun udpRelayWsUrl(base: String, ticket: String): String =
         "${toWebSocketBase(base)}/ws/udp?ticket=${enc(ticket)}"

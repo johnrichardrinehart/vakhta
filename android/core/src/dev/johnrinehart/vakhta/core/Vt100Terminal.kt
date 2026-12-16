@@ -312,8 +312,7 @@ class Vt100Terminal(
         }
     }
 
-    fun scrollbackLineCount(): Int =
-        synchronized(lock) { if (inAltScreen) 0 else scrollback.size }
+    fun scrollbackLineCount(): Int = synchronized(lock) { if (inAltScreen) 0 else scrollback.size }
 
     fun snapshot(): RenderSnapshot =
         synchronized(lock) {

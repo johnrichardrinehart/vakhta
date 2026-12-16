@@ -17,12 +17,14 @@ data class BuildInfoSnapshot(
     val hardwareSummary: String? = null,
 ) {
     fun compactTooltipText(): String {
-        val rev = if (gitDirty && !gitShortRev.endsWith("-dirty")) "$gitShortRev-dirty" else gitShortRev
+        val rev =
+            if (gitDirty && !gitShortRev.endsWith("-dirty")) "$gitShortRev-dirty" else gitShortRev
         return "vakhta $versionName ($versionCode) · $rev · $commitTimestampUtc"
     }
 
     fun detailedTooltipText(localZone: ZoneId = ZoneId.systemDefault()): String {
-        val rev = if (gitDirty && !gitShortRev.endsWith("-dirty")) "$gitShortRev-dirty" else gitShortRev
+        val rev =
+            if (gitDirty && !gitShortRev.endsWith("-dirty")) "$gitShortRev-dirty" else gitShortRev
         val localTime = formatLocalTime(commitTimestampUtc, localZone)
         val lines = ArrayList<String>(7)
         lines.add("vakhta $versionName (build $versionCode)")

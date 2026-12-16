@@ -115,7 +115,8 @@
         };
       }
       // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-        inherit (androidBundle) vakhta-android vakhta-android-tests;
+        inherit (config.packages) vakhta-android;
+        inherit (androidBundle) vakhta-android-tests;
       };
 
       devShells.default = pkgs.mkShell {
