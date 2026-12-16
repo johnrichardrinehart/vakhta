@@ -13,10 +13,10 @@
     knock: null,
     knockSse: null,
     knockTimer: null,
-    shellWs: null,
-    shellPingTimer: null,
-    shellReconnectTimer: null,
-    shellReconnectFails: 0,
+    guestVm: null,
+    guestPty: null,
+    guestNet: null,
+    guestBootGen: 0,
     shellExplicitClose: false,
     vt: null,
     isComposing: false,
@@ -546,8 +546,8 @@
   }
 
   function sendShellInput(data) {
-    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
-    state.shellWs.send(JSON.stringify({ type: "input", data }));
+    if (!state.guestPty) return;
+    state.guestPty.write(data).catch(() => {});
   }
 
   function sendShellResize() {
@@ -555,113 +555,227 @@
     const { cols, rows } = estimateTerminalDims();
     const vt = ensureVt();
     if (vt) vt.resize(cols, rows);
-    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
-    state.shellWs.send(JSON.stringify({ type: "resize", cols, rows }));
+    if (!state.guestPty) return;
+    try {
+      state.guestPty.resize(cols, rows);
+    } catch (_) {}
   }
 
-  function closeShellWs(explicit) {
+  function closeGuestVm(explicit) {
     state.shellExplicitClose = Boolean(explicit);
-    if (state.shellPingTimer) {
-      clearInterval(state.shellPingTimer);
-      state.shellPingTimer = null;
-    }
-    if (state.shellReconnectTimer) {
-      clearTimeout(state.shellReconnectTimer);
-      state.shellReconnectTimer = null;
-    }
-    if (state.shellWs) {
+    state.guestBootGen += 1;
+    const pty = state.guestPty;
+    state.guestPty = null;
+    if (pty) {
       try {
-        state.shellWs.close(
-          explicit ? 1000 : 1001,
-          explicit ? "user disconnect" : "closing",
-        );
+        pty.kill("SIGTERM");
       } catch (_) {}
-      state.shellWs = null;
+    }
+    const vm = state.guestVm;
+    state.guestVm = null;
+    if (vm) {
+      Promise.resolve(vm.stop()).catch(() => {});
+    }
+    const net = state.guestNet;
+    state.guestNet = null;
+    if (net) {
+      try {
+        net.close();
+      } catch (_) {}
     }
   }
 
-  function connectTabShell(requestId, grantToken, graceSecs) {
+  function buildGuestEnvScript(creds, requestId) {
+    const serverUrl =
+      creds.control_plane_url ||
+      (creds.nebula && creds.nebula.control_plane_url) ||
+      "https://10.78.0.1:8443";
+    const lines = [
+      `export VAKHTA_SERVER_URL=${JSON.stringify(serverUrl)}`,
+      `export VAKHTA_TAB_GRANT_ID=${JSON.stringify(requestId)}`,
+      `export VAKHTA_AUTO_SESSION="1"`,
+    ];
+    if (creds.ca_cert_pem) {
+      lines.push(`export VAKHTA_TLS_CA="/run/vakhta/ca.pem"`);
+    }
+    if (creds.client_cert_pem && creds.client_key_pem) {
+      lines.push(`export VAKHTA_TLS_CERT="/run/vakhta/client.pem"`);
+      lines.push(`export VAKHTA_TLS_KEY="/run/vakhta/client.key"`);
+    } else if (creds.spiffe_id) {
+      lines.push(`export VAKHTA_SPIFFE_ID=${JSON.stringify(creds.spiffe_id)}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  async function bootInTabLinux(requestId, grantToken, fallbackRelayTicket) {
     if (!requestId || !grantToken) return;
-    closeShellWs(false);
+    closeGuestVm(false);
     state.shellExplicitClose = false;
+    const bootGen = state.guestBootGen;
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const { cols, rows } = estimateTerminalDims();
-    const url =
-      `${proto}//${location.host}/ws/tabnet/shell` +
-      `?request_id=${encodeURIComponent(requestId)}` +
-      `&grant_token=${encodeURIComponent(grantToken)}` +
-      `&cols=${cols}&rows=${rows}`;
-
-    setConnStatus(
-      "pending",
-      state.shellReconnectFails > 0 ? "Reconnecting…" : "Connecting…",
+    setConnStatus("pending", "Fetching credentials…");
+    appendTerminalAnsi(
+      "\x1b[2m[vakhta] Fetching ephemeral SPIFFE + Nebula VPN credentials…\x1b[0m\r\n",
     );
 
-    const ws = new WebSocket(url);
-    state.shellWs = ws;
-    let opened = false;
+    let creds;
+    try {
+      const resp = await fetch(
+        `/v1/tabnet/knock/${encodeURIComponent(requestId)}/credentials`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Tab-Grant-Token": grantToken,
+          },
+          body: JSON.stringify({ grant_token: grantToken }),
+        },
+      );
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      creds = data;
+    } catch (err) {
+      if (bootGen !== state.guestBootGen) return;
+      setConnStatus("err", "Auth failed");
+      appendTerminalAnsi(
+        `\x1b[31m[vakhta] Failed to fetch credentials: ${err.message || err}\x1b[0m\r\n`,
+      );
+      return;
+    }
 
-    ws.addEventListener("open", () => {
-      opened = true;
-      state.shellReconnectFails = 0;
+    if (bootGen !== state.guestBootGen) return;
+
+    const relayTicket = creds.relay_ticket || fallbackRelayTicket;
+    if (relayTicket) {
+      state.ticket = relayTicket;
+      state.ticketInfo = parseTicketPayload(relayTicket);
+    }
+
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = relayTicket
+      ? `${wsProto}//${location.host}/ws/udp?ticket=${encodeURIComponent(relayTicket)}`
+      : null;
+
+    setConnStatus("pending", "Booting Linux…");
+    appendTerminalAnsi(
+      "\x1b[2m[vakhta] Booting in-tab Linux (unkernel) + nebula.vakhta VPN…\x1b[0m\r\n",
+    );
+
+    try {
+      const [
+        { createKernel, openDistroDisk },
+        { createVakhtaRelayNetBackend },
+      ] = await Promise.all([
+        import("/tabnet/unkernel/web.mjs"),
+        import("/tabnet/relay-net.js"),
+      ]);
+      if (bootGen !== state.guestBootGen) return;
+
+      const net = wsUrl
+        ? createVakhtaRelayNetBackend({
+            wsUrl,
+            onStatus: (st) => {
+              if (bootGen !== state.guestBootGen) return;
+              if (st === "reconnecting") {
+                setConnStatus("pending", "Relay reconnecting…");
+              } else if (st === "open" && state.guestPty) {
+                setConnStatus("live");
+              }
+            },
+          })
+        : undefined;
+      state.guestNet = net || null;
+
+      const disk = await openDistroDisk("/tabnet/vakhta-guest.erofs", {
+        prefetch: false,
+        ignoreValidator: true,
+      });
+      if (bootGen !== state.guestBootGen) return;
+
+      const credFiles = {
+        "env.sh": buildGuestEnvScript(creds, requestId),
+      };
+      if (creds.ca_cert_pem) credFiles["ca.pem"] = creds.ca_cert_pem;
+      if (creds.client_cert_pem)
+        credFiles["client.pem"] = creds.client_cert_pem;
+      if (creds.client_key_pem) credFiles["client.key"] = creds.client_key_pem;
+      if (creds.nebula && creds.nebula.config_yaml) {
+        credFiles["nebula.yml"] = creds.nebula.config_yaml;
+      }
+
+      const vm = await createKernel({
+        memory: 1024,
+        net,
+        disks: [disk],
+        mounts: {
+          "/run/vakhta-creds": credFiles,
+        },
+      });
+      if (bootGen !== state.guestBootGen) {
+        await vm.stop().catch(() => {});
+        return;
+      }
+      state.guestVm = vm;
+
+      const mountRes = await vm.exec("sh", [
+        "-c",
+        "mkdir -p /opt/vakhta && mount -t erofs -o ro /dev/wda /opt/vakhta",
+      ]);
+      if (mountRes.exitCode !== 0) {
+        throw new Error(
+          `mount vakhta-guest.erofs failed (${mountRes.exitCode}): ${mountRes.stderr || mountRes.stdout}`,
+        );
+      }
+      if (bootGen !== state.guestBootGen) return;
+
+      const { cols, rows } = estimateTerminalDims();
+      const pty = await vm.spawn("/opt/vakhta/bin/vakhta-guest-boot", [], {
+        cols,
+        rows,
+        pty: true,
+      });
+      if (bootGen !== state.guestBootGen) {
+        try {
+          pty.kill("SIGTERM");
+        } catch (_) {}
+        return;
+      }
+      state.guestPty = pty;
       setConnStatus("live");
       sendShellResize();
       focusTerminal();
-      if (state.shellPingTimer) clearInterval(state.shellPingTimer);
-      state.shellPingTimer = setInterval(() => {
-        if (state.shellWs === ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ping" }));
-        }
-      }, 15000);
-    });
 
-    ws.addEventListener("message", (ev) => {
-      if (typeof ev.data === "string") {
-        appendTerminalAnsi(ev.data);
-      }
-    });
-
-    ws.addEventListener("close", () => {
-      if (state.shellWs !== ws) return;
-      state.shellWs = null;
-      if (state.shellPingTimer) {
-        clearInterval(state.shellPingTimer);
-        state.shellPingTimer = null;
-      }
-      if (state.shellExplicitClose || !state.knock || !state.knock.grantToken) {
-        setConnStatus("err", "Closed");
-        return;
-      }
-      if (state.knock.expiresAtMs && Date.now() >= state.knock.expiresAtMs) {
-        setConnStatus("err", "Expired");
-        return;
-      }
-      if (!opened) {
-        state.shellReconnectFails += 1;
-      }
-      if (state.shellReconnectFails >= 3) {
-        setConnStatus("err", "Session ended");
-        els.partialGrantBanner.hidden = false;
-        els.partialGrantBanner.textContent =
-          "⚠ Shell disconnected (grant revoked or reconnect grace expired). Click Disconnect to request a new shell.";
-        return;
-      }
-      setConnStatus("pending", `Reconnecting…`);
-      state.shellReconnectTimer = setTimeout(() => {
-        if (
-          state.knock &&
-          state.knock.grantToken &&
-          !state.shellExplicitClose
-        ) {
-          connectTabShell(
-            state.knock.requestId,
-            state.knock.grantToken,
-            graceSecs,
-          );
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      const reader = pty.output.getReader();
+      (async () => {
+        try {
+          while (bootGen === state.guestBootGen) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              appendTerminalAnsi(decoder.decode(value, { stream: true }));
+            }
+          }
+          const tail = decoder.decode();
+          if (tail) appendTerminalAnsi(tail);
+        } catch (_) {
+          // Stream closed on teardown.
+        } finally {
+          if (bootGen === state.guestBootGen && state.guestPty === pty) {
+            state.guestPty = null;
+            setConnStatus("err", "Shell exited");
+          }
         }
-      }, 2000);
-    });
+      })();
+    } catch (err) {
+      if (bootGen !== state.guestBootGen) return;
+      setConnStatus("err", "Boot failed");
+      appendTerminalAnsi(
+        `\x1b[31m[vakhta] In-tab Linux boot failed: ${err && err.message ? err.message : err}\x1b[0m\r\n`,
+      );
+    }
   }
 
   function sendKnockDisconnectBeacon() {
@@ -726,28 +840,22 @@
       if (!expiresAtMs && state.ticketInfo?.expires_at_ms) {
         expiresAtMs = state.ticketInfo.expires_at_ms;
       }
-      connectBlindRelay();
     }
 
-    state.shellReconnectFails = 0;
     state.ctrlArmed = false;
     state.altArmed = false;
     syncModifierUi();
     resetInputBuffer();
     renderPermissionsPopover();
     startTtlCountdown(expiresAtMs);
-    connectTabShell(
-      reqView.request_id,
-      grantToken,
-      reqView.reconnect_grace_secs || 30,
-    );
+    bootInTabLinux(reqView.request_id, grantToken, relayTicket);
     syncViewportHeight();
     focusTerminal();
   }
 
   function disconnectSession(reasonText) {
     closeKnockWaiting();
-    closeShellWs(true);
+    closeGuestVm(true);
     sendKnockDisconnectBeacon();
     if (state.relayHandle) {
       try {
@@ -769,7 +877,6 @@
     state.ticketInfo = null;
     state.knock = null;
     state.vt = null;
-    state.shellReconnectFails = 0;
     state.ctrlArmed = false;
     state.altArmed = false;
     syncModifierUi();
@@ -927,7 +1034,7 @@
 
   function handleTerminalKeydown(ev) {
     if (els.shellView.hidden) return;
-    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    if (!state.guestPty) return;
     if (ev.key === "Escape" && !els.permsPopover.hidden) {
       els.permsPopover.hidden = true;
       focusTerminal();
@@ -1030,7 +1137,7 @@
     els.terminalInput.addEventListener("beforeinput", (ev) => {
       if (els.shellView.hidden) return;
       if (Date.now() < state.suppressBeforeInputUntil) return;
-      if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+      if (!state.guestPty) return;
       if (
         ev.inputType === "deleteContentBackward" &&
         els.terminalInput.value === ""
@@ -1129,7 +1236,7 @@
 
   document.addEventListener("paste", (ev) => {
     if (els.shellView.hidden) return;
-    if (!state.shellWs || state.shellWs.readyState !== WebSocket.OPEN) return;
+    if (!state.guestPty) return;
     const text = (ev.clipboardData || window.clipboardData).getData("text");
     if (text) {
       ev.preventDefault();
@@ -1183,7 +1290,7 @@
 
   window.addEventListener("pagehide", () => {
     closeKnockWaiting();
-    closeShellWs(true);
+    closeGuestVm(true);
     sendKnockDisconnectBeacon();
     if (state.relayHandle) {
       try {

@@ -1,0 +1,255 @@
+# Shared aarch64-linux guest userland (static musl tools + glibc-shimmed omp),
+# unkernel WebAssembly bundle, and LZ4HC EROFS rootfs image used by both
+# vakhta.johnrinehart.dev (unkernel in-tab Linux) and the native Android app.
+{
+  inputs,
+  pkgs,
+  workspaceSrc,
+  vakhtaOmpExtension,
+  cargoLockFile,
+}:
+let
+  pkgsMusl = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+  aarch64Glibc = inputs.nixpkgs.legacyPackages.aarch64-linux;
+  ompAarch64 = inputs.llm-agents.packages.aarch64-linux.omp;
+
+  # Wrap host go with CGO_ENABLED=0 so aws-lc's CMake codegen succeeds when
+  # cross-compiling to aarch64-unknown-linux-musl.
+  goNoCgo = pkgs.writeShellScriptBin "go" ''
+    unset GOFLAGS CGO_CFLAGS CGO_LDFLAGS CGO_CPPFLAGS NIX_LDFLAGS NIX_CFLAGS_COMPILE
+    export CGO_ENABLED=0
+    export GOOS="${pkgs.stdenv.buildPlatform.go.GOOS}"
+    export GOARCH="${pkgs.stdenv.buildPlatform.go.GOARCH}"
+    export CC="${pkgs.stdenv.cc}/bin/cc"
+    export PATH="${pkgs.stdenv.cc}/bin:$PATH"
+    exec ${pkgs.go}/bin/go "$@"
+  '';
+
+  awsLcUnprefixed = pkgsMusl.aws-lc.override {
+    go = goNoCgo;
+    useSharedLibraries = false;
+    symbolPrefix = null;
+  };
+
+  awsLcStatic = pkgsMusl.aws-lc.override {
+    go = goNoCgo;
+    useSharedLibraries = false;
+    aws-lc = awsLcUnprefixed;
+  };
+
+  vakhta-cli-aarch64-static = pkgsMusl.rustPlatform.buildRustPackage {
+    pname = "vakhta-cli-aarch64-static";
+    version = "0.1.0";
+    src = workspaceSrc;
+    cargoLock.lockFile = cargoLockFile;
+    cargoBuildFlags = [
+      "-p"
+      "vakhta-cli"
+      "--bin"
+      "vakhta"
+    ];
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ awsLcStatic ];
+    AWS_LC_SYS_STATIC = "1";
+    CC_aarch64_unknown_linux_musl = "${pkgsMusl.stdenv.cc.targetPrefix}cc";
+    doCheck = false;
+    meta = {
+      description = "Static musl aarch64 vakhta CLI binary for in-tab unkernel and Android";
+      mainProgram = "vakhta";
+    };
+  };
+
+  # Minimal 8.8 MiB glibc + native-addon runtime shim required by omp and
+  # pi_natives.linux-arm64.node without dragging desktop/audio closures.
+  ompGlibcShim = pkgs.runCommand "vakhta-omp-glibc-shim-aarch64" { } ''
+    mkdir -p "$out/bin" "$out/lib" "$out/extension"
+
+    cp -L "${ompAarch64}/lib/omp/omp" "$out/bin/omp"
+    chmod 0755 "$out/bin/omp"
+    if [ -f "${ompAarch64}/lib/omp/pi_natives.linux-arm64.node" ]; then
+      # Place pi_natives next to ld-linux-aarch64.so.1 (/proc/self/exe when
+      # launched via the glibc loader) so omp finds it without duplicating the addon.
+      cp -L "${ompAarch64}/lib/omp/pi_natives.linux-arm64.node" "$out/lib/pi_natives.linux-arm64.node"
+      chmod 0755 "$out/lib/pi_natives.linux-arm64.node"
+    fi
+
+    for f in \
+      "${aarch64Glibc.glibc}/lib/ld-linux-aarch64.so.1" \
+      "${aarch64Glibc.glibc}/lib/libc.so.6" \
+      "${aarch64Glibc.glibc}/lib/libm.so.6" \
+      "${aarch64Glibc.glibc}/lib/libpthread.so.0" \
+      "${aarch64Glibc.glibc}/lib/libdl.so.2" \
+      "${aarch64Glibc.glibc}/lib/librt.so.1" \
+      "${aarch64Glibc.glibc}/lib/libresolv.so.2" \
+      "${aarch64Glibc.zstd.out}/lib/libzstd.so.1" \
+      "${aarch64Glibc.oniguruma.lib}/lib/libonig.so.5" \
+      "${aarch64Glibc.stdenv.cc.cc.lib}/lib/libgcc_s.so.1" \
+      "${aarch64Glibc.stdenv.cc.cc.lib}/lib/libstdc++.so.6" \
+      "${aarch64Glibc.zlib}/lib/libz.so.1"
+    do
+      if [ -e "$f" ]; then
+        cp -L "$f" "$out/lib/$(basename "$f")"
+        chmod 0755 "$out/lib/$(basename "$f")"
+      fi
+    done
+
+    cp -rL "${vakhtaOmpExtension}/lib/node_modules/vakhta-omp-extension/." "$out/extension/"
+  '';
+
+  guestBootScript = pkgs.writeScript "vakhta-guest-boot" ''
+    #!/bin/sh
+    set -eu
+
+    export PATH="/opt/vakhta/bin:/bin:/sbin:/usr/bin:/usr/sbin"
+    export HOME="/root"
+    export TERM="xterm-256color"
+    export TERMINFO="/opt/vakhta/share/terminfo"
+    export SSL_CERT_FILE="/opt/vakhta/etc/ssl/certs/ca-certificates.crt"
+    export CURL_CA_BUNDLE="/opt/vakhta/etc/ssl/certs/ca-certificates.crt"
+    export VAKHTA_AUTO_SESSION="1"
+    export NOSYSBASHRC="1"
+
+    mkdir -p /root/.omp/agent /run/vakhta /var/run/nebula /tmp
+    chmod 0700 /run/vakhta
+
+    if [ -d /run/vakhta-creds ]; then
+      for f in ca.pem client.pem client.key nebula.yml env.sh; do
+        if [ -r "/run/vakhta-creds/$f" ]; then
+          cp "/run/vakhta-creds/$f" "/run/vakhta/$f"
+          chmod 0600 "/run/vakhta/$f"
+        fi
+      done
+    fi
+
+    if [ ! -f /root/.omp/agent/config.yml ]; then
+      cat > /root/.omp/agent/config.yml <<'EOF'
+    setupVersion: 99
+    startup:
+      setupWizard: false
+      checkUpdate: false
+      changelogMode: never
+    enabledModels:
+      - "vakhta/*"
+    EOF
+    fi
+
+    if [ -r /run/vakhta/env.sh ]; then
+      # shellcheck disable=SC1091
+      . /run/vakhta/env.sh
+    fi
+
+    if [ -r /run/vakhta/nebula.yml ]; then
+      if ! pidof nebula >/dev/null 2>&1; then
+        /opt/vakhta/bin/nebula -config /run/vakhta/nebula.yml >/run/vakhta/nebula.log 2>&1 &
+      fi
+      waited=0
+      while ! /opt/vakhta/bin/ip -4 addr show dev nebula.vakhta 2>/dev/null | grep -q "inet "; do
+        waited=$((waited + 1))
+        if [ "$waited" -ge 50 ]; then
+          printf '\033[33m[vakhta] warning: nebula.vakhta did not come up in 5s (see /run/vakhta/nebula.log)\033[0m\n'
+          break
+        fi
+        sleep 0.1
+      done
+    fi
+
+    neb_ip="$(/opt/vakhta/bin/ip -4 -o addr show dev nebula.vakhta 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
+    printf '\033[1;32mvakhta\033[0m in-tab Linux (\033[36m%s\033[0m) · VPN: \033[35m%s\033[0m\n' \
+      "$(uname -r) $(uname -m)" \
+      "''${neb_ip:-disconnected}"
+    printf '\033[2mTry: ip -br addr | ip route | omp | vakhta sessions | vakhta runners\033[0m\n\n'
+
+    export PS1='vakhta[unkernel]$ '
+    exec /opt/vakhta/bin/bash --norc
+  '';
+
+  ompGuestShimScript = pkgs.writeScript "omp-guest-shim" ''
+    #!/bin/sh
+    set -eu
+    ROOT="''${VAKHTA_OMP_ROOT:-/opt/vakhta/opt/vakhta-omp}"
+    export PI_SKIP_VERSION_CHECK=1
+    export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec "$ROOT/lib/ld-linux-aarch64.so.1" \
+      --library-path "$ROOT/lib" \
+      "$ROOT/bin/omp" \
+      --allow-home \
+      --extension "$ROOT/extension" \
+      "$@"
+  '';
+
+  # Unified aarch64 userland directory tree: static musl tools + glibc-shimmed omp.
+  vakhta-guest-userland = pkgs.runCommand "vakhta-guest-userland-aarch64" { } ''
+    mkdir -p \
+      "$out/bin" \
+      "$out/opt/vakhta-omp" \
+      "$out/share/terminfo/x" \
+      "$out/etc/ssl/certs"
+
+    # Static musl aarch64 binaries
+    cp -L "${pkgsMusl.bashInteractive}/bin/bash" "$out/bin/bash"
+    cp -L "${pkgsMusl.busybox}/bin/busybox" "$out/bin/busybox"
+    cp -L "${pkgsMusl.iproute2}/bin/ip" "$out/bin/ip"
+    cp -L "${pkgsMusl.jq}/bin/jq" "$out/bin/jq"
+    cp -L "${pkgsMusl.nebula}/bin/nebula" "$out/bin/nebula"
+    cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
+    cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
+    cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
+    chmod 0755 \
+      "$out/bin/bash" \
+      "$out/bin/busybox" \
+      "$out/bin/ip" \
+      "$out/bin/jq" \
+      "$out/bin/nebula" \
+      "$out/bin/vakhta" \
+      "$out/bin/clear" \
+      "$out/bin/tput"
+
+    for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip; do
+      if [ ! -e "$out/bin/$applet" ]; then
+        ln -s busybox "$out/bin/$applet"
+      fi
+    done
+
+    # Glibc-shimmed omp + vakhta-omp-extension
+    cp -rL "${ompGlibcShim}/." "$out/opt/vakhta-omp/"
+    cp "${ompGuestShimScript}" "$out/bin/omp"
+    cp "${guestBootScript}" "$out/bin/vakhta-guest-boot"
+    chmod 0755 "$out/bin/omp" "$out/bin/vakhta-guest-boot"
+
+    # Terminfo + TLS trust store
+    if [ -f "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" ]; then
+      cp -L "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" "$out/share/terminfo/x/xterm-256color"
+    fi
+    cp -L "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$out/etc/ssl/certs/ca-certificates.crt"
+  '';
+
+  # LZ4HC-compressed read-only EROFS image served via HTTP Range requests to unkernel.
+  vakhta-guest-erofs =
+    pkgs.runCommand "vakhta-guest-erofs"
+      {
+        nativeBuildInputs = [ pkgs.erofs-utils ];
+      }
+      ''
+        mkdir -p "$out"
+        mkfs.erofs -zlz4hc -L vakhta "$out/vakhta-guest.erofs" "${vakhta-guest-userland}"
+      '';
+
+  unkernelTarball = pkgs.fetchurl {
+    url = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/unkernel.tgz";
+    hash = "sha256-gXGIllenSpUdgk8byauLA0ez8SSqMTo89Pas1k7HWnQ=";
+  };
+
+  unkernel-web = pkgs.runCommand "unkernel-web-0.3.0" { } ''
+    mkdir -p "$out"
+    tar -xzf "${unkernelTarball}" --strip-components=2 -C "$out" package/dist/web.mjs package/dist/_chunks package/dist/unkernel.wasm
+  '';
+in
+{
+  inherit
+    vakhta-cli-aarch64-static
+    ompGlibcShim
+    vakhta-guest-userland
+    vakhta-guest-erofs
+    unkernel-web
+    ;
+}

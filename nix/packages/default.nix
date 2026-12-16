@@ -34,6 +34,16 @@
         fileset = ../../terraform-provider-vakhta;
       };
 
+      guestUserland =
+        if system == "x86_64-linux" then
+          import ./guest-userland.nix {
+            inherit inputs pkgs workspaceSrc;
+            vakhtaOmpExtension = config.packages.vakhta-omp-extension;
+            cargoLockFile = ../../Cargo.lock;
+          }
+        else
+          { };
+
       androidBundle =
         if system == "x86_64-linux" then
           let
@@ -41,7 +51,7 @@
           in
           import ./android.nix {
             pkgs = android.androidPkgs;
-            inherit android;
+            inherit android guestUserland;
             inherit (inputs) self;
           }
         else
@@ -162,7 +172,12 @@
             else
               cp "$goroot/misc/wasm/wasm_exec.js" "$out/wasm_exec.js"
             fi
-            cp web/index.html web/app.js web/vt100.js web/styles.css "$out/"
+            cp web/index.html web/app.js web/relay-net.js web/vt100.js web/styles.css "$out/"
+            ${pkgs.lib.optionalString (system == "x86_64-linux") ''
+              mkdir -p "$out/unkernel"
+              cp -rL "${guestUserland.unkernel-web}/." "$out/unkernel/"
+              ln -s "${guestUserland.vakhta-guest-erofs}/vakhta-guest.erofs" "$out/vakhta-guest.erofs"
+            ''}
             runHook postInstall
           '';
           meta = {
@@ -241,6 +256,13 @@
           vakhta-android
           vakhta-android-sign
           vakhta-android-install
+          ;
+        inherit (guestUserland)
+          vakhta-cli-aarch64-static
+          ompGlibcShim
+          vakhta-guest-userland
+          vakhta-guest-erofs
+          unkernel-web
           ;
 
         vakhta-vm = import ../vm {
