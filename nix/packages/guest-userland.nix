@@ -277,7 +277,7 @@ let
     chmod 0700 /run/vakhta
 
     if [ -d /run/vakhta-creds ]; then
-      for f in ca.pem client.pem client.key nebula.yml env.sh; do
+      for f in ca.pem client.pem client.key nebula.yml env.sh motd.txt; do
         if [ -r "/run/vakhta-creds/$f" ]; then
           cp "/run/vakhta-creds/$f" "/run/vakhta/$f"
           chmod 0600 "/run/vakhta/$f"
@@ -301,6 +301,7 @@ let
       # shellcheck disable=SC1091
       . /run/vakhta/env.sh
     fi
+    export VAKHTA_SERVER_URL="''${VAKHTA_SERVER_URL:-https://10.78.0.1:8443}"
 
     if [ -r /run/vakhta/nebula.yml ]; then
       if ! pidof nebula >/dev/null 2>&1; then
@@ -318,10 +319,21 @@ let
     fi
 
     neb_ip="$(/opt/vakhta/bin/ip -4 -o addr show dev nebula.vakhta 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
-    printf '\033[1;32mvakhta\033[0m in-tab Linux (\033[36m%s\033[0m) · VPN: \033[35m%s\033[0m\n' \
-      "$(uname -r) $(uname -m)" \
-      "''${neb_ip:-disconnected}"
-    printf '\033[2mTry: ip -br addr | ip route | omp | vakhta sessions | vakhta runners\033[0m\n\n'
+    printf '\033[1;32mvakhta\033[0m in-tab Linux (\033[36m%s\033[0m)\n' "$(uname -r) $(uname -m)"
+    if [ -n "$neb_ip" ]; then
+      printf '  VPN:           \033[32m%s (nebula.vakhta)\033[0m\n' "$neb_ip"
+    else
+      printf '  VPN:           \033[33mdisconnected (offline — click Connect to join nebula.vakhta)\033[0m\n'
+    fi
+    if [ -n "''${VAKHTA_TLS_CERT:-}" ] || [ -n "''${VAKHTA_SPIFFE_ID:-}" ]; then
+      printf '  Control plane: \033[32m%s (SPIFFE mTLS ready)\033[0m\n' "$VAKHTA_SERVER_URL"
+    else
+      printf '  Control plane: \033[33mnot connected (vakhta and omp remote commands will fail until connected)\033[0m\n'
+    fi
+    if [ -r /run/vakhta/motd.txt ]; then
+      printf '  Notice:        \033[33m%s\033[0m\n' "$(cat /run/vakhta/motd.txt)"
+    fi
+    printf '\033[2mTry: ip -br addr | ip route | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
 
     export PS1='vakhta[unkernel]$ '
     exec /opt/vakhta/bin/bash --norc

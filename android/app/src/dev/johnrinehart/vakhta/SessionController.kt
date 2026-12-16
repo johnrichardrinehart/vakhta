@@ -57,6 +57,7 @@ data class SessionUiState(
     val connState: ShellConnState = ShellConnState.CONNECTING,
     val connStatusText: String = "",
     val vpnConsentNeeded: Boolean = false,
+    val isAuthenticated: Boolean = false,
 )
 
 /**
@@ -456,6 +457,7 @@ class SessionController(private val appContext: Context) {
                 partialGrantWarning = effectiveWarning,
                 connState = ShellConnState.CONNECTING,
                 connStatusText = "Starting local Linux…",
+                isAuthenticated = true,
             )
         }
         lastNotifSec = -1L
@@ -508,93 +510,145 @@ class SessionController(private val appContext: Context) {
     ) {
         closeLocalPty()
         val attemptGen = ++shellAttemptGen
-        val cols = lastCols
-        val rows = lastRows
 
         terminal.write(
             "\u001b[2m[vakhta] Preparing local ARM64 Linux shell & Nebula VPN…\u001b[0m\r\n"
         )
 
         io.execute {
+            val fetchedCreds: TabClientCredentials?
+            var failureNote: String? = null
             try {
-                val creds =
+                fetchedCreds =
                     inlineCreds ?: TabnetClient.fetchCredentials(serverUrl, requestId, grantToken)
-                if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
-                    return@execute
-                }
-
-                mainHandler.post { launchVpnService(creds, fallbackRelayTicket) }
-
-                val prepared = LocalShellEnv.prepare(appContext, requestId, creds)
-                val spawned =
-                    NativePty.spawn(
-                        exePath = prepared.bashExe,
-                        argv = prepared.argv,
-                        envp = prepared.envp,
-                        cwd = prepared.homeDir,
-                        cols = cols,
-                        rows = rows,
+            } catch (e: Throwable) {
+                failureNote =
+                    "Credential fetch failed (${e.message ?: e.javaClass.simpleName}); running offline."
+                mainHandler.post {
+                    if (attemptGen != shellAttemptGen) return@post
+                    spawnLocalShellAsync(
+                        requestId = null,
+                        creds = null,
+                        connectivityNote = failureNote,
+                        connectedStatusText = "local (offline)",
+                        connectedConnState = ShellConnState.CLOSED,
                     )
-                        ?: throw IllegalStateException(
-                            "NativePty.spawn failed for ${prepared.bashExe}"
-                        )
-                val masterFd = spawned[0]
-                val pid = spawned[1]
-
-                if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
-                    NativePty.killChild(pid, 15)
-                    NativePty.closeFd(masterFd)
-                    return@execute
                 }
+                return@execute
+            }
+            if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
+                return@execute
+            }
 
-                localPtyMasterFd = masterFd
-                localPtyPid = pid
-                updateState { copy(connState = ShellConnState.LIVE, connStatusText = "local") }
+            mainHandler.post { launchVpnService(fetchedCreds, fallbackRelayTicket) }
+            spawnLocalShellOnCurrentThread(
+                attemptGen = attemptGen,
+                requestId = requestId,
+                creds = fetchedCreds,
+                connectivityNote = failureNote,
+                connectedStatusText = fetchedCreds.nebula?.cidr ?: "local",
+                connectedConnState = ShellConnState.LIVE,
+            )
+        }
+    }
 
-                val reader =
-                    Thread(
-                        {
-                            val buf = ByteArray(4096)
-                            try {
-                                while (
-                                    attemptGen == shellAttemptGen && localPtyMasterFd == masterFd
-                                ) {
-                                    val n = NativePty.readFd(masterFd, buf, 0, buf.size)
-                                    if (n <= 0) break
-                                    terminal.write(String(buf, 0, n, StandardCharsets.UTF_8))
-                                }
-                            } catch (_: Throwable) {} finally {
-                                mainHandler.post {
-                                    if (
-                                        attemptGen == shellAttemptGen &&
-                                            localPtyMasterFd == masterFd
-                                    ) {
-                                        closeLocalPty()
-                                        updateState {
-                                            copy(
-                                                connState = ShellConnState.CLOSED,
-                                                connStatusText = "exited",
-                                            )
-                                        }
+    private fun spawnLocalShellAsync(
+        requestId: String?,
+        creds: TabClientCredentials?,
+        connectivityNote: String?,
+        connectedStatusText: String,
+        connectedConnState: ShellConnState,
+    ) {
+        closeLocalPty()
+        val attemptGen = ++shellAttemptGen
+        io.execute {
+            spawnLocalShellOnCurrentThread(
+                attemptGen = attemptGen,
+                requestId = requestId,
+                creds = creds,
+                connectivityNote = connectivityNote,
+                connectedStatusText = connectedStatusText,
+                connectedConnState = connectedConnState,
+            )
+        }
+    }
+
+    private fun spawnLocalShellOnCurrentThread(
+        attemptGen: Long,
+        requestId: String?,
+        creds: TabClientCredentials?,
+        connectivityNote: String?,
+        connectedStatusText: String,
+        connectedConnState: ShellConnState,
+    ) {
+        val cols = lastCols
+        val rows = lastRows
+        try {
+            val prepared = LocalShellEnv.prepare(appContext, requestId, creds, connectivityNote)
+            val spawned =
+                NativePty.spawn(
+                    exePath = prepared.bashExe,
+                    argv = prepared.argv,
+                    envp = prepared.envp,
+                    cwd = prepared.homeDir,
+                    cols = cols,
+                    rows = rows,
+                ) ?: throw IllegalStateException("NativePty.spawn failed for ${prepared.bashExe}")
+            val masterFd = spawned[0]
+            val pid = spawned[1]
+
+            if (attemptGen != shellAttemptGen) {
+                NativePty.killChild(pid, 15)
+                NativePty.closeFd(masterFd)
+                return
+            }
+
+            localPtyMasterFd = masterFd
+            localPtyPid = pid
+            updateState {
+                copy(
+                    connState = connectedConnState,
+                    connStatusText = connectedStatusText,
+                    isAuthenticated = creds != null,
+                )
+            }
+
+            val reader =
+                Thread(
+                    {
+                        val buf = ByteArray(4096)
+                        try {
+                            while (attemptGen == shellAttemptGen && localPtyMasterFd == masterFd) {
+                                val n = NativePty.readFd(masterFd, buf, 0, buf.size)
+                                if (n <= 0) break
+                                terminal.write(String(buf, 0, n, StandardCharsets.UTF_8))
+                            }
+                        } catch (_: Throwable) {} finally {
+                            mainHandler.post {
+                                if (attemptGen == shellAttemptGen && localPtyMasterFd == masterFd) {
+                                    closeLocalPty()
+                                    updateState {
+                                        copy(
+                                            connState = ShellConnState.CLOSED,
+                                            connStatusText = "exited",
+                                        )
                                     }
                                 }
                             }
-                        },
-                        "vakhta-local-pty-reader",
-                    )
-                reader.isDaemon = true
-                localPtyReaderThread = reader
-                reader.start()
-            } catch (e: Throwable) {
-                mainHandler.post {
-                    if (attemptGen != shellAttemptGen) return@post
-                    terminal.write(
-                        "\u001b[31m[vakhta] Local shell start failed: ${e.message ?: e.javaClass.simpleName}\u001b[0m\r\n"
-                    )
-                    updateState {
-                        copy(connState = ShellConnState.CLOSED, connStatusText = "failed")
-                    }
-                }
+                        }
+                    },
+                    "vakhta-local-pty-reader",
+                )
+            reader.isDaemon = true
+            localPtyReaderThread = reader
+            reader.start()
+        } catch (e: Throwable) {
+            mainHandler.post {
+                if (attemptGen != shellAttemptGen) return@post
+                terminal.write(
+                    "\u001b[31m[vakhta] Local shell start failed: ${e.message ?: e.javaClass.simpleName}\u001b[0m\r\n"
+                )
+                updateState { copy(connState = ShellConnState.CLOSED, connStatusText = "failed") }
             }
         }
     }
@@ -664,6 +718,7 @@ class SessionController(private val appContext: Context) {
                 connState = ShellConnState.CLOSED,
                 connStatusText = "",
                 vpnConsentNeeded = false,
+                isAuthenticated = false,
             )
         }
     }

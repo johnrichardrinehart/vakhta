@@ -618,7 +618,8 @@
       "\x1b[2m[vakhta] Fetching ephemeral SPIFFE + Nebula VPN credentials…\x1b[0m\r\n",
     );
 
-    let creds;
+    let creds = null;
+    let credsFailureNote = null;
     try {
       const resp = await fetch(
         `/v1/tabnet/knock/${encodeURIComponent(requestId)}/credentials`,
@@ -638,29 +639,26 @@
       creds = data;
     } catch (err) {
       if (bootGen !== state.guestBootGen) return;
-      setConnStatus("err", "Auth failed");
-      appendTerminalAnsi(
-        `\x1b[31m[vakhta] Failed to fetch credentials: ${err.message || err}\x1b[0m\r\n`,
-      );
-      return;
+      credsFailureNote = `Credential fetch failed (${err.message || err}); running local shell offline.`;
     }
 
     if (bootGen !== state.guestBootGen) return;
 
-    const relayTicket = creds.relay_ticket || fallbackRelayTicket;
+    const relayTicket = (creds && creds.relay_ticket) || fallbackRelayTicket;
     if (relayTicket) {
       state.ticket = relayTicket;
       state.ticketInfo = parseTicketPayload(relayTicket);
     }
 
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = relayTicket
-      ? `${wsProto}//${location.host}/ws/udp?ticket=${encodeURIComponent(relayTicket)}`
-      : null;
+    const wsUrl =
+      creds && relayTicket
+        ? `${wsProto}//${location.host}/ws/udp?ticket=${encodeURIComponent(relayTicket)}`
+        : null;
 
     setConnStatus("pending", "Booting Linux…");
     appendTerminalAnsi(
-      "\x1b[2m[vakhta] Booting in-tab Linux (unkernel) + nebula.vakhta VPN…\x1b[0m\r\n",
+      "\x1b[2m[vakhta] Booting in-tab Linux (unkernel)…\x1b[0m\r\n",
     );
 
     try {
@@ -694,15 +692,20 @@
       });
       if (bootGen !== state.guestBootGen) return;
 
-      const credFiles = {
-        "env.sh": buildGuestEnvScript(creds, requestId),
-      };
-      if (creds.ca_cert_pem) credFiles["ca.pem"] = creds.ca_cert_pem;
-      if (creds.client_cert_pem)
-        credFiles["client.pem"] = creds.client_cert_pem;
-      if (creds.client_key_pem) credFiles["client.key"] = creds.client_key_pem;
-      if (creds.nebula && creds.nebula.config_yaml) {
-        credFiles["nebula.yml"] = creds.nebula.config_yaml;
+      const credFiles = {};
+      if (creds) {
+        credFiles["env.sh"] = buildGuestEnvScript(creds, requestId);
+        if (creds.ca_cert_pem) credFiles["ca.pem"] = creds.ca_cert_pem;
+        if (creds.client_cert_pem)
+          credFiles["client.pem"] = creds.client_cert_pem;
+        if (creds.client_key_pem)
+          credFiles["client.key"] = creds.client_key_pem;
+        if (creds.nebula && creds.nebula.config_yaml) {
+          credFiles["nebula.yml"] = creds.nebula.config_yaml;
+        }
+      }
+      if (credsFailureNote) {
+        credFiles["motd.txt"] = credsFailureNote;
       }
 
       const vm = await createKernel({
@@ -743,7 +746,11 @@
         return;
       }
       state.guestPty = pty;
-      setConnStatus("live");
+      if (creds) {
+        setConnStatus("live");
+      } else {
+        setConnStatus("err", "Local (offline)");
+      }
       sendShellResize();
       focusTerminal();
 

@@ -94,8 +94,9 @@ object LocalShellEnv {
 
     fun prepare(
         context: Context,
-        requestId: String,
-        creds: TabClientCredentials,
+        requestId: String? = null,
+        creds: TabClientCredentials? = null,
+        connectivityNote: String? = null,
     ): PreparedShell {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val rootDir = File(context.filesDir, "vakhta-linux")
@@ -196,13 +197,38 @@ object LocalShellEnv {
         val caFile = File(pkiDir, "ca.pem")
         val certFile = File(pkiDir, "client.pem")
         val keyFile = File(pkiDir, "client.key")
-        creds.caCertPem?.let { writeSecret(caFile, it) }
-        creds.clientCertPem?.let { writeSecret(certFile, it) }
-        creds.clientKeyPem?.let { writeSecret(keyFile, it) }
+        if (creds == null) {
+            wipeSecrets(context)
+        } else {
+            creds.caCertPem?.let { writeSecret(caFile, it) }
+            creds.clientCertPem?.let { writeSecret(certFile, it) }
+            creds.clientKeyPem?.let { writeSecret(keyFile, it) }
+        }
 
         val serverUrl =
-            creds.controlPlaneUrl ?: creds.nebula?.controlPlaneUrl ?: "https://10.78.0.1:8443"
-        val vpnCidr = creds.nebula?.cidr ?: "disconnected"
+            creds?.controlPlaneUrl ?: creds?.nebula?.controlPlaneUrl ?: "https://10.78.0.1:8443"
+        val vpnCidr = creds?.nebula?.cidr?.takeIf { it.isNotBlank() }
+        val authenticated =
+            creds != null && (!creds.clientCertPem.isNullOrBlank() || creds.spiffeId.isNotBlank())
+        val vpnStatusLine =
+            if (vpnCidr != null) {
+                "\\033[32m$vpnCidr (nebula.vakhta)\\033[0m"
+            } else {
+                "\\033[33mdisconnected (offline — tap Connect to join nebula.vakhta)\\033[0m"
+            }
+        val cpStatusLine =
+            if (authenticated) {
+                "\\033[32m$serverUrl (SPIFFE mTLS ready)\\033[0m"
+            } else {
+                "\\033[33mnot connected (vakhta and omp remote commands will fail until connected)\\033[0m"
+            }
+        val noteLine =
+            connectivityNote
+                ?.takeIf { it.isNotBlank() }
+                ?.let { note ->
+                    val escaped = note.replace("'", "'\\''")
+                    "printf '\\033[33m  Notice:        %s\\033[0m\\n' '$escaped'\n"
+                } ?: ""
 
         val rcFile = File(rootDir, "run/bashrc")
         val ompFnBlock =
@@ -227,8 +253,15 @@ object LocalShellEnv {
         val rcBody =
             ompFnBlock +
                 """
-                printf '\033[1;32mvakhta\033[0m local Android Linux (\033[36m%s\033[0m) · VPN: \033[35m%s\033[0m\n' "$(uname -r) $(uname -m)" "$vpnCidr"
-                printf '\033[2mTry: ip -br addr | ip route | omp | vakhta sessions | vakhta runners\033[0m\n\n'
+                printf '\033[1;32mvakhta\033[0m local Android Linux (\033[36m%s\033[0m)\n' "$(uname -r) $(uname -m)"
+                printf '  VPN:           %b\n' '$vpnStatusLine'
+                printf '  Control plane: %b\n' '$cpStatusLine'
+                """
+                    .trimIndent() +
+                "\n" +
+                noteLine +
+                """
+                printf '\033[2mTry: ip -br addr | ip route | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
                 export PS1='vakhta[android]$ '
                 """
                     .trimIndent() +
@@ -244,14 +277,14 @@ object LocalShellEnv {
         envList.add("SSL_CERT_FILE=${caBundleFile.absolutePath}")
         envList.add("CURL_CA_BUNDLE=${caBundleFile.absolutePath}")
         envList.add("VAKHTA_SERVER_URL=$serverUrl")
-        envList.add("VAKHTA_TAB_GRANT_ID=$requestId")
+        if (!requestId.isNullOrBlank()) envList.add("VAKHTA_TAB_GRANT_ID=$requestId")
         envList.add("VAKHTA_AUTO_SESSION=1")
         envList.add("NOSYSBASHRC=1")
-        if (creds.caCertPem != null) envList.add("VAKHTA_TLS_CA=${caFile.absolutePath}")
-        if (creds.clientCertPem != null && creds.clientKeyPem != null) {
+        if (creds?.caCertPem != null) envList.add("VAKHTA_TLS_CA=${caFile.absolutePath}")
+        if (creds?.clientCertPem != null && creds.clientKeyPem != null) {
             envList.add("VAKHTA_TLS_CERT=${certFile.absolutePath}")
             envList.add("VAKHTA_TLS_KEY=${keyFile.absolutePath}")
-        } else if (creds.spiffeId.isNotBlank()) {
+        } else if (creds != null && creds.spiffeId.isNotBlank()) {
             envList.add("VAKHTA_SPIFFE_ID=${creds.spiffeId}")
         }
 
