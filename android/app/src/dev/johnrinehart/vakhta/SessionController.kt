@@ -15,6 +15,9 @@ import dev.johnrinehart.vakhta.core.TabnetUrls
 import dev.johnrinehart.vakhta.core.TimeFormatting
 import dev.johnrinehart.vakhta.core.Vt100Terminal
 import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
@@ -44,12 +47,10 @@ data class SessionUiState(
     // Waiting state
     val requestId: String = "",
     val sasCode: String = "",
-    val waitingExpiresAtMs: Long = 0L,
     val waitingCountdownText: String = "",
     val enrollDeviceRequested: Boolean = false,
     val escalationRequested: Boolean = false,
     // Active shell state
-    val grantExpiresAtMs: Long = 0L,
     val ttlText: String = "",
     val grantedPermissions: List<String> = emptyList(),
     val grantedSessionIds: List<String>? = null,
@@ -57,15 +58,18 @@ data class SessionUiState(
     val connState: ShellConnState = ShellConnState.CONNECTING,
     val connStatusText: String = "",
     val vpnConsentNeeded: Boolean = false,
-    val isAuthenticated: Boolean = false,
     val appExitRequested: Boolean = false,
 )
 
 /**
- * Application-scoped controller owning the live knock SSE stream, blind UDP relay WebSocket,
- * interactive shell WebSocket, reconnect loop, TTL countdown, and VT100 screen buffer.
+ * Application-scoped controller owning the live knock SSE stream, hardware-key sign-in flow, local
+ * ARM64 PTY shell lifecycle, Nebula VPN launch coordination, TTL countdown, and VT100 screen
+ * buffer.
  */
-class SessionController(private val appContext: Context) {
+class SessionController(
+    private val appContext: Context,
+    private val profileStore: ProfileStore = ProfileStore(appContext),
+) {
     interface Listener {
         fun onStateChanged(state: SessionUiState)
     }
@@ -76,7 +80,6 @@ class SessionController(private val appContext: Context) {
         Thread(r, "vakhta-pty-writer").apply { isDaemon = true }
     }
     private val listeners = CopyOnWriteArraySet<Listener>()
-    private val profileStore = ProfileStore(appContext)
 
     val terminal =
         Vt100Terminal(
@@ -93,7 +96,6 @@ class SessionController(private val appContext: Context) {
     private var activeRequestId: String? = null
     private var activeClaimSecret: String? = null
     private var activeGrantToken: String? = null
-    private var activeGraceSecs: Long = 30L
     private var activeExpiresAtMs: Long = 0L
 
     private var knockSseHandle: Closeable? = null
@@ -106,6 +108,7 @@ class SessionController(private val appContext: Context) {
     private var pendingVpnRelayTicket: String? = null
     private var shellAttemptGen: Long = 0L
     private var tickerRunnable: Runnable? = null
+    private var ptyResizeRunnable: Runnable? = null
     private var lastCols: Int = 80
     private var lastRows: Int = 24
     private var lastNotifSec: Long = -1L
@@ -304,7 +307,6 @@ class SessionController(private val appContext: Context) {
         activeRequestId = view.requestId
         activeClaimSecret = claimSecret
         activeGrantToken = null
-        activeGraceSecs = view.reconnectGraceSecs.coerceAtLeast(1L)
         activeExpiresAtMs = view.expiresAtMs
 
         val rem = (view.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
@@ -316,7 +318,6 @@ class SessionController(private val appContext: Context) {
                 errorMessage = null,
                 requestId = view.requestId,
                 sasCode = view.sasCode,
-                waitingExpiresAtMs = view.expiresAtMs,
                 waitingCountdownText = TimeFormatting.formatWaitingCountdown(rem),
             )
         }
@@ -416,7 +417,6 @@ class SessionController(private val appContext: Context) {
         closeKnockSse()
         activeRequestId = view.requestId
         activeGrantToken = grantToken
-        activeGraceSecs = view.reconnectGraceSecs.coerceAtLeast(1L)
 
         var expiresAtMs = view.grantExpiresAtMs
         if (!relayTicket.isNullOrBlank()) {
@@ -454,14 +454,12 @@ class SessionController(private val appContext: Context) {
                 phase = SessionPhase.ACTIVE_SHELL,
                 errorMessage = null,
                 requestId = view.requestId,
-                grantExpiresAtMs = expiresAtMs,
                 ttlText = ttlText,
                 grantedPermissions = view.grantedPermissions,
                 grantedSessionIds = view.grantedSessionIds,
                 partialGrantWarning = effectiveWarning,
                 connState = ShellConnState.CONNECTING,
                 connStatusText = "Starting local Linux…",
-                isAuthenticated = true,
             )
         }
         lastNotifSec = -1L
@@ -593,27 +591,25 @@ class SessionController(private val appContext: Context) {
                 return@execute
             }
 
-            val vpnNeedsConsent =
+            val hasVpn =
                 fetchedCreds.nebula != null &&
                     fetchedCreds.nebula.cidr.isNotBlank() &&
-                    VpnService.prepare(appContext) != null
+                    fetchedCreds.nebula.configYaml.isNotBlank()
+            if (hasVpn) {
+                mainHandler.post {
+                    if (attemptGen == shellAttemptGen && state.phase == SessionPhase.ACTIVE_SHELL) {
+                        launchVpnService(fetchedCreds, fallbackRelayTicket)
+                    }
+                }
+            }
             spawnLocalShellOnCurrentThread(
                 attemptGen = attemptGen,
                 requestId = requestId,
                 creds = fetchedCreds,
                 connectivityNote = failureNote,
-                connectedStatusText =
-                    if (vpnNeedsConsent) "VPN consent…" else (fetchedCreds.nebula?.cidr ?: "local"),
-                connectedConnState =
-                    if (vpnNeedsConsent) ShellConnState.CONNECTING else ShellConnState.LIVE,
+                connectedStatusText = if (hasVpn) null else "local",
+                connectedConnState = if (hasVpn) null else ShellConnState.LIVE,
             )
-            if (attemptGen == shellAttemptGen) {
-                mainHandler.post {
-                    if (attemptGen == shellAttemptGen) {
-                        launchVpnService(fetchedCreds, fallbackRelayTicket)
-                    }
-                }
-            }
         }
     }
 
@@ -621,8 +617,8 @@ class SessionController(private val appContext: Context) {
         requestId: String?,
         creds: TabClientCredentials?,
         connectivityNote: String?,
-        connectedStatusText: String,
-        connectedConnState: ShellConnState,
+        connectedStatusText: String?,
+        connectedConnState: ShellConnState?,
     ) {
         closeLocalPty()
         val attemptGen = ++shellAttemptGen
@@ -643,8 +639,8 @@ class SessionController(private val appContext: Context) {
         requestId: String?,
         creds: TabClientCredentials?,
         connectivityNote: String?,
-        connectedStatusText: String,
-        connectedConnState: ShellConnState,
+        connectedStatusText: String?,
+        connectedConnState: ShellConnState?,
     ) {
         val cols = lastCols
         val rows = lastRows
@@ -671,23 +667,50 @@ class SessionController(private val appContext: Context) {
 
             localPtyMasterFd = masterFd
             localPtyPid = pid
-            updateState {
-                copy(
-                    connState = connectedConnState,
-                    connStatusText = connectedStatusText,
-                    isAuthenticated = creds != null,
-                )
+            if (connectedConnState != null && connectedStatusText != null) {
+                updateState {
+                    copy(
+                        connState = connectedConnState,
+                        connStatusText = connectedStatusText,
+                    )
+                }
             }
 
             val reader =
                 Thread(
                     {
-                        val buf = ByteArray(4096)
+                        val decoder =
+                            StandardCharsets.UTF_8.newDecoder()
+                                .onMalformedInput(CodingErrorAction.REPLACE)
+                                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+                        val readBuf = ByteArray(4096)
+                        val byteBuf = ByteBuffer.allocate(readBuf.size + 8)
+                        val charBuf = CharBuffer.allocate(readBuf.size + 8)
                         try {
                             while (attemptGen == shellAttemptGen && localPtyMasterFd == masterFd) {
-                                val n = NativePty.readFd(masterFd, buf, 0, buf.size)
+                                val n = NativePty.readFd(masterFd, readBuf, 0, readBuf.size)
                                 if (n <= 0) break
-                                terminal.write(String(buf, 0, n, StandardCharsets.UTF_8))
+                                byteBuf.put(readBuf, 0, n)
+                                byteBuf.flip()
+                                while (true) {
+                                    val result = decoder.decode(byteBuf, charBuf, false)
+                                    charBuf.flip()
+                                    if (charBuf.hasRemaining()) {
+                                        terminal.write(charBuf.toString())
+                                    }
+                                    charBuf.clear()
+                                    if (!result.isOverflow) break
+                                }
+                                byteBuf.compact()
+                            }
+                            if (byteBuf.position() > 0) {
+                                byteBuf.flip()
+                                decoder.decode(byteBuf, charBuf, true)
+                                decoder.flush(charBuf)
+                                charBuf.flip()
+                                if (charBuf.hasRemaining()) {
+                                    terminal.write(charBuf.toString())
+                                }
                             }
                         } catch (_: Throwable) {} finally {
                             mainHandler.post {
@@ -728,13 +751,22 @@ class SessionController(private val appContext: Context) {
     fun sendShellResize(cols: Int, rows: Int) {
         val c = cols.coerceIn(20, 240)
         val r = rows.coerceIn(6, 120)
+        if (c == lastCols && r == lastRows && terminal.cols == c && terminal.rows == r) {
+            return
+        }
         lastCols = c
         lastRows = r
         terminal.resize(c, r)
-        val fd = localPtyMasterFd
-        if (fd >= 0) {
-            NativePty.resize(fd, c, r)
+        ptyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            ptyResizeRunnable = null
+            val fd = localPtyMasterFd
+            if (fd >= 0) {
+                NativePty.resize(fd, lastCols, lastRows)
+            }
         }
+        ptyResizeRunnable = runnable
+        mainHandler.postDelayed(runnable, PTY_RESIZE_DEBOUNCE_MS)
     }
 
     fun disconnectSession(reasonMessage: String? = null, exitApp: Boolean = false) {
@@ -768,9 +800,7 @@ class SessionController(private val appContext: Context) {
                 errorMessage = reasonMessage,
                 requestId = "",
                 sasCode = "",
-                waitingExpiresAtMs = 0L,
                 waitingCountdownText = "",
-                grantExpiresAtMs = 0L,
                 ttlText = "",
                 grantedPermissions = emptyList(),
                 grantedSessionIds = null,
@@ -778,7 +808,6 @@ class SessionController(private val appContext: Context) {
                 connState = ShellConnState.CLOSED,
                 connStatusText = "",
                 vpnConsentNeeded = false,
-                isAuthenticated = false,
                 appExitRequested = exitApp,
             )
         }
@@ -787,12 +816,6 @@ class SessionController(private val appContext: Context) {
     fun consumeAppExit() {
         if (state.appExitRequested) {
             updateState { copy(appExitRequested = false) }
-        }
-    }
-
-    fun clearError() {
-        if (state.errorMessage != null) {
-            updateState { copy(errorMessage = null) }
         }
     }
 
@@ -857,6 +880,8 @@ class SessionController(private val appContext: Context) {
     }
 
     private fun closeLocalPty() {
+        ptyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        ptyResizeRunnable = null
         val pid = localPtyPid
         localPtyPid = -1
         val fd = localPtyMasterFd
@@ -897,5 +922,9 @@ class SessionController(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    companion object {
+        private const val PTY_RESIZE_DEBOUNCE_MS = 60L
     }
 }

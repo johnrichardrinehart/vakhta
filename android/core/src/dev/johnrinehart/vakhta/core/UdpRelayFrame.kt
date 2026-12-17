@@ -28,17 +28,32 @@ object UdpRelayFrame {
         }
     }
 
-    fun encode(ipv4: String, port: Int, payload: ByteArray): ByteArray {
+    fun encodeHeader(ipv4: String, port: Int): ByteArray {
         require(port in 1..65535) { "destination UDP port must be in 1..65535" }
-        require(payload.size <= MAX_UDP_PAYLOAD) { "UDP payload exceeds $MAX_UDP_PAYLOAD bytes" }
         val octets = parseIpv4(ipv4)
-        val out = ByteArray(HEADER_LEN + payload.size)
-        System.arraycopy(octets, 0, out, 0, 4)
-        out[4] = ((port ushr 8) and 0xFF).toByte()
-        out[5] = (port and 0xFF).toByte()
-        System.arraycopy(payload, 0, out, HEADER_LEN, payload.size)
+        val header = ByteArray(HEADER_LEN)
+        System.arraycopy(octets, 0, header, 0, 4)
+        header[4] = ((port ushr 8) and 0xFF).toByte()
+        header[5] = (port and 0xFF).toByte()
+        return header
+    }
+
+    fun encodeWithHeader(
+        header: ByteArray,
+        payload: ByteArray,
+        payloadLen: Int = payload.size,
+    ): ByteArray {
+        require(header.size == HEADER_LEN) { "header must be $HEADER_LEN bytes" }
+        require(payloadLen in 0..payload.size) { "invalid payload length $payloadLen" }
+        require(payloadLen <= MAX_UDP_PAYLOAD) { "UDP payload exceeds $MAX_UDP_PAYLOAD bytes" }
+        val out = ByteArray(HEADER_LEN + payloadLen)
+        System.arraycopy(header, 0, out, 0, HEADER_LEN)
+        System.arraycopy(payload, 0, out, HEADER_LEN, payloadLen)
         return out
     }
+
+    fun encode(ipv4: String, port: Int, payload: ByteArray): ByteArray =
+        encodeWithHeader(encodeHeader(ipv4, port), payload, payload.size)
 
     fun decode(frame: ByteArray): Decoded {
         require(frame.size >= HEADER_LEN) {

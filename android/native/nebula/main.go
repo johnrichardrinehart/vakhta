@@ -46,6 +46,15 @@ const maxClockLag = 5 * time.Minute
 // all host certificates in pki.cert. It returns an error when the device clock is behind by more
 // than maxClockLag.
 func waitForCertificateStart(c *config.C, logger *slog.Logger) error {
+	return waitForCertificateStartWithClock(c, logger, time.Now, time.Sleep)
+}
+
+func waitForCertificateStartWithClock(
+	c *config.C,
+	logger *slog.Logger,
+	nowFn func() time.Time,
+	sleepFn func(time.Duration),
+) error {
 	raw := c.GetString("pki.cert", "")
 	if !strings.Contains(raw, "-----BEGIN") {
 		b, err := os.ReadFile(raw)
@@ -72,7 +81,7 @@ func waitForCertificateStart(c *config.C, logger *slog.Logger) error {
 	}
 	warned := false
 	for {
-		lag := time.Until(latestStart)
+		lag := latestStart.Sub(nowFn())
 		if lag <= 0 {
 			return nil
 		}
@@ -86,7 +95,7 @@ func waitForCertificateStart(c *config.C, logger *slog.Logger) error {
 			logger.Warn("Device clock is behind the host certificate start time; waiting", "lag", lag.Round(time.Millisecond))
 			warned = true
 		}
-		time.Sleep(lag)
+		sleepFn(lag)
 	}
 }
 

@@ -44,7 +44,6 @@ import dev.johnrinehart.vakhta.core.KnockProfile
 import dev.johnrinehart.vakhta.core.KnockRequest
 import dev.johnrinehart.vakhta.core.TabnetPermissions
 import dev.johnrinehart.vakhta.core.TabnetUrls
-import kotlin.math.roundToInt
 
 class MainActivity : Activity(), SessionController.Listener {
     private lateinit var store: ProfileStore
@@ -101,6 +100,7 @@ class MainActivity : Activity(), SessionController.Listener {
 
     private var profileNames: List<String> = emptyList()
     private var suppressProfileSelect = false
+    private var suppressPermCheck = false
     private var profileFlashRunnable: Runnable? = null
     private var lastPhase: SessionPhase? = null
     private var lastDotColor: Int = 0
@@ -168,7 +168,7 @@ class MainActivity : Activity(), SessionController.Listener {
         setContentView(rootContainer)
 
         restoreSavedProfiles()
-        applyLaunchIntent(intent)
+        applyLaunchIntent(intent, refreshConfig = false)
         initHardwareIdentityAsync()
         controller.refreshKnockConfig(currentServerUrl())
     }
@@ -176,7 +176,7 @@ class MainActivity : Activity(), SessionController.Listener {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        applyLaunchIntent(intent)
+        applyLaunchIntent(intent, refreshConfig = true)
     }
 
     override fun onStart() {
@@ -196,7 +196,7 @@ class MainActivity : Activity(), SessionController.Listener {
         super.onDestroy()
     }
 
-    private fun applyLaunchIntent(intent: Intent?) {
+    private fun applyLaunchIntent(intent: Intent?, refreshConfig: Boolean = true) {
         val data = intent?.data ?: return
         val session = TabnetUrls.extractQueryParam(data.encodedQuery, "session")
         if (!session.isNullOrBlank()) {
@@ -209,7 +209,9 @@ class MainActivity : Activity(), SessionController.Listener {
             val url = "$scheme://$host$port"
             serverUrlInput.setText(url)
             store.setServerUrl(url)
-            controller.refreshKnockConfig(url)
+            if (refreshConfig) {
+                controller.refreshKnockConfig(url)
+            }
         }
     }
 
@@ -706,7 +708,11 @@ class MainActivity : Activity(), SessionController.Listener {
                     textSize = 12f
                     setTextColor(getColor(R.color.text))
                     setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
-                    setOnCheckedChangeListener { _, _ -> updateEscalationUi(controller.state) }
+                    setOnCheckedChangeListener { _, _ ->
+                        if (!suppressPermCheck) {
+                            updateEscalationUi(controller.state)
+                        }
+                    }
                 }
             permCheckboxes[spec.id] = cb
             permBox.addView(cb, matchWrap())
@@ -964,20 +970,22 @@ class MainActivity : Activity(), SessionController.Listener {
                 onboardScroll.visibility = View.VISIBLE
                 knockCard.visibility = View.GONE
                 waitingCard.visibility = View.VISIBLE
-                waitingCountdown.text = state.waitingCountdownText
-                waitingSas.text = state.sasCode
-                waitingReqDesc.text =
+                waitingCountdown.setTextIfChanged(state.waitingCountdownText)
+                waitingSas.setTextIfChanged(state.sasCode)
+                waitingReqDesc.setTextIfChanged(
                     if (state.escalationRequested) {
                         "Escalation request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches. Approve once without --enroll-device, or save permanently to this device with:"
                     } else {
                         "Request ${state.requestId} has been pushed to approvers. Confirm the SAS code above matches, then authorize with:"
                     }
-                waitingApproveCmd.text =
+                )
+                waitingApproveCmd.setTextIfChanged(
                     if (state.enrollDeviceRequested) {
                         "vakhta tab-requests approve ${state.requestId} --enroll-device"
                     } else {
                         "vakhta tab-requests approve ${state.requestId}"
                     }
+                )
             }
             SessionPhase.ACTIVE_SHELL -> {
                 onboardScroll.visibility = View.GONE
@@ -986,7 +994,7 @@ class MainActivity : Activity(), SessionController.Listener {
 
                 if (!state.partialGrantWarning.isNullOrBlank()) {
                     partialGrantBanner.visibility = View.VISIBLE
-                    partialGrantBanner.text = "⚠ ${state.partialGrantWarning}"
+                    partialGrantBanner.setTextIfChanged("⚠ ${state.partialGrantWarning}")
                 } else {
                     partialGrantBanner.visibility = View.GONE
                 }
@@ -1008,9 +1016,7 @@ class MainActivity : Activity(), SessionController.Listener {
                     } else {
                         state.connStatusText
                     }
-                if (hudTtl.text.toString() != ttlDisplay) {
-                    hudTtl.text = ttlDisplay
-                }
+                hudTtl.setTextIfChanged(ttlDisplay)
 
                 if (state.vpnConsentNeeded && !vpnConsentInFlight) {
                     val prep = VpnService.prepare(this)
@@ -1570,16 +1576,19 @@ class MainActivity : Activity(), SessionController.Listener {
         val last = store.getLastProfile()
         val profiles = store.loadProfiles()
         if (last.isNotEmpty() && profiles.containsKey(last)) {
-            renderProfileOptions(last)
+            renderProfileOptions(last, profiles)
             profileNameInput.setText(last)
-            applyProfileToForm(profiles.getValue(last))
+            applyProfileToForm(profiles.getValue(last), refreshConfig = false)
         } else {
-            renderProfileOptions("")
+            renderProfileOptions("", profiles)
         }
     }
 
-    private fun renderProfileOptions(selectedName: String) {
-        val profiles = store.loadProfiles()
+    private fun renderProfileOptions(
+        selectedName: String,
+        loadedProfiles: Map<String, KnockProfile>? = null,
+    ) {
+        val profiles = loadedProfiles ?: store.loadProfiles()
         profileNames = profiles.keys.sortedWith(String.CASE_INSENSITIVE_ORDER)
         val labels = ArrayList<String>(profileNames.size + 1)
         labels.add(if (profileNames.isNotEmpty()) "Saved profiles…" else "No saved profiles")
@@ -1622,7 +1631,7 @@ class MainActivity : Activity(), SessionController.Listener {
         store.saveProfiles(profiles)
         store.setLastProfile(profileName)
         profileNameInput.setText(profileName)
-        renderProfileOptions(profileName)
+        renderProfileOptions(profileName, profiles)
         flashProfileStatus("Saved profile \"$profileName\"")
     }
 
@@ -1639,11 +1648,11 @@ class MainActivity : Activity(), SessionController.Listener {
         if (store.getLastProfile() == name) {
             store.setLastProfile(null)
         }
-        renderProfileOptions("")
+        renderProfileOptions("", profiles)
         flashProfileStatus("Deleted profile \"$name\"")
     }
 
-    private fun applyProfileToForm(profile: KnockProfile) {
+    private fun applyProfileToForm(profile: KnockProfile, refreshConfig: Boolean = true) {
         nameInput.setText(profile.name)
         val ttlIndex =
             TabnetPermissions.TTL_OPTIONS.indexOfFirst { it.first == profile.ttlSecs }
@@ -1656,7 +1665,9 @@ class MainActivity : Activity(), SessionController.Listener {
         if (profile.serverUrl.isNotBlank()) {
             serverUrlInput.setText(profile.serverUrl)
             store.setServerUrl(profile.serverUrl)
-            controller.refreshKnockConfig(profile.serverUrl)
+            if (refreshConfig) {
+                controller.refreshKnockConfig(profile.serverUrl)
+            }
         }
     }
 
@@ -1673,9 +1684,14 @@ class MainActivity : Activity(), SessionController.Listener {
         permCheckboxes.entries.filter { it.value.isChecked }.map { it.key }
 
     private fun setSelectedPermissions(perms: List<String>) {
-        val set = perms.toHashSet()
-        for ((id, cb) in permCheckboxes) {
-            cb.isChecked = set.contains(id)
+        suppressPermCheck = true
+        try {
+            val set = perms.toHashSet()
+            for ((id, cb) in permCheckboxes) {
+                cb.isChecked = set.contains(id)
+            }
+        } finally {
+            suppressPermCheck = false
         }
         updateEscalationUi(controller.state)
     }
@@ -1779,5 +1795,9 @@ class MainActivity : Activity(), SessionController.Listener {
             )
             .apply { marginEnd = endPx }
 
-    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
+    private fun TextView.setTextIfChanged(value: CharSequence) {
+        if (text.toString() != value.toString()) {
+            text = value
+        }
+    }
 }

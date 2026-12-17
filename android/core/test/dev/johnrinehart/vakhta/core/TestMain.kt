@@ -2,19 +2,24 @@ package dev.johnrinehart.vakhta.core
 
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.time.ZoneId
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 fun main() {
@@ -29,7 +34,11 @@ fun main() {
     testScrollCaptureGeometry()
     testKeyEncoder()
     testWebSocketLoopback()
+    testWebSocketMultiIpFallbackAndProtect()
+    testWebSocketOnClosedFiresOnce()
     testWebSocketHandshakeRejection()
+    testWebSocketHandshakeRejectionWithoutContentLength()
+    testAndroidManifestStaticCheck()
     println("vakhta-android core tests: ALL PASSED")
 }
 
@@ -105,6 +114,10 @@ private fun testProtocolModelsAndUrls() {
                 "granted_permissions": ["session:list", "runner:view"],
                 "granted_session_ids": ["sess-1"],
                 "partial_grant_warning": "Withheld session:terminate",
+                "withheld_permissions": [
+                  {"permission": "session:terminate", "reason": "exceeds device ceiling"},
+                  {"permission": "session:override", "reason": "policy"}
+                ],
                 "reconnect_grace_secs": 45
               },
               "grant_token": "gt_xyz",
@@ -115,6 +128,13 @@ private fun testProtocolModelsAndUrls() {
     assertEquals("approved", statusEv.request.status)
     assertEquals("gt_xyz", statusEv.grantToken)
     assertEquals("Withheld session:terminate", statusEv.request.partialGrantWarning)
+    assertEquals(
+        listOf(
+            WithheldPermission("session:terminate", "exceeds device ceiling"),
+            WithheldPermission("session:override", "policy"),
+        ),
+        statusEv.request.withheldPermissions,
+    )
     assertEquals(listOf("sess-1"), statusEv.request.grantedSessionIds)
     val ticketPayload = RelayTicketPayload.parse(statusEv.relayTicket!!)
     assertNotNull(ticketPayload)
@@ -205,10 +225,12 @@ private fun testHardwareDeviceProtocol() {
 
     val challenge =
         DeviceChallengeResponse.fromJson(
-            """{"challenge_id":"chl-1","device_id":"dev-android_strongbox-abc","algorithm":"ecdsa_p256_sha256","nonce":"n123","signing_payload":"vakhta-device-auth-v1\nchl-1\ndev-android_strongbox-abc\nn123\n999","expires_at_ms":999}"""
+            """{"challenge_id":"chl-1","device_id":"dev-android_strongbox-abc","algorithm":"ecdsa_p256_sha256","nonce":"n123","signing_payload":"vakhta-device-auth-v1\nchl-1\ndev-android_strongbox-abc\nn123\n999","expires_at_ms":999,"device_label":"Pixel 9 (StrongBox)","default_permissions":["session:list","runner:view"]}"""
         )
     assertEquals("chl-1", challenge.challengeId)
     assertEquals("dev-android_strongbox-abc", challenge.deviceId)
+    assertEquals("Pixel 9 (StrongBox)", challenge.deviceLabel)
+    assertEquals(listOf("session:list", "runner:view"), challenge.defaultPermissions)
 
     val exReq =
         DeviceExchangeRequest(
@@ -225,12 +247,16 @@ private fun testHardwareDeviceProtocol() {
 
     val exResp =
         DeviceExchangeResponse.fromJson(
-            """{"device_id":"dev-android_strongbox-abc","key_kind":"android_strongbox","grant_token":"gtok-99","relay_ticket":"tkt-1","request":{"request_id":"tab-000009","status":"approved","sas_code":"ABCD-EF","expires_at_ms":1000,"grant_expires_at_ms":2000,"granted_permissions":["session:list"],"reconnect_grace_secs":30}}"""
+            """{"device_id":"dev-android_strongbox-abc","key_kind":"android_strongbox","grant_token":"gtok-99","relay_ticket":"tkt-1","request":{"request_id":"tab-000009","status":"approved","sas_code":"ABCD-EF","expires_at_ms":1000,"grant_expires_at_ms":2000,"granted_permissions":["session:list"],"reconnect_grace_secs":30},"credentials":{"spiffe_id":"spiffe://vakhta.internal/guest/tab-000009","control_plane_url":"https://10.78.0.1:8443","relay_ticket":"tkt-inline","nebula":{"overlay_ip":"10.78.128.9","cidr":"10.78.128.9/16","network_cidr":"10.78.0.0/16","lighthouse_overlay_ip":"10.78.0.1","lighthouse_endpoint":"159.89.35.215:4243","config_yaml":"pki: {}"}}}"""
         )
     assertEquals("gtok-99", exResp.grantToken)
     assertEquals("tkt-1", exResp.relayTicket)
     assertEquals("tab-000009", exResp.request.requestId)
     assertEquals("approved", exResp.request.status)
+    val inlineCreds = assertNotNull(exResp.credentials)
+    assertEquals("spiffe://vakhta.internal/guest/tab-000009", inlineCreds.spiffeId)
+    assertEquals("tkt-inline", inlineCreds.relayTicket)
+    assertEquals("10.78.128.9/16", inlineCreds.nebula?.cidr)
 }
 
 private fun testBuildMetadataFormatting() {
@@ -318,6 +344,16 @@ private fun testUdpRelayFrame() {
     assertEquals(4242, decoded.port)
     assertContentEquals(payload, decoded.payload)
 
+    // Pre-encoded 6-byte header hot path with partial buffer length.
+    val header = UdpRelayFrame.encodeHeader("10.77.0.10", 4242)
+    assertEquals(UdpRelayFrame.HEADER_LEN, header.size)
+    val oversizedBuf = byteArrayOf(0x01, 0x02, 0x03, 0x7F, -1, 0x42, 0x43)
+    val fastFrame = UdpRelayFrame.encodeWithHeader(header, oversizedBuf, 5)
+    assertContentEquals(frame, fastFrame)
+    assertFailsWith<IllegalArgumentException> {
+        UdpRelayFrame.encodeWithHeader(byteArrayOf(1, 2, 3), payload)
+    }
+
     assertFailsWith<IllegalArgumentException> { UdpRelayFrame.encode("10.77.0.10", 0, payload) }
     assertFailsWith<IllegalArgumentException> { UdpRelayFrame.encode("999.0.0.1", 4242, payload) }
     assertFailsWith<IllegalArgumentException> { UdpRelayFrame.decode(byteArrayOf(1, 2, 3)) }
@@ -351,10 +387,21 @@ private fun testVt100Terminal() {
     assertEquals("X", cellX.text)
     assertEquals(Vt100Terminal.color256(196), cellX.style.fg)
 
-    // Scrollback
+    // Scrollback immutability & shared immutable row references across snapshots
     vt.write("\r\n3\r\n4\r\n5\r\n6\r\n7")
-    snap = vt.snapshot()
-    assertTrue(snap.scrollback.isNotEmpty())
+    val snapBefore = vt.snapshot()
+    assertTrue(snapBefore.scrollback.isNotEmpty())
+    val firstSbRow = snapBefore.scrollback[0]
+    val firstSbText = firstSbRow.take(5).joinToString("") { it.text }
+    val activeRow0Before = snapBefore.grid[0].joinToString("") { it.text }
+    vt.write("\u001B[1;1HOVERWRITTEN")
+    val snapAfter = vt.snapshot()
+    // Scrollback row is immutable and reused by reference without per-row copyOf().
+    assertSame(firstSbRow, snapAfter.scrollback[0])
+    assertEquals(firstSbText, snapBefore.scrollback[0].take(5).joinToString("") { it.text })
+    // Active grid row in prior snapshot was deep-copied and remains isolated.
+    assertEquals(activeRow0Before, snapBefore.grid[0].joinToString("") { it.text })
+    assertTrue(snapAfter.grid[0].joinToString("") { it.text }.startsWith("OVERWRITTEN"))
 
     // Alternate screen (?1049h / ?1049l) preserves main grid
     vt.write("\u001B[?1049h\u001B[2J\u001B[1;1HALT_SCREEN")
@@ -364,16 +411,39 @@ private fun testVt100Terminal() {
     assertFalse(vt.inAltScreen)
     assertFalse(vt.dumpPlainText(includeScrollback = false).contains("ALT_SCREEN"))
 
-    // DECCKM + bracketed paste + DSR reply
+    // DECCKM + bracketed paste + DSR reply + omitted CSI param default
     vt.write("\u001B[?1h\u001B[?2004h\u001B[2;4H\u001B[6n")
     assertTrue(vt.applicationCursorKeys)
     assertTrue(vt.bracketedPasteMode)
     assertEquals(listOf("\u001B[2;4R"), replies)
+    vt.write("\u001B[;5H")
+    assertEquals(0, vt.cursorY)
+    assertEquals(4, vt.cursorX)
 
-    // Resize preserves bounds
+    // Wide UTF-8 glyphs, surrogate pairs, combining mark, and SGR default style reuse
+    vt.reset()
+    vt.write("e\u0301中\uD83D\uDE00\u001B[0mA")
+    snap = vt.snapshot()
+    assertEquals("e\u0301", snap.grid[0][0].text)
+    assertEquals("中", snap.grid[0][1].text)
+    assertEquals(2, snap.grid[0][1].width)
+    assertTrue(snap.grid[0][2].continuation)
+    assertEquals("\uD83D\uDE00", snap.grid[0][3].text)
+    assertEquals(2, snap.grid[0][3].width)
+    assertTrue(snap.grid[0][4].continuation)
+    assertEquals("A", snap.grid[0][5].text)
+    assertSame(Vt100Terminal.DEFAULT_STYLE, snap.grid[0][5].style)
+
+    // Resize preserves bounds and clamps cursor
+    vt.write("\u001B[6;20H")
     assertTrue(vt.resize(40, 12))
     assertEquals(40, vt.cols)
     assertEquals(12, vt.rows)
+    assertTrue(vt.resize(20, 6))
+    assertEquals(20, vt.cols)
+    assertEquals(6, vt.rows)
+    assertTrue(vt.cursorX in 0 until 20)
+    assertTrue(vt.cursorY in 0 until 6)
 }
 
 private fun testKeyEncoder() {
@@ -516,7 +586,7 @@ private fun testWebSocketLoopback() {
         )
 
     assertTrue(opened.await(5, TimeUnit.SECONDS))
-    assertTrue(ws.sendText(ShellClientMessage.input("ls\r")))
+    assertTrue(ws.sendText("""{"type":"input","data":"ls\r"}"""))
     val big = ByteArray(1500) { (it and 0xFF).toByte() }
     assertTrue(ws.sendBinary(big))
 
@@ -529,6 +599,220 @@ private fun testWebSocketLoopback() {
     assertTrue(closed.await(5, TimeUnit.SECONDS))
     serverThread.join(5000)
 }
+
+private fun testWebSocketMultiIpFallbackAndProtect() {
+    val loopback1 = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    val loopback2 = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 2))
+    val server = ServerSocket(0, 50, loopback1)
+    val port = server.localPort
+    val serverThread = Thread {
+        server.use { ss ->
+            ss.accept().use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                val out = sock.getOutputStream()
+                val reqStr = readHttpRequestHeaders(input)
+                val key = extractWebSocketKey(reqStr)
+                val accept = Rfc6455WebSocket.computeAcceptKey(key)
+                val resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                out.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                writeUnmaskedServerFrame(
+                    out,
+                    fin = true,
+                    opcode = 0x8,
+                    byteArrayOf(0x03, 0xE8.toByte()),
+                )
+            }
+        }
+    }
+    serverThread.start()
+
+    val protectedSockets = CopyOnWriteArrayList<Socket>()
+    val protectedBeforeConnect = CopyOnWriteArrayList<Boolean>()
+    val opened = CountDownLatch(1)
+    val closed = CountDownLatch(1)
+
+    val ws =
+        Rfc6455WebSocket.connect(
+            url = "ws://fallback.test:$port/ws/udp",
+            listener =
+                object : Rfc6455WebSocket.Listener {
+                    override fun onOpen(ws: Rfc6455WebSocket) {
+                        opened.countDown()
+                    }
+
+                    override fun onClosed(ws: Rfc6455WebSocket, code: Int, reason: String) {
+                        closed.countDown()
+                    }
+                },
+            protectSocket = { sock ->
+                protectedSockets.add(sock)
+                protectedBeforeConnect.add(!sock.isConnected)
+            },
+            resolveHost = { arrayOf(loopback2, loopback1) },
+        )
+
+    assertTrue(opened.await(5, TimeUnit.SECONDS))
+    assertTrue(closed.await(5, TimeUnit.SECONDS))
+    ws.close(1000, "done")
+    serverThread.join(5000)
+
+    assertEquals(2, protectedSockets.size, "protectSocket must be called for every connect attempt")
+    assertTrue(protectedSockets[0] !== protectedSockets[1], "each attempt must use a fresh Socket")
+    assertEquals(listOf(true, true), protectedBeforeConnect.toList())
+}
+
+private fun testWebSocketOnClosedFiresOnce() {
+    val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+    val port = server.localPort
+    val readyToClose = CountDownLatch(1)
+    val serverThread = Thread {
+        server.use { ss ->
+            ss.accept().use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                val out = sock.getOutputStream()
+                val reqStr = readHttpRequestHeaders(input)
+                val accept = Rfc6455WebSocket.computeAcceptKey(extractWebSocketKey(reqStr))
+                val resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                out.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                readyToClose.await(5, TimeUnit.SECONDS)
+                // Abruptly close without a CLOSE frame to race reader EOF against sendText().
+            }
+        }
+    }
+    serverThread.start()
+
+    val opened = CountDownLatch(1)
+    val closed = CountDownLatch(1)
+    val closeCount = AtomicInteger(0)
+
+    val ws =
+        Rfc6455WebSocket.connect(
+            url = "ws://127.0.0.1:$port/ws/udp",
+            listener =
+                object : Rfc6455WebSocket.Listener {
+                    override fun onOpen(ws: Rfc6455WebSocket) {
+                        opened.countDown()
+                    }
+
+                    override fun onClosed(ws: Rfc6455WebSocket, code: Int, reason: String) {
+                        closeCount.incrementAndGet()
+                        closed.countDown()
+                    }
+                },
+        )
+    assertTrue(opened.await(5, TimeUnit.SECONDS))
+    readyToClose.countDown()
+    serverThread.join(5000)
+
+    // Attempt writes after remote teardown so sendFrame's catch path and reader finally both run.
+    repeat(4) { ws.sendText("probe-$it") }
+    ws.close(1000, "cleanup")
+    assertTrue(closed.await(5, TimeUnit.SECONDS))
+    Thread.sleep(50)
+    assertEquals(1, closeCount.get(), "onClosed must fire at most once")
+}
+
+private fun testWebSocketHandshakeRejectionWithoutContentLength() {
+    val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+    val port = server.localPort
+    val errJson = """{"error":"relay ticket expired"}"""
+    val serverThread = Thread {
+        server.use { ss ->
+            ss.accept().use { sock ->
+                readHttpRequestHeaders(BufferedInputStream(sock.getInputStream()))
+                val resp =
+                    "HTTP/1.1 401 Unauthorized\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        errJson
+                val out = sock.getOutputStream()
+                out.write(resp.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+        }
+    }
+    serverThread.start()
+
+    val ex =
+        assertFailsWith<Rfc6455WebSocket.HandshakeRejectedException> {
+            Rfc6455WebSocket.connect(
+                url = "ws://127.0.0.1:$port/ws/udp?ticket=expired",
+                listener = object : Rfc6455WebSocket.Listener {},
+            )
+        }
+    assertEquals(401, ex.statusCode)
+    assertEquals(errJson, ex.responseBody)
+    assertEquals("relay ticket expired", TabnetUrls.parseErrorBody(ex.responseBody, ex.statusCode))
+    serverThread.join(5000)
+}
+
+private fun testAndroidManifestStaticCheck() {
+    val manifestFile =
+        System.getenv("VAKHTA_ANDROID_MANIFEST")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File("android/app/AndroidManifest.xml").takeIf { it.isFile }
+            ?: return
+    assertTrue(manifestFile.isFile, "Manifest file not found: ${manifestFile.path}")
+    val xml = manifestFile.readText(StandardCharsets.UTF_8)
+    for (perm in
+        listOf(
+            "android.permission.USE_BIOMETRIC",
+            "android.permission.INTERNET",
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+            "android.permission.POST_NOTIFICATIONS",
+        )) {
+        assertTrue(xml.contains(perm), "AndroidManifest.xml missing permission $perm")
+    }
+    assertTrue(
+        xml.contains("""android:extractNativeLibs="true""""),
+        "AndroidManifest.xml must declare android:extractNativeLibs=\"true\"",
+    )
+    assertTrue(
+        xml.contains("stateHidden|adjustResize"),
+        "AndroidManifest.xml must declare windowSoftInputMode stateHidden|adjustResize",
+    )
+}
+
+private fun readHttpRequestHeaders(input: BufferedInputStream): String {
+    val headerBuf = ByteArrayOutputStream()
+    var matched = 0
+    while (true) {
+        val b = input.read()
+        if (b < 0) break
+        headerBuf.write(b)
+        matched =
+            when {
+                matched == 0 && b == '\r'.code -> 1
+                matched == 1 && b == '\n'.code -> 2
+                matched == 2 && b == '\r'.code -> 3
+                matched == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
+            }
+        if (matched == 4) break
+    }
+    return headerBuf.toString(StandardCharsets.US_ASCII)
+}
+
+private fun extractWebSocketKey(reqStr: String): String =
+    reqStr.lines().firstNotNullOf { line ->
+        val idx = line.indexOf(':')
+        if (idx > 0 && line.substring(0, idx).equals("Sec-WebSocket-Key", true)) {
+            line.substring(idx + 1).trim()
+        } else {
+            null
+        }
+    }
 
 private fun testWebSocketHandshakeRejection() {
     val server = ServerSocket(0)

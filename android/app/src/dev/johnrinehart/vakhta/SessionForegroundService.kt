@@ -31,11 +31,6 @@ class SessionForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
             else -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: "vakhta session active"
                 val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Tap to return to terminal"
@@ -121,7 +116,6 @@ class SessionForegroundService : Service() {
         private const val CHANNEL_ID = "vakhta_active_session"
         private const val NOTIFICATION_ID = 4201
         private const val ACTION_UPDATE = "dev.johnrinehart.vakhta.ACTION_UPDATE"
-        private const val ACTION_STOP = "dev.johnrinehart.vakhta.ACTION_STOP"
         private const val ACTION_DISCONNECT = "dev.johnrinehart.vakhta.ACTION_DISCONNECT"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_TEXT = "text"

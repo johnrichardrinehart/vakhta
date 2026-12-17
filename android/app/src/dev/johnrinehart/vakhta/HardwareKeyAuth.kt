@@ -49,6 +49,8 @@ object HardwareKeyAuth {
     private const val KEY_ALIAS = "vakhta_device_auth_pin_v2"
     const val USER_AUTH_TIMEOUT_SECS = 15
 
+    @Volatile private var cachedIdentity: HardwareKeyIdentity? = null
+
     fun isUserAuthRequiredError(t: Throwable): Boolean {
         var cur: Throwable? = t
         while (cur != null) {
@@ -60,6 +62,9 @@ object HardwareKeyAuth {
 
     @Synchronized
     fun ensureIdentity(): HardwareKeyIdentity {
+        cachedIdentity?.let {
+            return it
+        }
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         var usedStrongBox = false
         if (!ks.containsAlias(KEY_ALIAS)) {
@@ -101,19 +106,22 @@ object HardwareKeyAuth {
             attestation["attestation_chain_pem"] = chain
         }
 
-        return HardwareKeyIdentity(
-            label =
-                if (pinEnforced) "$deviceModel ($securityLabel · PIN)"
-                else "$deviceModel ($securityLabel)",
-            keyKind = keyKind,
-            algorithm = "ecdsa_p256_sha256",
-            publicKeyPem = publicKeyPem,
-            fingerprint = fingerprint,
-            hardwareBacked = hardwareBacked,
-            pinEnforced = pinEnforced,
-            securityLabel = securityLabel,
-            attestation = attestation,
-        )
+        val identity =
+            HardwareKeyIdentity(
+                label =
+                    if (pinEnforced) "$deviceModel ($securityLabel · PIN)"
+                    else "$deviceModel ($securityLabel)",
+                keyKind = keyKind,
+                algorithm = "ecdsa_p256_sha256",
+                publicKeyPem = publicKeyPem,
+                fingerprint = fingerprint,
+                hardwareBacked = hardwareBacked,
+                pinEnforced = pinEnforced,
+                securityLabel = securityLabel,
+                attestation = attestation,
+            )
+        cachedIdentity = identity
+        return identity
     }
 
     /**

@@ -28,6 +28,7 @@ object LocalShellEnv {
             "rmdir",
             "ln",
             "chmod",
+            "chown",
             "head",
             "tail",
             "grep",
@@ -140,47 +141,12 @@ object LocalShellEnv {
         val ldLib = File(nativeDir, "libvakhta_glibc_ld.so")
         val seccompLib = File(nativeDir, "libvakhta_glibc_seccomp.so")
 
-        symlinkForce(bashLib.absolutePath, File(binDir, "bash"))
-        symlinkForce(busyboxLib.absolutePath, File(binDir, "busybox"))
-        symlinkForce(ipLib.absolutePath, File(binDir, "ip"))
-        symlinkForce(jqLib.absolutePath, File(binDir, "jq"))
-        symlinkForce(cliLib.absolutePath, File(binDir, "vakhta"))
-        if (pythonLib.exists()) {
-            symlinkForce(pythonLib.absolutePath, File(binDir, "python3"))
-            symlinkForce(pythonLib.absolutePath, File(binDir, "python"))
-        }
-        if (tputLib.exists()) symlinkForce(tputLib.absolutePath, File(binDir, "tput"))
-        if (clearLib.exists()) symlinkForce(clearLib.absolutePath, File(binDir, "clear"))
-
-        for (applet in BUSYBOX_APPLETS) {
-            symlinkForce(busyboxLib.absolutePath, File(binDir, applet))
-        }
-
-        for ((soname, libName) in GLIBC_SHIM_LIBS) {
-            val src = File(nativeDir, libName)
-            if (src.exists()) {
-                symlinkForce(src.absolutePath, File(ompLibDir, soname))
-            }
-        }
-        if (ompLib.exists()) {
-            symlinkForce(ompLib.absolutePath, File(ompBinDir, "omp"))
-        }
-        if (piNativesLib.exists()) {
-            val localBinDir = File(homeDir, ".local/bin")
-            localBinDir.mkdirs()
-            symlinkForce(piNativesLib.absolutePath, File(ompBinDir, "pi_natives.linux-arm64.node"))
-            symlinkForce(piNativesLib.absolutePath, File(ompLibDir, "pi_natives.linux-arm64.node"))
-            symlinkForce(
-                piNativesLib.absolutePath,
-                File(localBinDir, "pi_natives.linux-arm64.node"),
-            )
-        }
-
         val terminfoFile = File(terminfoDir, "x/xterm-256color")
         val caBundleFile = File(sslDir, "ca-certificates.crt")
         val pythonZipFile = File(libDir, "python3.zip")
         val assetsStampFile = File(rootDir, "run/assets.stamp")
-        val desiredStamp = "${BuildMetadata.VERSION_CODE}:${BuildMetadata.GIT_SHORT_REV}"
+        val desiredStamp =
+            "${BuildMetadata.VERSION_CODE}:${BuildMetadata.GIT_SHORT_REV}:${nativeDir.absolutePath}"
         val existingStamp =
             try {
                 if (assetsStampFile.exists())
@@ -189,13 +155,62 @@ object LocalShellEnv {
             } catch (_: Throwable) {
                 ""
             }
+        val coreSymlinksPresent =
+            File(binDir, "bash").exists() &&
+                File(binDir, "busybox").exists() &&
+                File(binDir, "chown").exists() &&
+                File(binDir, "ip").exists() &&
+                File(binDir, "vakhta").exists()
         val assetsCurrent =
             existingStamp == desiredStamp &&
+                coreSymlinksPresent &&
                 terminfoFile.exists() &&
                 caBundleFile.exists() &&
                 pythonZipFile.exists() &&
                 (ompExtDir.list()?.isNotEmpty() == true)
         if (!assetsCurrent) {
+            symlinkForce(bashLib.absolutePath, File(binDir, "bash"))
+            symlinkForce(busyboxLib.absolutePath, File(binDir, "busybox"))
+            symlinkForce(ipLib.absolutePath, File(binDir, "ip"))
+            symlinkForce(jqLib.absolutePath, File(binDir, "jq"))
+            symlinkForce(cliLib.absolutePath, File(binDir, "vakhta"))
+            if (pythonLib.exists()) {
+                symlinkForce(pythonLib.absolutePath, File(binDir, "python3"))
+                symlinkForce(pythonLib.absolutePath, File(binDir, "python"))
+            }
+            if (tputLib.exists()) symlinkForce(tputLib.absolutePath, File(binDir, "tput"))
+            if (clearLib.exists()) symlinkForce(clearLib.absolutePath, File(binDir, "clear"))
+
+            for (applet in BUSYBOX_APPLETS) {
+                symlinkForce(busyboxLib.absolutePath, File(binDir, applet))
+            }
+
+            for ((soname, libName) in GLIBC_SHIM_LIBS) {
+                val src = File(nativeDir, libName)
+                if (src.exists()) {
+                    symlinkForce(src.absolutePath, File(ompLibDir, soname))
+                }
+            }
+            if (ompLib.exists()) {
+                symlinkForce(ompLib.absolutePath, File(ompBinDir, "omp"))
+            }
+            if (piNativesLib.exists()) {
+                val localBinDir = File(homeDir, ".local/bin")
+                localBinDir.mkdirs()
+                symlinkForce(
+                    piNativesLib.absolutePath,
+                    File(ompBinDir, "pi_natives.linux-arm64.node"),
+                )
+                symlinkForce(
+                    piNativesLib.absolutePath,
+                    File(ompLibDir, "pi_natives.linux-arm64.node"),
+                )
+                symlinkForce(
+                    piNativesLib.absolutePath,
+                    File(localBinDir, "pi_natives.linux-arm64.node"),
+                )
+            }
+
             extractAssetDir(context, "vakhta-omp-extension", ompExtDir)
             extractAssetFile(context, "terminfo/x/xterm-256color", terminfoFile)
             extractAssetFile(context, "ca-certificates.crt", caBundleFile)
@@ -311,10 +326,18 @@ object LocalShellEnv {
             } else {
                 ""
             }
+        val kernelBanner =
+            try {
+                val uts = Os.uname()
+                "${uts.release} ${uts.machine}"
+            } catch (_: Throwable) {
+                "linux aarch64"
+            }
+        val escapedKernelBanner = kernelBanner.replace("'", "'\\''")
         val rcBody =
             ompFnBlock +
                 """
-                printf '\033[1;32mvakhta\033[0m local Android Linux (\033[36m%s\033[0m)\n' "$(uname -r) $(uname -m)"
+                printf '\033[1;32mvakhta\033[0m local Android Linux (\033[36m%s\033[0m)\n' '$escapedKernelBanner'
                 printf '  VPN:           %b\n' '$vpnStatusLine'
                 printf '  Control plane: %b\n' '$cpStatusLine'
                 """
@@ -377,20 +400,19 @@ object LocalShellEnv {
 
     private fun symlinkForce(targetPath: String, linkFile: File) {
         try {
-            if (linkFile.exists() || isSymlink(linkFile)) {
+            val existing =
+                try {
+                    Os.readlink(linkFile.absolutePath)
+                } catch (_: Throwable) {
+                    null
+                }
+            if (existing == targetPath) return
+            if (existing != null || linkFile.exists()) {
                 linkFile.delete()
             }
             Os.symlink(targetPath, linkFile.absolutePath)
         } catch (_: Throwable) {}
     }
-
-    private fun isSymlink(file: File): Boolean =
-        try {
-            Os.lstat(file.absolutePath)
-            true
-        } catch (_: Throwable) {
-            false
-        }
 
     private fun extractAssetDir(context: Context, assetDir: String, destDir: File) {
         val entries =

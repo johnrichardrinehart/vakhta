@@ -105,6 +105,8 @@ class Vt100Terminal(
 
     private var parseState = ParseState.TEXT
     private val escBuf = StringBuilder()
+    private val csiParams = IntArray(16)
+    private var csiParamCount = 0
     private var dirtyListener: (() -> Unit)? = null
 
     private data class SavedCursor(val cx: Int, val cy: Int, val style: CellStyle)
@@ -124,22 +126,7 @@ class Vt100Terminal(
     fun reset() {
         val notify: (() -> Unit)?
         synchronized(lock) {
-            scrollback.clear()
-            inAltScreen = false
-            savedMainGrid = null
-            savedAltState = null
-            grid = newGrid(cols, rows)
-            cursorX = 0
-            cursorY = 0
-            scrollTop = 0
-            scrollBottom = rows - 1
-            style = DEFAULT_STYLE
-            cursorVisible = true
-            applicationCursorKeys = false
-            bracketedPasteMode = false
-            autoWrap = true
-            syncDepth = 0
-            pendingWrap = false
+            resetLocked()
             parseState = ParseState.TEXT
             escBuf.setLength(0)
             notify = dirtyListener
@@ -217,7 +204,8 @@ class Vt100Terminal(
                                         i++
                                     } else {
                                         cp = code
-                                        glyph = ch.toString()
+                                        glyph =
+                                            if (code < 128) ASCII_STRINGS[code] else ch.toString()
                                     }
                                     putCodePoint(cp, glyph)
                                 }
@@ -289,7 +277,7 @@ class Vt100Terminal(
                     }
                     ParseState.CSI -> {
                         if (code in 0x40..0x7E) {
-                            handleCsi(escBuf.toString(), ch, replies)
+                            handleCsi(ch, replies)
                             parseState = ParseState.TEXT
                         } else {
                             escBuf.append(ch)
@@ -316,8 +304,13 @@ class Vt100Terminal(
 
     fun snapshot(): RenderSnapshot =
         synchronized(lock) {
-            val sbCopy = if (inAltScreen) emptyList() else scrollback.map { it.copyOf() }
-            val gridCopy = grid.map { it.copyOf() }
+            // Scrollback rows are immutable once pushed in scrollUp(), so only the row list is
+            // copied here while active grid rows are deep-copied.
+            val sbCopy = if (inAltScreen) emptyList() else ArrayList(scrollback)
+            val gridCopy = ArrayList<Array<Cell>>(grid.size)
+            for (r in grid.indices) {
+                gridCopy.add(grid[r].copyOf())
+            }
             RenderSnapshot(
                 cols = cols,
                 rows = rows,
@@ -470,28 +463,73 @@ class Vt100Terminal(
         }
     }
 
-    private fun handleCsi(rawParams: String, cmd: Char, replies: MutableList<String>) {
-        val isPrivate = rawParams.startsWith("?")
-        val cleaned =
-            if (rawParams.isNotEmpty() && rawParams[0] in charArrayOf('?', '>', '=', '<')) {
-                rawParams.substring(1)
-            } else {
-                rawParams
+    private fun parseCsiParams(startIdx: Int): Boolean {
+        csiParamCount = 0
+        val len = escBuf.length
+        if (startIdx >= len) return true
+        var i = startIdx
+        while (true) {
+            if (csiParamCount >= csiParams.size) return false
+            var value = 0
+            var hasDigits = false
+            var valid = true
+            while (i < len) {
+                val c = escBuf[i]
+                if (c == ';') break
+                if (c == ':') return false
+                if (c in '0'..'9') {
+                    value = value * 10 + (c.code - '0'.code)
+                    hasDigits = true
+                } else {
+                    valid = false
+                }
+                i++
             }
-        val parts = if (cleaned.isEmpty()) emptyList() else cleaned.split(';')
-        fun param(idx: Int, def: Int = 0): Int = parts.getOrNull(idx)?.toIntOrNull() ?: def
+            csiParams[csiParamCount++] = if (hasDigits && valid) value else -1
+            if (i >= len) break
+            i++ // skip ';'
+        }
+        return true
+    }
+
+    private fun csiParam(idx: Int, def: Int = 0): Int {
+        if (idx >= csiParamCount) return def
+        val v = csiParams[idx]
+        return if (v >= 0) v else def
+    }
+
+    private fun handleCsi(cmd: Char, replies: MutableList<String>) {
+        val len = escBuf.length
+        val first = if (len > 0) escBuf[0] else '\u0000'
+        val isPrivate = first == '?'
+        val startIdx = if (first == '?' || first == '>' || first == '=' || first == '<') 1 else 0
+
+        if (!isPrivate && cmd == 'm') {
+            if (parseCsiParams(startIdx)) {
+                pendingWrap = false
+                handleSgrFromParams()
+            } else {
+                pendingWrap = false
+                val cleaned = if (startIdx == 0) escBuf.toString() else escBuf.substring(startIdx)
+                handleSgrExtended(if (cleaned.isEmpty()) emptyList() else cleaned.split(';'))
+            }
+            return
+        }
+
+        parseCsiParams(startIdx)
 
         if (isPrivate) {
             if (cmd == 'h' || cmd == 'l') {
                 val enable = cmd == 'h'
-                for (part in parts) {
-                    when (part.toIntOrNull()) {
+                for (i in 0 until csiParamCount) {
+                    val p = csiParams[i]
+                    when (p) {
                         1 -> applicationCursorKeys = enable
                         7 -> autoWrap = enable
                         25 -> cursorVisible = enable
                         47,
                         1047,
-                        1049 -> setAltScreen(enable, saveCursor = part == "1049")
+                        1049 -> setAltScreen(enable, saveCursor = p == 1049)
                         2004 -> bracketedPasteMode = enable
                         2026 -> {
                             syncDepth =
@@ -505,27 +543,27 @@ class Vt100Terminal(
 
         pendingWrap = false
         when (cmd) {
-            'A' -> cursorY = (cursorY - param(0, 1).coerceAtLeast(1)).coerceAtLeast(scrollTop)
-            'B' -> cursorY = (cursorY + param(0, 1).coerceAtLeast(1)).coerceAtMost(scrollBottom)
-            'C' -> cursorX = (cursorX + param(0, 1).coerceAtLeast(1)).coerceAtMost(cols - 1)
-            'D' -> cursorX = (cursorX - param(0, 1).coerceAtLeast(1)).coerceAtLeast(0)
+            'A' -> cursorY = (cursorY - csiParam(0, 1).coerceAtLeast(1)).coerceAtLeast(scrollTop)
+            'B' -> cursorY = (cursorY + csiParam(0, 1).coerceAtLeast(1)).coerceAtMost(scrollBottom)
+            'C' -> cursorX = (cursorX + csiParam(0, 1).coerceAtLeast(1)).coerceAtMost(cols - 1)
+            'D' -> cursorX = (cursorX - csiParam(0, 1).coerceAtLeast(1)).coerceAtLeast(0)
             'E' -> {
                 cursorX = 0
-                cursorY = (cursorY + param(0, 1).coerceAtLeast(1)).coerceAtMost(scrollBottom)
+                cursorY = (cursorY + csiParam(0, 1).coerceAtLeast(1)).coerceAtMost(scrollBottom)
             }
             'F' -> {
                 cursorX = 0
-                cursorY = (cursorY - param(0, 1).coerceAtLeast(1)).coerceAtLeast(scrollTop)
+                cursorY = (cursorY - csiParam(0, 1).coerceAtLeast(1)).coerceAtLeast(scrollTop)
             }
-            'G' -> cursorX = (param(0, 1) - 1).coerceIn(0, cols - 1)
-            'd' -> cursorY = (param(0, 1) - 1).coerceIn(0, rows - 1)
+            'G' -> cursorX = (csiParam(0, 1) - 1).coerceIn(0, cols - 1)
+            'd' -> cursorY = (csiParam(0, 1) - 1).coerceIn(0, rows - 1)
             'H',
             'f' -> {
-                cursorY = (param(0, 1) - 1).coerceIn(0, rows - 1)
-                cursorX = (param(1, 1) - 1).coerceIn(0, cols - 1)
+                cursorY = (csiParam(0, 1) - 1).coerceIn(0, rows - 1)
+                cursorX = (csiParam(1, 1) - 1).coerceIn(0, cols - 1)
             }
             'J' -> {
-                when (param(0, 0)) {
+                when (csiParam(0, 0)) {
                     0 -> {
                         for (c in cursorX until cols) grid[cursorY][c] = blankCell(style)
                         for (r in cursorY + 1 until rows) grid[r] = makeRow(cols, style)
@@ -537,21 +575,21 @@ class Vt100Terminal(
                     2,
                     3 -> {
                         grid = newGrid(cols, rows)
-                        if (param(0, 0) == 3 && !inAltScreen) {
+                        if (csiParam(0, 0) == 3 && !inAltScreen) {
                             scrollback.clear()
                         }
                     }
                 }
             }
             'K' -> {
-                when (param(0, 0)) {
+                when (csiParam(0, 0)) {
                     0 -> for (c in cursorX until cols) grid[cursorY][c] = blankCell(style)
                     1 -> for (c in 0..cursorX) grid[cursorY][c] = blankCell(style)
                     2 -> grid[cursorY] = makeRow(cols, style)
                 }
             }
             'L' -> {
-                val n = param(0, 1).coerceAtLeast(1)
+                val n = csiParam(0, 1).coerceAtLeast(1)
                 if (cursorY in scrollTop..scrollBottom) {
                     repeat(n) {
                         grid.removeAt(scrollBottom)
@@ -560,7 +598,7 @@ class Vt100Terminal(
                 }
             }
             'M' -> {
-                val n = param(0, 1).coerceAtLeast(1)
+                val n = csiParam(0, 1).coerceAtLeast(1)
                 if (cursorY in scrollTop..scrollBottom) {
                     repeat(n) {
                         grid.removeAt(cursorY)
@@ -569,7 +607,7 @@ class Vt100Terminal(
                 }
             }
             'P' -> {
-                val n = param(0, 1).coerceAtLeast(1).coerceAtMost(cols - cursorX)
+                val n = csiParam(0, 1).coerceAtLeast(1).coerceAtMost(cols - cursorX)
                 val row = grid[cursorY]
                 for (c in cursorX until cols - n) {
                     row[c] = row[c + n]
@@ -579,7 +617,7 @@ class Vt100Terminal(
                 }
             }
             '@' -> {
-                val n = param(0, 1).coerceAtLeast(1).coerceAtMost(cols - cursorX)
+                val n = csiParam(0, 1).coerceAtLeast(1).coerceAtMost(cols - cursorX)
                 val row = grid[cursorY]
                 for (c in cols - 1 downTo cursorX + n) {
                     row[c] = row[c - n]
@@ -589,18 +627,20 @@ class Vt100Terminal(
                 }
             }
             'X' -> {
-                val n = param(0, 1).coerceAtLeast(1)
+                val n = csiParam(0, 1).coerceAtLeast(1)
                 val end = (cursorX + n).coerceAtMost(cols)
                 for (c in cursorX until end) {
                     grid[cursorY][c] = blankCell(style)
                 }
             }
-            'S' -> scrollUp(param(0, 1).coerceAtLeast(1))
-            'T' -> scrollDown(param(0, 1).coerceAtLeast(1))
+            'S' -> scrollUp(csiParam(0, 1).coerceAtLeast(1))
+            'T' -> scrollDown(csiParam(0, 1).coerceAtLeast(1))
             'r' -> {
-                val top = (param(0, 1) - 1).coerceAtLeast(0)
+                val top = (csiParam(0, 1) - 1).coerceAtLeast(0)
                 val bot =
-                    ((if (parts.size >= 2) param(1, rows) else rows) - 1).coerceAtMost(rows - 1)
+                    ((if (csiParamCount >= 2) csiParam(1, rows) else rows) - 1).coerceAtMost(
+                        rows - 1
+                    )
                 if (top < bot) {
                     scrollTop = top
                     scrollBottom = bot
@@ -617,16 +657,15 @@ class Vt100Terminal(
                 cursorY = savedCursor.cy.coerceIn(0, rows - 1)
                 style = savedCursor.style
             }
-            'm' -> handleSgr(parts)
             'n' -> {
-                if (param(0, 0) == 6) {
+                if (csiParam(0, 0) == 6) {
                     replies.add("\u001B[${cursorY + 1};${cursorX + 1}R")
-                } else if (param(0, 0) == 5) {
+                } else if (csiParam(0, 0) == 5) {
                     replies.add("\u001B[0n")
                 }
             }
             'c' -> {
-                if (rawParams.isEmpty() || rawParams == "0") {
+                if (len == 0 || (len == 1 && first == '0')) {
                     replies.add("\u001B[?1;2c")
                 }
             }
@@ -660,7 +699,60 @@ class Vt100Terminal(
         }
     }
 
-    private fun handleSgr(rawParts: List<String>) {
+    private fun handleSgrFromParams() {
+        if (csiParamCount == 0) {
+            style = DEFAULT_STYLE
+            return
+        }
+        var fg = style.fg
+        var bg = style.bg
+        var flags = style.flags
+
+        var i = 0
+        while (i < csiParamCount) {
+            when (val c = csiParam(i, 0)) {
+                0 -> {
+                    fg = COLOR_DEFAULT
+                    bg = COLOR_DEFAULT
+                    flags = 0
+                }
+                1 -> flags = flags or FLAG_BOLD
+                2 -> flags = flags or FLAG_DIM
+                3 -> flags = flags or FLAG_ITALIC
+                4 -> flags = flags or FLAG_UNDERLINE
+                7 -> flags = flags or FLAG_INVERSE
+                9 -> flags = flags or FLAG_STRIKE
+                22 -> flags = flags and (FLAG_BOLD or FLAG_DIM).inv()
+                23 -> flags = flags and FLAG_ITALIC.inv()
+                24 -> flags = flags and FLAG_UNDERLINE.inv()
+                27 -> flags = flags and FLAG_INVERSE.inv()
+                29 -> flags = flags and FLAG_STRIKE.inv()
+                in 30..37 -> fg = ANSI16[c - 30]
+                39 -> fg = COLOR_DEFAULT
+                in 40..47 -> bg = ANSI16[c - 40]
+                49 -> bg = COLOR_DEFAULT
+                in 90..97 -> fg = ANSI16[8 + (c - 90)]
+                in 100..107 -> bg = ANSI16[8 + (c - 100)]
+                38,
+                48 -> {
+                    val mode = csiParam(i + 1, -1)
+                    if (mode == 5 && i + 2 < csiParamCount) {
+                        val color = color256(csiParam(i + 2, 0))
+                        if (c == 38) fg = color else bg = color
+                        i += 2
+                    } else if (mode == 2 && i + 4 < csiParamCount) {
+                        val color = rgb(csiParam(i + 2, 0), csiParam(i + 3, 0), csiParam(i + 4, 0))
+                        if (c == 38) fg = color else bg = color
+                        i += 4
+                    }
+                }
+            }
+            i++
+        }
+        applyStyle(fg, bg, flags)
+    }
+
+    private fun handleSgrExtended(rawParts: List<String>) {
         if (rawParts.isEmpty()) {
             style = DEFAULT_STYLE
             return
@@ -735,7 +827,16 @@ class Vt100Terminal(
             }
             i++
         }
-        style = CellStyle(fg = fg, bg = bg, flags = flags)
+        applyStyle(fg, bg, flags)
+    }
+
+    private fun applyStyle(fg: Int, bg: Int, flags: Int) {
+        style =
+            when {
+                fg == COLOR_DEFAULT && bg == COLOR_DEFAULT && flags == 0 -> DEFAULT_STYLE
+                fg == style.fg && bg == style.bg && flags == style.flags -> style
+                else -> CellStyle(fg = fg, bg = bg, flags = flags)
+            }
     }
 
     private fun newGrid(c: Int, r: Int): MutableList<Array<Cell>> =
@@ -779,6 +880,7 @@ class Vt100Terminal(
 
         val DEFAULT_STYLE = CellStyle()
         private val BLANK_DEFAULT_CELL = Cell(" ", DEFAULT_STYLE, 1, false)
+        private val ASCII_STRINGS = Array(128) { it.toChar().toString() }
 
         // Catppuccin Mocha palette matching tabnet/web/vt100.js.
         val ANSI16: IntArray =

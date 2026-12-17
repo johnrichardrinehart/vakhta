@@ -52,6 +52,7 @@ private constructor(
     private val writeLock = Any()
     private val rng = SecureRandom()
     private val closed = AtomicBoolean(false)
+    private val closedNotified = AtomicBoolean(false)
 
     val isOpen: Boolean
         get() = !closed.get() && !socket.isClosed
@@ -282,7 +283,7 @@ private constructor(
                     } finally {
                         closed.set(true)
                         closeSocketQuietly()
-                        listener.onClosed(this, closeCode, closeReason)
+                        notifyClosedOnce(closeCode, closeReason)
                     }
                 },
                 threadName,
@@ -301,6 +302,12 @@ private constructor(
     private fun closeQuietlyAndNotify(code: Int, reason: String) {
         if (closed.compareAndSet(false, true)) {
             closeSocketQuietly()
+            notifyClosedOnce(code, reason)
+        }
+    }
+
+    private fun notifyClosedOnce(code: Int, reason: String) {
+        if (closedNotified.compareAndSet(false, true)) {
             listener.onClosed(this, code, reason)
         }
     }
@@ -336,6 +343,7 @@ private constructor(
             headers: Map<String, String> = emptyMap(),
             threadName: String = "vakhta-ws",
             protectSocket: ((Socket) -> Unit)? = null,
+            resolveHost: (String) -> Array<InetAddress> = InetAddress::getAllByName,
         ): Rfc6455WebSocket {
             val uri = URI(url)
             val scheme = uri.scheme?.lowercase() ?: throw IOException("Missing scheme in $url")
@@ -354,7 +362,8 @@ private constructor(
             val rawPath = uri.rawPath.orEmpty().ifEmpty { "/" }
             val pathAndQuery = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
 
-            val rawSock = connectTcpWithFallback(host, port, connectTimeoutMs, protectSocket)
+            val rawSock =
+                connectTcpWithFallback(host, port, connectTimeoutMs, protectSocket, resolveHost)
             val socket: Socket =
                 if (secure) {
                     try {
@@ -397,7 +406,7 @@ private constructor(
                 req.append("Connection: Upgrade\r\n")
                 req.append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
                 req.append("Sec-WebSocket-Version: 13\r\n")
-                req.append("User-Agent: vakhta-android/0.1\r\n")
+                req.append("User-Agent: vakhta-android/0.2\r\n")
                 for ((k, v) in headers) {
                     req.append(k).append(": ").append(v).append("\r\n")
                 }
@@ -414,7 +423,7 @@ private constructor(
                 val statusCode = parseStatusCode(statusLine)
 
                 var acceptHeader: String? = null
-                var contentLength = 0
+                var contentLength = -1
                 for (i in 1 until lines.size) {
                     val line = lines[i]
                     val colon = line.indexOf(':')
@@ -424,24 +433,42 @@ private constructor(
                         if (name == "sec-websocket-accept") {
                             acceptHeader = value
                         } else if (name == "content-length") {
-                            contentLength = value.toIntOrNull()?.coerceIn(0, 16 * 1024) ?: 0
+                            contentLength = value.toIntOrNull()?.coerceIn(0, 16 * 1024) ?: -1
                         }
                     }
                 }
 
                 if (statusCode != 101) {
                     val errBody =
-                        if (contentLength > 0) {
-                            val buf = ByteArray(contentLength)
-                            var got = 0
-                            while (got < contentLength) {
-                                val n = buffered.read(buf, got, contentLength - got)
-                                if (n <= 0) break
-                                got += n
+                        when {
+                            contentLength > 0 -> {
+                                val buf = ByteArray(contentLength)
+                                var got = 0
+                                while (got < contentLength) {
+                                    val n = buffered.read(buf, got, contentLength - got)
+                                    if (n <= 0) break
+                                    got += n
+                                }
+                                String(buf, 0, got, StandardCharsets.UTF_8)
                             }
-                            String(buf, 0, got, StandardCharsets.UTF_8)
-                        } else {
-                            ""
+                            contentLength == 0 -> ""
+                            else -> {
+                                try {
+                                    socket.soTimeout = minOf(connectTimeoutMs, 1_500)
+                                } catch (_: IOException) {}
+                                val buf = ByteArray(4 * 1024)
+                                var got = 0
+                                try {
+                                    while (got < buf.size) {
+                                        val n = buffered.read(buf, got, buf.size - got)
+                                        if (n <= 0) break
+                                        got += n
+                                    }
+                                } catch (_: IOException) {
+                                    // Return whatever error bytes arrived before timeout/reset.
+                                }
+                                String(buf, 0, got, StandardCharsets.UTF_8)
+                            }
                         }
                     throw HandshakeRejectedException(
                         statusCode = statusCode,
@@ -474,17 +501,20 @@ private constructor(
             port: Int,
             connectTimeoutMs: Int,
             protectSocket: ((Socket) -> Unit)?,
+            resolveHost: (String) -> Array<InetAddress>,
         ): Socket {
-            val addrs = InetAddress.getAllByName(host)
+            val addrs = resolveHost(host)
             if (addrs.isEmpty()) {
                 throw IOException("No addresses resolved for $host")
             }
+            val perAddrTimeout =
+                if (addrs.size > 1) minOf(connectTimeoutMs, 4_000) else connectTimeoutMs
             var lastErr: IOException? = null
             for (addr in addrs) {
                 val sock = Socket()
                 try {
                     protectSocket?.invoke(sock)
-                    sock.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+                    sock.connect(InetSocketAddress(addr, port), perAddrTimeout)
                     return sock
                 } catch (e: IOException) {
                     lastErr = e

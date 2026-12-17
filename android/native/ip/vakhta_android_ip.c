@@ -284,14 +284,13 @@ static int cmd_route_netlink(int family_filter, bool color) {
     }
 
     char buf[32768];
-    bool printed_any = false;
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, (unsigned int)n); nlh = NLMSG_NEXT(nlh, n)) {
             if (nlh->nlmsg_type == NLMSG_DONE) {
                 close(fd);
-                return printed_any ? 0 : 0;
+                return 0;
             }
             if (nlh->nlmsg_type == NLMSG_ERROR) {
                 struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
@@ -341,7 +340,6 @@ static int cmd_route_netlink(int family_filter, bool color) {
             }
             if (src_s[0]) printf(" src %s", src_s);
             putchar('\n');
-            printed_any = true;
         }
     }
     close(fd);

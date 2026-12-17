@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import android.util.Log
 import dev.johnrinehart.vakhta.core.Rfc6455WebSocket
+import dev.johnrinehart.vakhta.core.TabnetUrls
 import dev.johnrinehart.vakhta.core.UdpRelayFrame
 import java.io.File
 import java.io.RandomAccessFile
@@ -163,7 +164,6 @@ class VakhtaVpnService : VpnService() {
                     false
                 } else {
                     nebulaPid = pid
-                    activeOverlayIp = overlayCidr
                     true
                 }
             }
@@ -250,9 +250,16 @@ class VakhtaVpnService : VpnService() {
         if (parts.size != 2) return -1
         val peerIp = parts[0]
         val peerPort = parts[1].toIntOrNull() ?: return -1
+        val peerHeader =
+            try {
+                UdpRelayFrame.encodeHeader(peerIp, peerPort)
+            } catch (_: Throwable) {
+                return -1
+            }
+        val loopback = InetAddress.getLoopbackAddress()
         val sock =
             try {
-                DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+                DatagramSocket(0, loopback)
             } catch (_: Throwable) {
                 return -1
             }
@@ -267,6 +274,8 @@ class VakhtaVpnService : VpnService() {
             relayRunning.set(true)
         }
         val nebulaPeerPort = AtomicInteger(0)
+        val preConnectLock = Any()
+        val preConnectQueue = ArrayDeque<ByteArray>(MAX_PRECONNECT_PACKETS)
 
         val connector =
             Thread(
@@ -290,7 +299,7 @@ class VakhtaVpnService : VpnService() {
                                             DatagramPacket(
                                                 decoded.payload,
                                                 decoded.payload.size,
-                                                InetAddress.getByName("127.0.0.1"),
+                                                loopback,
                                                 dstPort,
                                             )
                                         sock.send(pkt)
@@ -340,10 +349,38 @@ class VakhtaVpnService : VpnService() {
                                 } catch (_: Throwable) {}
                                 return@Thread
                             }
+                            val pendingFrames =
+                                synchronized(preConnectLock) {
+                                    if (preConnectQueue.isEmpty()) {
+                                        emptyList()
+                                    } else {
+                                        ArrayList(preConnectQueue).also { preConnectQueue.clear() }
+                                    }
+                                }
+                            for (frame in pendingFrames) {
+                                if (!ws.isOpen) break
+                                ws.sendBinary(frame)
+                            }
                             Log.i(TAG, "UDP relay WebSocket connected for $peerIp:$peerPort")
                             closedLatch.await()
                         } catch (e: InterruptedException) {
                             break
+                        } catch (e: Rfc6455WebSocket.HandshakeRejectedException) {
+                            Log.w(
+                                TAG,
+                                "UDP relay WebSocket rejected: HTTP ${e.statusCode} ${e.message}",
+                                e,
+                            )
+                            if (e.statusCode == 401 || e.statusCode == 403) {
+                                if (relayRunning.get() && gen == tunnelGen) {
+                                    val detail =
+                                        TabnetUrls.parseErrorBody(e.responseBody, e.statusCode)
+                                    reportStopped(
+                                        "UDP relay rejected (HTTP ${e.statusCode}): $detail"
+                                    )
+                                }
+                                break
+                            }
                         } catch (e: Throwable) {
                             Log.w(
                                 TAG,
@@ -398,11 +435,22 @@ class VakhtaVpnService : VpnService() {
                             val pkt = DatagramPacket(buf, buf.size)
                             sock.receive(pkt)
                             nebulaPeerPort.set(pkt.port)
+                            val frame = UdpRelayFrame.encodeWithHeader(peerHeader, buf, pkt.length)
                             val ws = relayWs
                             if (ws != null && ws.isOpen) {
-                                val payload = buf.copyOf(pkt.length)
-                                val frame = UdpRelayFrame.encode(peerIp, peerPort, payload)
                                 ws.sendBinary(frame)
+                            } else {
+                                synchronized(preConnectLock) {
+                                    val curWs = relayWs
+                                    if (curWs != null && curWs.isOpen) {
+                                        curWs.sendBinary(frame)
+                                    } else {
+                                        if (preConnectQueue.size >= MAX_PRECONNECT_PACKETS) {
+                                            preConnectQueue.removeFirst()
+                                        }
+                                        preConnectQueue.addLast(frame)
+                                    }
+                                }
                             }
                         }
                     } catch (_: Throwable) {}
@@ -423,10 +471,22 @@ class VakhtaVpnService : VpnService() {
         val wasActive = tunPfd != null || nebulaPid > 1
         tunnelGen++
         relayRunning.set(false)
-        try {
-            relayWs?.close(1000, "vpn stopped")
-        } catch (_: Throwable) {}
+        val wsToClose = relayWs
         relayWs = null
+        if (wsToClose != null) {
+            Thread(
+                    {
+                        try {
+                            wsToClose.close(1000, "vpn stopped")
+                        } catch (_: Throwable) {}
+                    },
+                    "vakhta-ws-close",
+                )
+                .apply {
+                    isDaemon = true
+                    start()
+                }
+        }
         relayConnectorThread?.interrupt()
         relayConnectorThread = null
         try {
@@ -441,7 +501,6 @@ class VakhtaVpnService : VpnService() {
             tunPfd?.close()
         } catch (_: Throwable) {}
         tunPfd = null
-        activeOverlayIp = null
         return wasActive
     }
 
@@ -455,6 +514,7 @@ class VakhtaVpnService : VpnService() {
 
     companion object {
         private const val TAG = "VakhtaVpnService"
+        private const val MAX_PRECONNECT_PACKETS = 16
         const val ACTION_START = "dev.johnrinehart.vakhta.VPN_START"
         const val ACTION_STOP = "dev.johnrinehart.vakhta.VPN_STOP"
         const val EXTRA_OVERLAY_CIDR = "overlay_cidr"
@@ -464,10 +524,6 @@ class VakhtaVpnService : VpnService() {
         const val EXTRA_LIGHTHOUSE_ENDPOINT = "lighthouse_endpoint"
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_RELAY_TICKET = "relay_ticket"
-
-        @Volatile
-        var activeOverlayIp: String? = null
-            private set
 
         fun start(
             context: Context,
@@ -494,9 +550,9 @@ class VakhtaVpnService : VpnService() {
         }
 
         fun stop(context: Context) {
-            val intent =
-                Intent(context, VakhtaVpnService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            try {
+                context.stopService(Intent(context, VakhtaVpnService::class.java))
+            } catch (_: Throwable) {}
         }
     }
 }

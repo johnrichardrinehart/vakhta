@@ -66,6 +66,7 @@ class TerminalView(
         }
     private val bgPaint = Paint()
     private val cursorPaint = Paint()
+    private val runText = StringBuilder(128)
 
     private val regularTypeface = Typeface.MONOSPACE
     private val boldTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -290,11 +291,71 @@ class TerminalView(
     private inner class TerminalInputConnection(targetView: View) :
         BaseInputConnection(targetView, false) {
         private var composingText: String = ""
+        private val recentSent = StringBuilder(64)
+
+        private fun recordSent(str: String) {
+            if (str.isEmpty()) return
+            for (ch in str) {
+                if (ch == '\r' || ch == '\n' || ch.code < 0x20 || ch == '\u007F') {
+                    recentSent.setLength(0)
+                } else {
+                    recentSent.append(ch)
+                }
+            }
+            if (recentSent.length > 64) {
+                var cut = recentSent.length - 64
+                if (cut < recentSent.length && Character.isLowSurrogate(recentSent[cut])) {
+                    cut++
+                }
+                recentSent.delete(0, cut)
+            }
+        }
+
+        private fun popRecentCodePoints(count: Int) {
+            var remaining = count
+            while (remaining > 0 && recentSent.isNotEmpty()) {
+                val lastIdx = recentSent.length - 1
+                val drop =
+                    if (
+                        lastIdx >= 1 &&
+                            Character.isLowSurrogate(recentSent[lastIdx]) &&
+                            Character.isHighSurrogate(recentSent[lastIdx - 1])
+                    ) {
+                        2
+                    } else {
+                        1
+                    }
+                recentSent.setLength(recentSent.length - drop)
+                remaining--
+            }
+        }
+
+        private fun utf16CharsToBackspaces(utf16Count: Int): Int {
+            var remainingChars = utf16Count
+            var codePoints = 0
+            while (remainingChars > 0 && recentSent.isNotEmpty()) {
+                val lastIdx = recentSent.length - 1
+                val isPair =
+                    lastIdx >= 1 &&
+                        Character.isLowSurrogate(recentSent[lastIdx]) &&
+                        Character.isHighSurrogate(recentSent[lastIdx - 1])
+                if (isPair) {
+                    recentSent.setLength(recentSent.length - 2)
+                    remainingChars = (remainingChars - 2).coerceAtLeast(0)
+                } else {
+                    recentSent.setLength(recentSent.length - 1)
+                    remainingChars--
+                }
+                codePoints++
+            }
+            return codePoints + remainingChars
+        }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             composingText = ""
             val str = text?.toString().orEmpty()
             if (str.isNotEmpty()) {
+                recordSent(str)
                 dispatchTextFromIme(str)
             }
             return true
@@ -309,12 +370,28 @@ class TerminalView(
             while (common < minLen && composingText[common] == next[common]) {
                 common++
             }
-            val deletions = composingText.length - common
+            if (
+                common > 0 &&
+                    common < composingText.length &&
+                    Character.isLowSurrogate(composingText[common]) &&
+                    Character.isHighSurrogate(composingText[common - 1])
+            ) {
+                common--
+            }
+            val deletions =
+                if (common < composingText.length) {
+                    Character.codePointCount(composingText, common, composingText.length)
+                } else {
+                    0
+                }
             if (deletions > 0) {
+                popRecentCodePoints(deletions)
                 dispatchRawInput("\u007F".repeat(deletions))
             }
             if (next.length > common) {
-                dispatchTextFromIme(next.substring(common))
+                val added = next.substring(common)
+                recordSent(added)
+                dispatchTextFromIme(added)
             }
             composingText = next
             return true
@@ -328,7 +405,10 @@ class TerminalView(
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             composingText = ""
             if (beforeLength > 0) {
-                dispatchRawInput("\u007F".repeat(beforeLength))
+                val backspaces = utf16CharsToBackspaces(beforeLength)
+                if (backspaces > 0) {
+                    dispatchRawInput("\u007F".repeat(backspaces))
+                }
             }
             if (afterLength > 0) {
                 dispatchRawInput("\u001B[3~".repeat(afterLength))
@@ -339,7 +419,17 @@ class TerminalView(
         override fun deleteSurroundingTextInCodePoints(
             beforeLength: Int,
             afterLength: Int,
-        ): Boolean = deleteSurroundingText(beforeLength, afterLength)
+        ): Boolean {
+            composingText = ""
+            if (beforeLength > 0) {
+                popRecentCodePoints(beforeLength)
+                dispatchRawInput("\u007F".repeat(beforeLength))
+            }
+            if (afterLength > 0) {
+                dispatchRawInput("\u001B[3~".repeat(afterLength))
+            }
+            return true
+        }
 
         override fun replaceText(
             start: Int,
@@ -351,10 +441,14 @@ class TerminalView(
             composingText = ""
             val deletions = (end - start).coerceAtLeast(0)
             if (deletions > 0) {
-                dispatchRawInput("\u007F".repeat(deletions))
+                val backspaces = utf16CharsToBackspaces(deletions)
+                if (backspaces > 0) {
+                    dispatchRawInput("\u007F".repeat(backspaces))
+                }
             }
             val str = text.toString()
             if (str.isNotEmpty()) {
+                recordSent(str)
                 dispatchTextFromIme(str)
             }
             return true
@@ -522,6 +616,11 @@ class TerminalView(
         if (scrollOffsetPx > cellHeight) {
             val linesUp = (scrollOffsetPx / cellHeight).roundToInt()
             val badge = "↑ $linesUp"
+            textPaint.typeface = boldTypeface
+            textPaint.color = 0xFFE6E8F0.toInt()
+            textPaint.alpha = 255
+            textPaint.isUnderlineText = false
+            textPaint.isStrikeThruText = false
             cursorPaint.color = 0xCC1D4273.toInt()
             val bw = textPaint.measureText(badge) + dp(14f)
             val bh = cellHeight + dp(6f)
@@ -536,11 +635,6 @@ class TerminalView(
                 dp(6f).toFloat(),
                 cursorPaint,
             )
-            textPaint.typeface = boldTypeface
-            textPaint.color = 0xFFE6E8F0.toInt()
-            textPaint.alpha = 255
-            textPaint.isUnderlineText = false
-            textPaint.isStrikeThruText = false
             canvas.drawText(badge, bx + dp(7f), by + cellBaseline + dp(2f), textPaint)
         }
     }
@@ -554,7 +648,7 @@ class TerminalView(
     ) {
         if (firstRow > lastRow) return
         val scrollbackCount = snap.scrollback.size
-        val runText = StringBuilder(snap.cols)
+        runText.ensureCapacity(snap.cols)
         for (absRow in firstRow..lastRow) {
             val rowCells =
                 if (absRow < scrollbackCount) {
@@ -775,6 +869,4 @@ class TerminalView(
         }
         return true
     }
-
-    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
 }

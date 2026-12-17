@@ -29,80 +29,36 @@ class ApiException(val statusCode: Int, message: String) : IOException(message)
 object TabnetClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 15_000
-    private const val USER_AGENT = "vakhta-android/0.1"
+    private const val USER_AGENT = "vakhta-android/0.2"
 
-    fun fetchKnockConfig(serverUrl: String): KnockConfig {
-        val conn = openConnection(TabnetUrls.knockConfigUrl(serverUrl), "GET")
-        try {
-            val status = conn.responseCode
-            val body = readBody(conn, status)
-            if (status !in 200..299) {
-                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
-            }
-            return KnockConfig.fromJson(body)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    fun fetchKnockConfig(serverUrl: String): KnockConfig =
+        KnockConfig.fromJson(requestJson(TabnetUrls.knockConfigUrl(serverUrl), "GET"))
 
-    fun submitKnock(serverUrl: String, request: KnockRequest): KnockSubmitResponse {
-        val conn = openConnection(TabnetUrls.knockSubmitUrl(serverUrl), "POST")
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        try {
-            val payload = request.toJson().toByteArray(StandardCharsets.UTF_8)
-            conn.outputStream.use { it.write(payload) }
-            val status = conn.responseCode
-            val body = readBody(conn, status)
-            if (status !in 200..299) {
-                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
-            }
-            return KnockSubmitResponse.fromJson(body)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    fun submitKnock(serverUrl: String, request: KnockRequest): KnockSubmitResponse =
+        KnockSubmitResponse.fromJson(
+            requestJson(TabnetUrls.knockSubmitUrl(serverUrl), "POST", jsonBody = request.toJson())
+        )
 
-    fun requestDeviceChallenge(serverUrl: String, fingerprint: String): DeviceChallengeResponse {
-        val conn = openConnection(TabnetUrls.deviceChallengeUrl(serverUrl), "POST")
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        try {
-            val payload =
-                MiniJson.stringify(linkedMapOf("public_key_fingerprint" to fingerprint))
-                    .toByteArray(StandardCharsets.UTF_8)
-            conn.outputStream.use { it.write(payload) }
-            val status = conn.responseCode
-            val body = readBody(conn, status)
-            if (status !in 200..299) {
-                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
-            }
-            return DeviceChallengeResponse.fromJson(body)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    fun requestDeviceChallenge(serverUrl: String, fingerprint: String): DeviceChallengeResponse =
+        DeviceChallengeResponse.fromJson(
+            requestJson(
+                TabnetUrls.deviceChallengeUrl(serverUrl),
+                "POST",
+                jsonBody = MiniJson.stringify(linkedMapOf("public_key_fingerprint" to fingerprint)),
+            )
+        )
 
     fun exchangeDeviceChallenge(
         serverUrl: String,
         request: DeviceExchangeRequest,
-    ): DeviceExchangeResponse {
-        val conn = openConnection(TabnetUrls.deviceExchangeUrl(serverUrl), "POST")
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        try {
-            val payload = request.toJson().toByteArray(StandardCharsets.UTF_8)
-            conn.outputStream.use { it.write(payload) }
-            val status = conn.responseCode
-            val body = readBody(conn, status)
-            if (status !in 200..299) {
-                throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
-            }
-            return DeviceExchangeResponse.fromJson(body)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    ): DeviceExchangeResponse =
+        DeviceExchangeResponse.fromJson(
+            requestJson(
+                TabnetUrls.deviceExchangeUrl(serverUrl),
+                "POST",
+                jsonBody = request.toJson(),
+            )
+        )
 
     fun sendDisconnectBeacon(serverUrl: String, requestId: String, secret: String) {
         val url = TabnetUrls.knockDisconnectUrl(serverUrl, requestId, secret)
@@ -208,22 +164,41 @@ object TabnetClient {
         serverUrl: String,
         requestId: String,
         grantToken: String,
-    ): TabClientCredentials {
-        val conn = openConnection(TabnetUrls.knockCredentialsUrl(serverUrl, requestId), "POST")
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("X-Tab-Grant-Token", grantToken)
+    ): TabClientCredentials =
+        TabClientCredentials.fromJson(
+            requestJson(
+                url = TabnetUrls.knockCredentialsUrl(serverUrl, requestId),
+                method = "POST",
+                jsonBody = MiniJson.stringify(linkedMapOf("grant_token" to grantToken)),
+                extraHeaders = mapOf("X-Tab-Grant-Token" to grantToken),
+            )
+        )
+
+    private fun requestJson(
+        url: String,
+        method: String,
+        jsonBody: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String {
+        val conn = openConnection(url, method)
+        for ((k, v) in extraHeaders) {
+            conn.setRequestProperty(k, v)
+        }
+        if (jsonBody != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+        }
         try {
-            val payload =
-                MiniJson.stringify(linkedMapOf("grant_token" to grantToken))
-                    .toByteArray(StandardCharsets.UTF_8)
-            conn.outputStream.use { it.write(payload) }
+            if (jsonBody != null) {
+                val payload = jsonBody.toByteArray(StandardCharsets.UTF_8)
+                conn.outputStream.use { it.write(payload) }
+            }
             val status = conn.responseCode
             val body = readBody(conn, status)
             if (status !in 200..299) {
                 throw ApiException(status, TabnetUrls.parseErrorBody(body, status))
             }
-            return TabClientCredentials.fromJson(body)
+            return body
         } finally {
             conn.disconnect()
         }

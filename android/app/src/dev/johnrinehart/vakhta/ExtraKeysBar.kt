@@ -16,7 +16,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.johnrinehart.vakhta.core.TerminalKey
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
  * Mobile terminal extra-keys bar docked directly above the soft keyboard.
@@ -84,57 +83,36 @@ class ExtraKeysBar(
     private var downX = 0f
     private var downY = 0f
     private var verticalSwipeHandled = false
+    private var cancelActiveRepeat: (() -> Unit)? = null
 
     private val stackedRows: List<List<KeyDef>> =
         listOf(
-            listOf(
-                KeyDef("ESC", KeyAction.Special(TerminalKey.ESCAPE)),
-                KeyDef("TAB", KeyAction.Special(TerminalKey.TAB)),
-                KeyDef("CTRL", KeyAction.ToggleCtrl, KeyTone.MODIFIER),
-                KeyDef("ALT", KeyAction.ToggleAlt, KeyTone.MODIFIER),
-                KeyDef("^C", KeyAction.Raw("\u0003"), KeyTone.ACCENT),
-                KeyDef("^D", KeyAction.Raw("\u0004"), KeyTone.ACCENT),
-                KeyDef("^L", KeyAction.Raw("\u000C"), KeyTone.ACCENT),
-            ),
-            listOf(
-                KeyDef("←", KeyAction.Special(TerminalKey.LEFT), KeyTone.ARROW),
-                KeyDef("↓", KeyAction.Special(TerminalKey.DOWN), KeyTone.ARROW),
-                KeyDef("↑", KeyAction.Special(TerminalKey.UP), KeyTone.ARROW),
-                KeyDef("→", KeyAction.Special(TerminalKey.RIGHT), KeyTone.ARROW),
-                KeyDef("HOME", KeyAction.Special(TerminalKey.HOME)),
-                KeyDef("END", KeyAction.Special(TerminalKey.END)),
-            ),
-            listOf(
-                KeyDef("PGUP", KeyAction.Special(TerminalKey.PAGE_UP)),
-                KeyDef("PGDN", KeyAction.Special(TerminalKey.PAGE_DOWN)),
-                KeyDef("^]", KeyAction.Raw("\u001D"), KeyTone.ACCENT),
-                KeyDef("PASTE", KeyAction.Paste),
-                KeyDef("A-", KeyAction.FontStep(-1.0f)),
-                KeyDef("A+", KeyAction.FontStep(1.0f)),
-            ),
+            listOf(KEY_ESC, KEY_TAB, KEY_CTRL, KEY_ALT, KEY_CTRL_C, KEY_CTRL_D, KEY_CTRL_L),
+            listOf(KEY_LEFT, KEY_DOWN, KEY_UP, KEY_RIGHT, KEY_HOME, KEY_END),
+            listOf(KEY_PGUP, KEY_PGDN, KEY_CTRL_RB, KEY_PASTE, KEY_FONT_DOWN, KEY_FONT_UP),
         )
 
     private val singleRowKeys: List<KeyDef> =
         listOf(
-            KeyDef("ESC", KeyAction.Special(TerminalKey.ESCAPE)),
-            KeyDef("TAB", KeyAction.Special(TerminalKey.TAB)),
-            KeyDef("CTRL", KeyAction.ToggleCtrl, KeyTone.MODIFIER),
-            KeyDef("ALT", KeyAction.ToggleAlt, KeyTone.MODIFIER),
-            KeyDef("←", KeyAction.Special(TerminalKey.LEFT), KeyTone.ARROW),
-            KeyDef("↓", KeyAction.Special(TerminalKey.DOWN), KeyTone.ARROW),
-            KeyDef("↑", KeyAction.Special(TerminalKey.UP), KeyTone.ARROW),
-            KeyDef("→", KeyAction.Special(TerminalKey.RIGHT), KeyTone.ARROW),
-            KeyDef("^C", KeyAction.Raw("\u0003"), KeyTone.ACCENT),
-            KeyDef("^D", KeyAction.Raw("\u0004"), KeyTone.ACCENT),
-            KeyDef("^L", KeyAction.Raw("\u000C"), KeyTone.ACCENT),
-            KeyDef("^]", KeyAction.Raw("\u001D"), KeyTone.ACCENT),
-            KeyDef("HOME", KeyAction.Special(TerminalKey.HOME)),
-            KeyDef("END", KeyAction.Special(TerminalKey.END)),
-            KeyDef("PGUP", KeyAction.Special(TerminalKey.PAGE_UP)),
-            KeyDef("PGDN", KeyAction.Special(TerminalKey.PAGE_DOWN)),
-            KeyDef("PASTE", KeyAction.Paste),
-            KeyDef("A-", KeyAction.FontStep(-1.0f)),
-            KeyDef("A+", KeyAction.FontStep(1.0f)),
+            KEY_ESC,
+            KEY_TAB,
+            KEY_CTRL,
+            KEY_ALT,
+            KEY_LEFT,
+            KEY_DOWN,
+            KEY_UP,
+            KEY_RIGHT,
+            KEY_CTRL_C,
+            KEY_CTRL_D,
+            KEY_CTRL_L,
+            KEY_CTRL_RB,
+            KEY_HOME,
+            KEY_END,
+            KEY_PGUP,
+            KEY_PGDN,
+            KEY_PASTE,
+            KEY_FONT_DOWN,
+            KEY_FONT_UP,
         )
 
     init {
@@ -232,6 +210,12 @@ class ExtraKeysBar(
 
         applyLayoutMode(animate = false)
         refreshModifierVisuals()
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelActiveRepeat?.invoke()
+        cancelActiveRepeat = null
+        super.onDetachedFromWindow()
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -343,9 +327,57 @@ class ExtraKeysBar(
                             marginEnd = dp(5f)
                         }
                 }
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    dispatchAction(def.action)
+                if (def.tone == KeyTone.ARROW) {
+                    isClickable = true
+                    var repeated = false
+                    val repeatRunnable =
+                        object : Runnable {
+                            override fun run() {
+                                if (!repeated) {
+                                    repeated = true
+                                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                }
+                                dispatchAction(def.action)
+                                postDelayed(this, ARROW_REPEAT_INTERVAL_MS)
+                            }
+                        }
+                    val stopRepeat = {
+                        removeCallbacks(repeatRunnable)
+                        isPressed = false
+                    }
+                    setOnTouchListener { v, ev ->
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                cancelActiveRepeat?.invoke()
+                                repeated = false
+                                v.isPressed = true
+                                cancelActiveRepeat = stopRepeat
+                                v.postDelayed(repeatRunnable, ARROW_REPEAT_DELAY_MS)
+                                true
+                            }
+                            MotionEvent.ACTION_UP -> {
+                                stopRepeat()
+                                if (cancelActiveRepeat === stopRepeat) cancelActiveRepeat = null
+                                if (!repeated) {
+                                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    dispatchAction(def.action)
+                                    v.performClick()
+                                }
+                                true
+                            }
+                            MotionEvent.ACTION_CANCEL -> {
+                                stopRepeat()
+                                if (cancelActiveRepeat === stopRepeat) cancelActiveRepeat = null
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } else {
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        dispatchAction(def.action)
+                    }
                 }
             }
         when (def.action) {
@@ -374,19 +406,41 @@ class ExtraKeysBar(
     }
 
     private fun refreshModifierVisuals() {
-        val ctrlBg = if (ctrlArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
-        val ctrlFg = context.getColor(if (ctrlArmed) R.color.accent else R.color.text)
-        for (btn in ctrlButtons) {
-            btn.setBackgroundResource(ctrlBg)
-            btn.setTextColor(ctrlFg)
-        }
-        val altBg = if (altArmed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
-        val altFg = context.getColor(if (altArmed) R.color.accent else R.color.text)
-        for (btn in altButtons) {
-            btn.setBackgroundResource(altBg)
-            btn.setTextColor(altFg)
+        applyModifierVisuals(ctrlButtons, ctrlArmed)
+        applyModifierVisuals(altButtons, altArmed)
+    }
+
+    private fun applyModifierVisuals(buttons: List<TextView>, armed: Boolean) {
+        val bg = if (armed) R.drawable.bg_extra_key_active else R.drawable.bg_extra_key
+        val fg = context.getColor(if (armed) R.color.accent else R.color.text)
+        for (btn in buttons) {
+            btn.setBackgroundResource(bg)
+            btn.setTextColor(fg)
         }
     }
 
-    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
+    companion object {
+        private const val ARROW_REPEAT_DELAY_MS = 320L
+        private const val ARROW_REPEAT_INTERVAL_MS = 55L
+
+        private val KEY_ESC = KeyDef("ESC", KeyAction.Special(TerminalKey.ESCAPE))
+        private val KEY_TAB = KeyDef("TAB", KeyAction.Special(TerminalKey.TAB))
+        private val KEY_CTRL = KeyDef("CTRL", KeyAction.ToggleCtrl, KeyTone.MODIFIER)
+        private val KEY_ALT = KeyDef("ALT", KeyAction.ToggleAlt, KeyTone.MODIFIER)
+        private val KEY_CTRL_C = KeyDef("^C", KeyAction.Raw("\u0003"), KeyTone.ACCENT)
+        private val KEY_CTRL_D = KeyDef("^D", KeyAction.Raw("\u0004"), KeyTone.ACCENT)
+        private val KEY_CTRL_L = KeyDef("^L", KeyAction.Raw("\u000C"), KeyTone.ACCENT)
+        private val KEY_CTRL_RB = KeyDef("^]", KeyAction.Raw("\u001D"), KeyTone.ACCENT)
+        private val KEY_LEFT = KeyDef("←", KeyAction.Special(TerminalKey.LEFT), KeyTone.ARROW)
+        private val KEY_DOWN = KeyDef("↓", KeyAction.Special(TerminalKey.DOWN), KeyTone.ARROW)
+        private val KEY_UP = KeyDef("↑", KeyAction.Special(TerminalKey.UP), KeyTone.ARROW)
+        private val KEY_RIGHT = KeyDef("→", KeyAction.Special(TerminalKey.RIGHT), KeyTone.ARROW)
+        private val KEY_HOME = KeyDef("HOME", KeyAction.Special(TerminalKey.HOME))
+        private val KEY_END = KeyDef("END", KeyAction.Special(TerminalKey.END))
+        private val KEY_PGUP = KeyDef("PGUP", KeyAction.Special(TerminalKey.PAGE_UP))
+        private val KEY_PGDN = KeyDef("PGDN", KeyAction.Special(TerminalKey.PAGE_DOWN))
+        private val KEY_PASTE = KeyDef("PASTE", KeyAction.Paste)
+        private val KEY_FONT_DOWN = KeyDef("A-", KeyAction.FontStep(-1.0f))
+        private val KEY_FONT_UP = KeyDef("A+", KeyAction.FontStep(1.0f))
+    }
 }

@@ -82,31 +82,21 @@ data class KnockConfig(
 }
 
 object DeviceKeyFormat {
-    fun spkiDerToPem(der: ByteArray): String {
-        val b64 = Base64.getEncoder().encodeToString(der)
-        val sb = StringBuilder()
-        sb.append("-----BEGIN PUBLIC KEY-----\n")
-        var idx = 0
-        while (idx < b64.length) {
-            val end = (idx + 64).coerceAtMost(b64.length)
-            sb.append(b64, idx, end).append('\n')
-            idx = end
-        }
-        sb.append("-----END PUBLIC KEY-----\n")
-        return sb.toString()
-    }
+    fun spkiDerToPem(der: ByteArray): String = derToPem("PUBLIC KEY", der)
 
-    fun certDerToPem(der: ByteArray): String {
+    fun certDerToPem(der: ByteArray): String = derToPem("CERTIFICATE", der)
+
+    private fun derToPem(label: String, der: ByteArray): String {
         val b64 = Base64.getEncoder().encodeToString(der)
-        val sb = StringBuilder()
-        sb.append("-----BEGIN CERTIFICATE-----\n")
+        val sb = StringBuilder(b64.length + b64.length / 64 + label.length * 2 + 28)
+        sb.append("-----BEGIN ").append(label).append("-----\n")
         var idx = 0
         while (idx < b64.length) {
             val end = (idx + 64).coerceAtMost(b64.length)
             sb.append(b64, idx, end).append('\n')
             idx = end
         }
-        sb.append("-----END CERTIFICATE-----\n")
+        sb.append("-----END ").append(label).append("-----\n")
         return sb.toString()
     }
 
@@ -431,16 +421,6 @@ data class RelayTicketPayload(
             }
         }
     }
-}
-
-object ShellClientMessage {
-    fun input(data: String): String =
-        MiniJson.stringify(linkedMapOf("type" to "input", "data" to data))
-
-    fun resize(cols: Int, rows: Int): String =
-        MiniJson.stringify(linkedMapOf("type" to "resize", "cols" to cols, "rows" to rows))
-
-    fun ping(): String = MiniJson.stringify(linkedMapOf("type" to "ping"))
 }
 
 data class KnockProfile(

@@ -12,6 +12,6 @@ class VakhtaApp : Application() {
     override fun onCreate() {
         super.onCreate()
         profileStore = ProfileStore(this)
-        controller = SessionController(this)
+        controller = SessionController(this, profileStore)
     }
 }
