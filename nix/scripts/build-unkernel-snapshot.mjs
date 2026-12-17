@@ -1,6 +1,6 @@
 // Reproducible build-time unkernel VM snapshot generator.
 //
-// Boots unkernel (4-CPU SMP) with vakhta-guest.erofs mounted read-only at
+// Boots unkernel (1-CPU default) with vakhta-guest.erofs mounted read-only at
 // /opt/vakhta, starts unmodified upstream `omp` inside `vakhta _omp-hold`
 // with zero secrets, verifies live interactive keystroke responsiveness,
 // triggers a JSC GC compaction pass, captures `vm.snapshot({ stop: true,
@@ -17,7 +17,7 @@ const UNKERNEL_DIR = process.env.UNKERNEL_DIR;
 const EROFS_PATH = process.env.EROFS_PATH;
 const OUT_DIR = process.env.OUT_DIR;
 const OMP_VERSION = process.env.OMP_VERSION || "unknown";
-const CPUS = Number(process.env.SNAP_CPUS || 4);
+const CPUS = Number(process.env.SNAP_CPUS || 1);
 const MEMORY_MIB = Number(process.env.SNAP_MEMORY_MIB || 1024);
 
 if (!UNKERNEL_DIR || !EROFS_PATH || !OUT_DIR) {

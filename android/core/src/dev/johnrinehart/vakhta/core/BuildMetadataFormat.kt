@@ -20,6 +20,8 @@ data class BuildInfoSnapshot(
         get() =
             if (gitDirty && !gitShortRev.endsWith("-dirty")) "$gitShortRev-dirty" else gitShortRev
 
+    fun badgeText(): String = "v$versionName · $formattedRev"
+
     fun compactTooltipText(): String =
         "vakhta $versionName ($versionCode) · $formattedRev · $commitTimestampUtc"
 

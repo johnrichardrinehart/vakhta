@@ -11,6 +11,7 @@
       <div class="topbar-left">
         <span class="brand-dot" id="connDot" title="Shell connection"></span>
         <span class="hud-ttl" id="hudTtl" title="Remaining grant time"></span>
+        <span class="version-badge" id="hudVersion" hidden></span>
         <span class="hud-conn-state" id="hudConnState" hidden></span>
       </div>
       <div class="topbar-right">
@@ -28,7 +29,10 @@
 
     <main id="onboardView" class="onboard-wrap">
       <section class="card" id="knockCard">
-        <h1>Request Shell Access</h1>
+        <div class="card-header">
+          <h1>Request Shell Access</h1>
+          <span class="version-badge" id="onboardVersion" hidden></span>
+        </div>
 
         <div class="profiles-bar">
           <select id="profileSelect" aria-label="Saved profiles">

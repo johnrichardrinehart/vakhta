@@ -44,6 +44,32 @@
         else
           { };
 
+      rawLastMod = inputs.self.lastModifiedDate or "19700101000000";
+      commitTimestampUtc =
+        if builtins.stringLength rawLastMod == 14 then
+          "${builtins.substring 0 4 rawLastMod}-${builtins.substring 4 2 rawLastMod}-${
+            builtins.substring 6 2 rawLastMod
+          }T${builtins.substring 8 2 rawLastMod}:${builtins.substring 10 2 rawLastMod}:${
+            builtins.substring 12 2 rawLastMod
+          }Z"
+        else
+          rawLastMod;
+      gitShortRev = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
+      gitFullRev = inputs.self.rev or inputs.self.dirtyRev or "unknown";
+      gitDirty = !(inputs.self ? rev);
+      webVersionJson = pkgs.writeText "vakhta-web-version.json" (
+        builtins.toJSON {
+          version = "0.1.0";
+          inherit
+            gitShortRev
+            gitFullRev
+            gitDirty
+            commitTimestampUtc
+            ;
+          ompVersion = guestUserland.ompVersion or null;
+        }
+      );
+
       androidBundle =
         if system == "x86_64-linux" then
           let
@@ -182,6 +208,7 @@
               cp "$goroot/misc/wasm/wasm_exec.js" "$out/wasm_exec.js"
             fi
             cp web/index.html web/app.js web/relay-net.js web/vm-worker.js web/vt100.js web/styles.css "$out/"
+            cp "${webVersionJson}" "$out/version.json"
             ${pkgs.lib.optionalString (system == "x86_64-linux") ''
               mkdir -p "$out/unkernel"
               cp -rL "${guestUserland.unkernel-web}/." "$out/unkernel/"

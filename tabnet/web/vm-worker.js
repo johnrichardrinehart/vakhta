@@ -1,6 +1,5 @@
-// Dedicated Web Worker hosting unkernel SMP (all available host CPUs up to
-// unkernel's MAX_CPUS) off the main UI thread, pre-booted on page load so the
-// guest Linux shell starts immediately upon authorization.
+// Dedicated Web Worker hosting unkernel off the main UI thread, pre-restored
+// on page load so the guest Linux shell starts immediately upon authorization.
 
 import {
   bundledKernelUrl,
@@ -113,7 +112,7 @@ async function tryRestoreSnapshot(netBackend) {
   const snap = decodeSnapshot(rawSnapBytes);
   const restoredVm = await createKernel({
     restore: snap,
-    cpus: snap.cpus || meta.cpus || 4,
+    cpus: snap.cpus || meta.cpus || 1,
     jit: true,
     net: netBackend,
     disks: [disk],

@@ -273,6 +273,7 @@ private fun testBuildMetadataFormatting() {
             compileSdk = "36",
             hardwareSummary = "StrongBox · sha256:abcdef123456…",
         )
+    assertEquals("v0.1.0 · 1604bbd", clean.badgeText())
     assertEquals(
         "vakhta 0.1.0 (2) · 1604bbd · 2026-12-09T15:52:00Z",
         clean.compactTooltipText(),
@@ -286,6 +287,7 @@ private fun testBuildMetadataFormatting() {
     assertTrue(detail.contains("hw key: StrongBox · sha256:abcdef123456…"))
 
     val dirty = clean.copy(gitDirty = true, hardwareSummary = null)
+    assertEquals("v0.1.0 · 1604bbd-dirty", dirty.badgeText())
     assertTrue(dirty.compactTooltipText().contains("1604bbd-dirty"))
     assertFalse(dirty.detailedTooltipText(ZoneId.of("UTC")).contains("hw key:"))
 }

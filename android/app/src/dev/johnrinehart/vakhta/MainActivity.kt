@@ -237,14 +237,32 @@ class MainActivity : Activity(), SessionController.Listener {
         hudTtl =
             TextView(this).apply {
                 typeface = Typeface.MONOSPACE
-                textSize = 12.5f
+                textSize = 12f
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(getColor(R.color.muted))
+            }
+
+        val hudVersion =
+            TextView(this).apply {
+                text = currentBuildInfo().badgeText()
+                typeface = Typeface.MONOSPACE
+                textSize = 10f
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(getColor(R.color.muted))
+                setOnClickListener { toggleBuildInfoTooltip(this) }
+            }
+
+        val hudStatusCol =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 layoutParams =
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginEnd = dp(6f)
                     }
+                addView(hudTtl)
+                addView(hudVersion)
             }
 
         val kbBtn =
@@ -274,7 +292,7 @@ class MainActivity : Activity(), SessionController.Listener {
             }
 
         bar.addView(connDot)
-        bar.addView(hudTtl)
+        bar.addView(hudStatusCol)
         bar.addView(kbBtn, wrapWithEndMargin(dp(6f)))
         bar.addView(permsBtn, wrapWithEndMargin(dp(6f)))
         bar.addView(disconnectBtn)
@@ -324,6 +342,16 @@ class MainActivity : Activity(), SessionController.Listener {
                 typeface = Typeface.MONOSPACE
                 textSize = 11.5f
                 setTextColor(getColor(R.color.muted))
+            }
+        )
+        titleCol.addView(
+            TextView(this).apply {
+                text = currentBuildInfo().badgeText()
+                typeface = Typeface.MONOSPACE
+                textSize = 10.5f
+                setTextColor(getColor(R.color.cyan))
+                setPadding(0, dp(2f), 0, 0)
+                setOnClickListener { toggleBuildInfoTooltip(infoBtn) }
             }
         )
         infoBtn =

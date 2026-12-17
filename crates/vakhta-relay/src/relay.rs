@@ -1329,7 +1329,7 @@ const TABNET_ASSET_SECURITY_HEADERS: &str = "Accept-Ranges: bytes\r\n\
     Cross-Origin-Resource-Policy: same-origin\r\n";
 
 fn cache_control_for_tabnet_asset(rel_path: &Path, target: &str) -> &'static str {
-    if rel_path == Path::new("vakhta-vm.snap.meta.json") {
+    if rel_path == Path::new("vakhta-vm.snap.meta.json") || rel_path == Path::new("version.json") {
         "no-store"
     } else if target.contains("?v=") {
         "public, max-age=31536000, immutable"
@@ -1566,6 +1566,23 @@ async fn handle_tabnet_asset(
                 if_none_match,
                 range_header,
                 bytes,
+            )
+            .await
+        }
+        None if rel_path == Path::new("version.json") => {
+            let fallback = serde_json::to_vec(&serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "gitShortRev": "embedded",
+                "gitDirty": false,
+            }))?;
+            write_asset_headers_and_slice(
+                stream,
+                is_head,
+                content_type,
+                cache_control,
+                if_none_match,
+                range_header,
+                &fallback,
             )
             .await
         }
@@ -2713,6 +2730,10 @@ mod tests {
             "/tabnet/vakhta-vm.snap.meta.json",
         );
         assert_eq!(meta_cc, "no-store");
+        assert_eq!(
+            cache_control_for_tabnet_asset(Path::new("version.json"), "/tabnet/version.json"),
+            "no-store"
+        );
         // no-store must never short-circuit to 304 even on matching ETag.
         match plan_tabnet_asset_response(
             "application/json",

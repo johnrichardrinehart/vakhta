@@ -31,6 +31,7 @@
     topbar: document.getElementById("topbar"),
     connDot: document.getElementById("connDot"),
     hudTtl: document.getElementById("hudTtl"),
+    hudVersion: document.getElementById("hudVersion"),
     hudConnState: document.getElementById("hudConnState"),
     permsBtn: document.getElementById("permsBtn"),
     permsPopover: document.getElementById("permsPopover"),
@@ -38,6 +39,7 @@
 
     onboardView: document.getElementById("onboardView"),
     knockCard: document.getElementById("knockCard"),
+    onboardVersion: document.getElementById("onboardVersion"),
     profileSelect: document.getElementById("profileSelect"),
     profileNameInput: document.getElementById("profileNameInput"),
     saveProfileBtn: document.getElementById("saveProfileBtn"),
@@ -1287,7 +1289,41 @@
     });
   }
 
+  async function loadVersionBadge() {
+    try {
+      const resp = await fetch("/tabnet/version.json", { cache: "no-store" });
+      if (!resp.ok) return;
+      const meta = await resp.json();
+      if (!meta || typeof meta !== "object") return;
+      const version = meta.version || "0.1.0";
+      const rawRev = meta.gitShortRev || "unknown";
+      const rev =
+        meta.gitDirty && !String(rawRev).endsWith("-dirty")
+          ? `${rawRev}-dirty`
+          : String(rawRev);
+      const label = `v${version} · ${rev}`;
+      const details = [`vakhta web v${version}`, `commit: ${rev}`];
+      if (meta.gitFullRev && meta.gitFullRev !== "unknown") {
+        details.push(`sha: ${meta.gitFullRev}`);
+      }
+      if (meta.commitTimestampUtc) {
+        details.push(`built: ${meta.commitTimestampUtc}`);
+      }
+      if (meta.ompVersion) {
+        details.push(`omp: v${meta.ompVersion}`);
+      }
+      const tooltip = details.join("\n");
+      for (const el of [els.hudVersion, els.onboardVersion]) {
+        if (!el) continue;
+        el.textContent = label;
+        el.title = tooltip;
+        el.hidden = false;
+      }
+    } catch (_) {}
+  }
+
   async function boot() {
+    loadVersionBadge();
     try {
       ensureGuestWorker();
     } catch (_) {}

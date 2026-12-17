@@ -576,9 +576,10 @@ let
     tar -xzf "${unkernelTarball}" --strip-components=2 -C "$out" package/dist/web.mjs package/dist/_chunks package/dist/unkernel.wasm
   '';
 
-  # Pre-warmed 4-CPU SMP unkernel VM snapshot with unmodified upstream omp
-  # already initialized and idle in RAM (zero secrets). Restores in browser
-  # tabs in < 1s so `omp` reaches its interactive ready state in < 0.3s.
+  # Pre-warmed 1-CPU unkernel VM snapshot with unmodified upstream omp
+  # already initialized and idle in RAM (zero secrets). Using 1 vCPU avoids
+  # SMP spinlock lock-holder preemption under host load while restoring in
+  # browser tabs in < 1s so `omp` reaches its interactive ready state in < 0.3s.
   vakhta-vm-snapshot =
     pkgs.runCommand "vakhta-vm-snapshot-${ompAarch64.version}"
       {
@@ -589,12 +590,13 @@ let
         export EROFS_PATH="${vakhta-guest-erofs}/vakhta-guest.erofs"
         export OUT_DIR="$out"
         export OMP_VERSION="${ompAarch64.version}"
-        export SNAP_CPUS="4"
+        export SNAP_CPUS="1"
         export SNAP_MEMORY_MIB="1024"
         node "${../scripts/build-unkernel-snapshot.mjs}"
       '';
 in
 {
+  ompVersion = ompAarch64.version;
   inherit
     vakhta-cli-aarch64-static
     ompGlibcShim

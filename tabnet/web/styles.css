@@ -64,6 +64,17 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.version-badge {
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  border-radius: 999px;
+  padding: 0.08rem 0.45rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .hud-conn-state {
   font-size: 11px;
   color: var(--yellow);
@@ -226,9 +237,22 @@ body {
   padding: 1.4rem 1.6rem;
 }
 
+.card-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
 .card h1 {
   margin: 0 0 0.5rem 0;
   font-size: 18px;
+}
+
+.card-header h1 {
+  margin: 0;
 }
 
 .muted {
