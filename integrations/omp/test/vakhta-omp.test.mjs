@@ -1600,28 +1600,13 @@ if (cmd === "mcp") {
     }
   });
 
-  it("defers eager llm-shim when VAKHTA_ENV_FILE is missing and reloads routes on SIGCONT", async () => {
+  it("registers in-memory snapshot placeholder when VAKHTA_ENV_FILE is missing and replaces it on SIGCONT without refreshProvider", async () => {
     const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-sigcont-"));
     try {
       const logPath = join(dir, "calls.jsonl");
       const mockBin = createMockVakhtaBin(dir, logPath);
       const envFile = join(dir, "env.sh");
-      const ompAgentDir = join(dir, ".omp", "agent");
-      mkdirSync(ompAgentDir, { recursive: true });
-      const placeholderModelsPath = join(ompAgentDir, "models.yml");
-      writeFileSync(
-        placeholderModelsPath,
-        [
-          "providers:",
-          "  vakhta:",
-          "    baseUrl: https://10.78.0.1:8443/v1",
-          "    api: openai-completions",
-          "    apiKey: vakhta-mtls",
-          "    models:",
-          "      - id: default",
-          "",
-        ].join("\n"),
-      );
+      const routesStamp = join(dir, "routes-loaded");
       const registeredProviders = new Map();
       const setModels = [];
       const refreshProviderCalls = [];
@@ -1635,24 +1620,32 @@ if (cmd === "mcp") {
         harness.ctx.model = model;
         return true;
       };
-      harness.ctx.model = { provider: "vakhta", id: "default" };
+      harness.ctx.model = {
+        provider: "vakhta",
+        id: "claude-opus-5-5",
+        api: "anthropic-messages",
+        baseUrl: "http://127.0.0.1:41234/s/llm-gateway/r/claude-pro-max",
+      };
+      let providerModelsCalls = 0;
       harness.ctx.modelRegistry = {
         async refreshProvider(providerId, mode) {
           refreshProviderCalls.push({ providerId, mode });
         },
+        getProviderModels(provider) {
+          providerModelsCalls += 1;
+          const cfg = registeredProviders.get(provider);
+          if (!cfg) return [];
+          return (cfg.models || []).map((m) => ({
+            provider,
+            id: m.id,
+            api: m.api || cfg.api,
+            baseUrl: m.baseUrl || cfg.baseUrl,
+          }));
+        },
         getAll() {
-          const all = [];
-          for (const [provider, cfg] of registeredProviders.entries()) {
-            for (const m of cfg.models || []) {
-              all.push({
-                provider,
-                id: m.id,
-                api: m.api || cfg.api,
-                baseUrl: m.baseUrl || cfg.baseUrl,
-              });
-            }
-          }
-          return all;
+          throw new Error(
+            "selectPreferredOmpModel must use getProviderModels instead of getAll() to avoid #ensureFullSnapshot()",
+          );
         },
       };
 
@@ -1660,15 +1653,31 @@ if (cmd === "mcp") {
         bin: mockBin,
         homeDir: dir,
         envFile,
-        env: { HOME: dir, VAKHTA_ENV_FILE: envFile },
+        env: {
+          HOME: dir,
+          VAKHTA_ENV_FILE: envFile,
+          VAKHTA_SNAPSHOT_PLACEHOLDER: "1",
+          VAKHTA_SNAPSHOT_BASE_URL:
+            "http://127.0.0.1:41234/s/llm-gateway/r/claude-pro-max",
+          VAKHTA_LLM_SHIM_BIND: "127.0.0.1:41234",
+          VAKHTA_ROUTES_STAMP: routesStamp,
+        },
         eagerProvider: true,
         eagerShimTimeoutMs: 4000,
       });
 
       try {
         await harness.emit("session_start", {});
-        // Missing envFile skipped eager llm-shim spawn cleanly at snapshot build time.
-        assert.equal(registeredProviders.size, 0);
+        // Missing envFile registers only the in-memory placeholder at snapshot build time.
+        assert.deepEqual(
+          registeredProviders.get("vakhta")?.models?.map((m) => m.id),
+          ["claude-opus-5-5"],
+        );
+        assert.equal(
+          registeredProviders.get("vakhta")?.baseUrl,
+          "http://127.0.0.1:41234/s/llm-gateway/r/claude-pro-max",
+        );
+        assert.equal(existsSync(routesStamp), false);
 
         // Stage per-tab credentials after restore and signal SIGCONT.
         writeFileSync(
@@ -1677,19 +1686,18 @@ if (cmd === "mcp") {
         );
         process.kill(process.pid, "SIGCONT");
 
-        await waitFor(() => registeredProviders.has("vakhta"), 4000);
-        await waitFor(
-          () => setModels.some((m) => m.id === "claude-opus-5-5"),
-          4000,
+        await waitFor(() => existsSync(routesStamp), 4000);
+        assert.deepEqual(refreshProviderCalls, []);
+        // Matching placeholder id/api/baseUrl skips both modelRegistry lookup and pi.setModel().
+        assert.equal(providerModelsCalls, 0);
+        assert.equal(setModels.length, 0);
+        assert.equal(
+          registeredProviders.get("vakhta")?.apiKey,
+          "vakhta-local-mock",
         );
-        assert.equal(existsSync(placeholderModelsPath), false);
-        assert.deepEqual(refreshProviderCalls, [
-          { providerId: "vakhta", mode: "offline" },
-        ]);
-        assert.ok(
-          setModels.some(
-            (m) => m.provider === "vakhta" && m.id === "claude-opus-5-5",
-          ),
+        assert.deepEqual(
+          registeredProviders.get("vakhta")?.models?.map((m) => m.id),
+          ["claude-opus-5-5", "claude-sonnet-5-5"],
         );
       } finally {
         await harness.emit("session_shutdown", {});

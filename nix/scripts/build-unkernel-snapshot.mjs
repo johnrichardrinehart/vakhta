@@ -113,7 +113,6 @@ const prep = await vm.exec("sh", [
     "chmod 0700 /run/vakhta-creds /run/vakhta /run/vakhta-warm",
     "mount -t erofs -o ro /dev/wda /opt/vakhta",
     "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\n' > /root/.omp/agent/config.yml",
-    "printf 'providers:\\n  vakhta:\\n    baseUrl: https://10.78.0.1:8443/v1\\n    api: openai-completions\\n    apiKey: vakhta-mtls\\n    models:\\n      - id: default\\n' > /root/.omp/agent/models.yml",
   ].join(" && "),
 ]);
 if (prep.exitCode !== 0) {
@@ -137,6 +136,9 @@ const holderStart = await vm.exec("sh", [
     "export CURL_CA_BUNDLE=/opt/vakhta/etc/ssl/certs/ca-certificates.crt",
     "export VAKHTA_AUTO_SESSION=1",
     "export VAKHTA_ENV_FILE=/run/vakhta/env.sh",
+    "export VAKHTA_SNAPSHOT_PLACEHOLDER=1",
+    "export VAKHTA_LLM_SHIM_BIND=127.0.0.1:41973",
+    "export VAKHTA_ROUTES_STAMP=/run/vakhta-warm/routes-loaded",
     "export VAKHTA_SNAPSHOT_GC=1",
     "export PI_OFFLINE=1",
     "export PI_SKIP_VERSION_CHECK=1",

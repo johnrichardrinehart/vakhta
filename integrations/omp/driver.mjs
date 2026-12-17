@@ -365,11 +365,19 @@ export function selectPreferredOmpModel(
   preferredModel,
 ) {
   if (!modelRegistry || !Array.isArray(registeredProviders)) return null;
-  const all =
-    typeof modelRegistry.getAll === "function" ? modelRegistry.getAll() : [];
-  const candidates = all.filter((m) =>
-    registeredProviders.includes(m?.provider),
-  );
+  let candidates = [];
+  if (typeof modelRegistry.getProviderModels === "function") {
+    for (const provider of registeredProviders) {
+      const list = modelRegistry.getProviderModels(provider);
+      if (Array.isArray(list)) candidates.push(...list);
+    }
+  } else if (typeof modelRegistry.getAvailableForProviders === "function") {
+    const list = modelRegistry.getAvailableForProviders(registeredProviders);
+    if (Array.isArray(list)) candidates = list;
+  } else if (typeof modelRegistry.getAll === "function") {
+    const all = modelRegistry.getAll();
+    candidates = all.filter((m) => registeredProviders.includes(m?.provider));
+  }
   if (candidates.length === 0) return null;
 
   const pref = String(preferredModel ?? "").trim();

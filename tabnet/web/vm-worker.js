@@ -101,9 +101,10 @@ async function tryRestoreSnapshot(netBackend) {
     throw new Error("snapshot metadata incomplete");
   }
   const snapUrl = `/tabnet/vakhta-vm.snap.gz?v=${encodeURIComponent(meta.snapSha256)}`;
+  const erofsUrl = `/tabnet/vakhta-guest.erofs?v=${encodeURIComponent(meta.erofsSha256)}`;
   const [rawSnapBytes, disk] = await Promise.all([
     fetchAndDecompressSnapshot(snapUrl),
-    openDistroDisk("/tabnet/vakhta-guest.erofs", {
+    openDistroDisk(erofsUrl, {
       sha256: meta.erofsSha256,
       prefetch: false,
       ignoreValidator: true,

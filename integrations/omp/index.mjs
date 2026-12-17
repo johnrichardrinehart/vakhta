@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import {
@@ -2171,6 +2171,9 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     }
   };
 
+  const SNAPSHOT_PLACEHOLDER_BASE_URL =
+    "http://127.0.0.1:41973/s/llm-gateway/r/claude-pro-max";
+  const SNAPSHOT_PLACEHOLDER_MODEL_ID = "claude-opus-5-5";
   const refreshAmbientProvider = async (ctx = currentCtx, options = {}) => {
     if (typeof pi.registerProvider !== "function") return false;
     if (ambientRefreshInFlight) return ambientRefreshInFlight;
@@ -2180,6 +2183,8 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     ambientRefreshInFlight = (async () => {
       const baseEnv = cliOptions.env ?? process.env;
       const explicitEnvFile = cliOptions.envFile ?? baseEnv?.VAKHTA_ENV_FILE;
+      const placeholderBaseUrl =
+        baseEnv?.VAKHTA_SNAPSHOT_BASE_URL || SNAPSHOT_PLACEHOLDER_BASE_URL;
       const resolved = resolveVakhtaEnv(baseEnv, {
         envFile: cliOptions.envFile,
         homeDir: cliOptions.homeDir,
@@ -2187,19 +2192,63 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       // When an explicit env file (for example `/run/vakhta/env.sh` in a
       // build-time VM snapshot) has not been staged yet and no explicit server
       // URL is configured, skip spawning the shim until credentials arrive.
+      // Register an in-memory placeholder provider matching the default
+      // brokered Claude model and deterministic loopback shim URL so SIGCONT
+      // swaps routes and API key in memory without invoking `pi.setModel()`.
       if (
         explicitEnvFile &&
         !resolved.loadedFromFile &&
         !resolved.env.VAKHTA_SERVER_URL
       ) {
+        if (
+          baseEnv?.VAKHTA_SNAPSHOT_PLACEHOLDER === "1" &&
+          !ambientProviderConfig
+        ) {
+          const placeholderId =
+            baseEnv?.VAKHTA_SNAPSHOT_MODEL_ID || SNAPSHOT_PLACEHOLDER_MODEL_ID;
+          pi.registerProvider("vakhta", {
+            baseUrl: placeholderBaseUrl,
+            api: "anthropic-messages",
+            apiKey: "vakhta-mtls",
+            models: [
+              {
+                id: placeholderId,
+                name: placeholderId,
+                api: "anthropic-messages",
+                baseUrl: placeholderBaseUrl,
+                reasoning: true,
+                input: ["text", "image"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 200_000,
+                maxTokens: 16_384,
+              },
+            ],
+          });
+        }
         return false;
       }
 
       try {
-        const shim = await spawnLlmShim("llm-gateway", {
-          ...cliOptions,
-          timeoutMs: testOptions.eagerShimTimeoutMs ?? 15_000,
-        });
+        const preferredBind = !ambientShimHandle
+          ? baseEnv?.VAKHTA_LLM_SHIM_BIND
+          : undefined;
+        let shim;
+        try {
+          shim = await spawnLlmShim("llm-gateway", {
+            ...cliOptions,
+            ...(preferredBind ? { bind: preferredBind } : {}),
+            timeoutMs:
+              testOptions.eagerShimTimeoutMs ?? (allowRetry ? 5_000 : 15_000),
+          });
+        } catch (err) {
+          if (!preferredBind) throw err;
+          // Fall back to an ephemeral loopback port if the fixed port is busy.
+          shim = await spawnLlmShim("llm-gateway", {
+            ...cliOptions,
+            timeoutMs:
+              testOptions.eagerShimTimeoutMs ?? (allowRetry ? 5_000 : 15_000),
+          });
+        }
         const routes = Array.isArray(shim.info?.routes) ? shim.info.routes : [];
         const unifiedCfg = buildUnifiedVakhtaProviderConfig(
           routes,
@@ -2214,10 +2263,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         ambientShimHandle = shim;
         ambientProviderConfig = unifiedCfg;
         const activeCtx = ctx ?? currentCtx;
+        // Calling registerProvider from the same extension replaces the
+        // in-memory `vakhta` runtime overlays (dropping any placeholder
+        // `default` model) without triggering `#reloadStaticModels` or
+        // runtime discovery across unrelated providers.
         pi.registerProvider("vakhta", unifiedCfg);
-        // Drop the build-time placeholder `models.yml` (`vakhta/default`) and
-        // reload only the `"vakhta"` provider so `/model` drops `default`
-        // immediately without blocking on full built-in provider discovery.
         const agentHome =
           cliOptions.homeDir ??
           (cliOptions.env ?? process.env)?.HOME ??
@@ -2236,22 +2286,18 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
               rawModels.includes("id: default")
             ) {
               unlinkSync(placeholderModelsPath);
-              if (
-                typeof activeCtx?.modelRegistry?.refreshProvider === "function"
-              ) {
-                await activeCtx.modelRegistry.refreshProvider(
-                  "vakhta",
-                  "offline",
-                );
-              } else if (
-                typeof activeCtx?.modelRegistry?.refresh === "function"
-              ) {
-                await activeCtx.modelRegistry.refresh("offline");
-              }
             }
           }
         } catch {
-          // Best-effort cleanup of build-time placeholder models.yml.
+          // Best-effort cleanup of legacy placeholder models.yml.
+        }
+        const routesStamp = baseEnv?.VAKHTA_ROUTES_STAMP;
+        if (routesStamp) {
+          try {
+            writeFileSync(routesStamp, "1\n");
+          } catch {
+            // Best-effort stamp for guest omp wrapper.
+          }
         }
         if (prevShim && prevShim !== shim) {
           try {
@@ -2260,10 +2306,26 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             // Ignore prior shim teardown errors.
           }
         }
+        // Check against `unifiedCfg.models` directly BEFORE querying
+        // `modelRegistry.getProviderModels()` — in omp, calling any registry
+        // lookup after `registerProvider` can trigger full-catalog composition
+        // (~10s under WASM) when runtime model modifiers are present.
+        const alreadyBound =
+          Boolean(activeCtx?.model) &&
+          activeCtx.model.provider === "vakhta" &&
+          unifiedCfg.models.some(
+            (m) =>
+              m.id === activeCtx.model.id &&
+              (m.api || unifiedCfg.api) === activeCtx.model.api &&
+              (m.baseUrl || unifiedCfg.baseUrl) === activeCtx.model.baseUrl,
+          );
         if (
+          !alreadyBound &&
           activeCtx?.modelRegistry &&
           typeof pi.setModel === "function" &&
-          (!activeCtx.model || activeCtx.model.id === "default")
+          (!activeCtx.model ||
+            activeCtx.model.id === "default" ||
+            activeCtx.model.baseUrl === placeholderBaseUrl)
         ) {
           const preferred = selectPreferredOmpModel(
             activeCtx.modelRegistry,
