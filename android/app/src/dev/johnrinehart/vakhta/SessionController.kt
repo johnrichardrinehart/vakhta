@@ -58,6 +58,7 @@ data class SessionUiState(
     val connStatusText: String = "",
     val vpnConsentNeeded: Boolean = false,
     val isAuthenticated: Boolean = false,
+    val appExitRequested: Boolean = false,
 )
 
 /**
@@ -71,6 +72,9 @@ class SessionController(private val appContext: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io = Executors.newCachedThreadPool()
+    private val ptyWriter = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vakhta-pty-writer").apply { isDaemon = true }
+    }
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val profileStore = ProfileStore(appContext)
 
@@ -626,13 +630,7 @@ class SessionController(private val appContext: Context) {
                         } catch (_: Throwable) {} finally {
                             mainHandler.post {
                                 if (attemptGen == shellAttemptGen && localPtyMasterFd == masterFd) {
-                                    closeLocalPty()
-                                    updateState {
-                                        copy(
-                                            connState = ShellConnState.CLOSED,
-                                            connStatusText = "exited",
-                                        )
-                                    }
+                                    disconnectSession(exitApp = true)
                                 }
                             }
                         }
@@ -658,7 +656,7 @@ class SessionController(private val appContext: Context) {
         val fd = localPtyMasterFd
         if (fd < 0) return
         val bytes = data.toByteArray(StandardCharsets.UTF_8)
-        io.execute {
+        ptyWriter.execute {
             if (localPtyMasterFd == fd) {
                 NativePty.writeFd(fd, bytes, 0, bytes.size)
             }
@@ -677,7 +675,7 @@ class SessionController(private val appContext: Context) {
         }
     }
 
-    fun disconnectSession(reasonMessage: String? = null) {
+    fun disconnectSession(reasonMessage: String? = null, exitApp: Boolean = false) {
         val reqId = activeRequestId
         val secret = activeGrantToken ?: activeClaimSecret
         val server = activeServerUrl
@@ -719,7 +717,14 @@ class SessionController(private val appContext: Context) {
                 connStatusText = "",
                 vpnConsentNeeded = false,
                 isAuthenticated = false,
+                appExitRequested = exitApp,
             )
+        }
+    }
+
+    fun consumeAppExit() {
+        if (state.appExitRequested) {
+            updateState { copy(appExitRequested = false) }
         }
     }
 

@@ -22,6 +22,70 @@ let
     ;
 
   androidCross = pkgs.pkgsCross.aarch64-android-prebuilt;
+  glibcCross = pkgs.pkgsCross.aarch64-multiplatform;
+
+  # Android 15/16's Zygote seccomp-bpf filter traps set_robust_list (#99) with
+  # SIGSYS before LD_PRELOAD constructors can run. Patch ld-linux-aarch64's
+  # __tls_init_tp to treat set_robust_list as -ENOSYS so loader startup finishes
+  # and libvakhta_glibc_seccomp.so handles all subsequent blocked syscalls.
+  androidGlibc = glibcCross.glibc.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace sysdeps/nptl/dl-tls_init_tp.c \
+        --replace-fail \
+          'int res = INTERNAL_SYSCALL_CALL (set_robust_list, &pd->robust_head,' \
+          'int res = -38 /* -ENOSYS */; (void)&pd->robust_head; /*' \
+        --replace-fail \
+          '                                     sizeof (struct robust_list_head));' \
+          '                                     sizeof (struct robust_list_head)); */'
+    '';
+  });
+
+  # Preload shim for glibc binaries under Android's Zygote seccomp-bpf filter.
+  # Converts SECCOMP_RET_TRAP (SIGSYS) into -ENOSYS so glibc and Bun fall back
+  # cleanly to Android-allowed syscalls.
+  libvakhta-glibc-seccomp = glibcCross.stdenv.mkDerivation {
+    pname = "libvakhta-glibc-seccomp";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../../android/native/seccomp;
+      fileset = ../../android/native/seccomp;
+    };
+    buildPhase = ''
+      runHook preBuild
+      $CC -shared -fPIC -O2 -Wall -Wextra \
+        -o libvakhta_glibc_seccomp.so vakhta_seccomp_enosys.c
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libvakhta_glibc_seccomp.so "$out/lib/libvakhta_glibc_seccomp.so"
+      runHook postInstall
+    '';
+  };
+
+  # Android-native ip utility compiled against Bionic (API 28+ arm64-v8a).
+  # Uses Bionic's getifaddrs() and non-binding RTM_GETROUTE so `ip -br -c a`,
+  # `ip link`, and `ip route` work under Android 11+ SELinux (which denies
+  # netlink_route_socket bind and RTM_GETLINK for untrusted_app).
+  vakhta-android-ip = androidCross.stdenv.mkDerivation {
+    pname = "vakhta-android-ip";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../../android/native/ip;
+      fileset = ../../android/native/ip;
+    };
+    buildPhase = ''
+      runHook preBuild
+      $CC -fPIE -pie -O2 -Wall -Wextra \
+        -o vakhta_android_ip vakhta_android_ip.c
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 vakhta_android_ip "$out/bin/vakhta_android_ip"
+      runHook postInstall
+    '';
+  };
 
   # JNI PTY helper compiled against Android bionic (API 28+ arm64-v8a).
   libvakhta-pty = androidCross.stdenv.mkDerivation {
@@ -95,7 +159,7 @@ let
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
     version = "0.2.0";
-    versionCode = 10;
+    versionCode = 13;
 
     src = lib.fileset.toSource {
       root = ../..;
@@ -148,7 +212,7 @@ let
             cp -L "${vakhta-nebula-android}/bin/vakhta-nebula-android" "$LIBDIR/libvakhta_nebula.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/bash" "$LIBDIR/libvakhta_bash.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/busybox" "$LIBDIR/libvakhta_busybox.so"
-            cp -L "${guestUserland.vakhta-guest-userland}/bin/ip" "$LIBDIR/libvakhta_ip.so"
+            cp -L "${vakhta-android-ip}/bin/vakhta_android_ip" "$LIBDIR/libvakhta_ip.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/jq" "$LIBDIR/libvakhta_jq.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/vakhta" "$LIBDIR/libvakhta_cli.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/clear" "$LIBDIR/libvakhta_clear.so"
@@ -159,13 +223,14 @@ let
             fi
 
             OMPLIB="${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib"
-            cp -L "$OMPLIB/ld-linux-aarch64.so.1" "$LIBDIR/libvakhta_glibc_ld.so"
-            cp -L "$OMPLIB/libc.so.6" "$LIBDIR/libvakhta_glibc_libc.so"
-            cp -L "$OMPLIB/libm.so.6" "$LIBDIR/libvakhta_glibc_libm.so"
-            cp -L "$OMPLIB/libpthread.so.0" "$LIBDIR/libvakhta_glibc_libpthread.so"
-            cp -L "$OMPLIB/libdl.so.2" "$LIBDIR/libvakhta_glibc_libdl.so"
-            cp -L "$OMPLIB/librt.so.1" "$LIBDIR/libvakhta_glibc_librt.so"
-            cp -L "$OMPLIB/libresolv.so.2" "$LIBDIR/libvakhta_glibc_libresolv.so"
+            cp -L "${libvakhta-glibc-seccomp}/lib/libvakhta_glibc_seccomp.so" "$LIBDIR/libvakhta_glibc_seccomp.so"
+            cp -L "${androidGlibc}/lib/ld-linux-aarch64.so.1" "$LIBDIR/libvakhta_glibc_ld.so"
+            cp -L "${androidGlibc}/lib/libc.so.6" "$LIBDIR/libvakhta_glibc_libc.so"
+            cp -L "${androidGlibc}/lib/libm.so.6" "$LIBDIR/libvakhta_glibc_libm.so"
+            cp -L "${androidGlibc}/lib/libpthread.so.0" "$LIBDIR/libvakhta_glibc_libpthread.so"
+            cp -L "${androidGlibc}/lib/libdl.so.2" "$LIBDIR/libvakhta_glibc_libdl.so"
+            cp -L "${androidGlibc}/lib/librt.so.1" "$LIBDIR/libvakhta_glibc_librt.so"
+            cp -L "${androidGlibc}/lib/libresolv.so.2" "$LIBDIR/libvakhta_glibc_libresolv.so"
             cp -L "$OMPLIB/libzstd.so.1" "$LIBDIR/libvakhta_glibc_libzstd.so"
             cp -L "$OMPLIB/libonig.so.5" "$LIBDIR/libvakhta_glibc_libonig.so"
             cp -L "$OMPLIB/libgcc_s.so.1" "$LIBDIR/libvakhta_glibc_libgcc_s.so"

@@ -772,7 +772,13 @@
         } finally {
           if (bootGen === state.guestBootGen && state.guestPty === pty) {
             state.guestPty = null;
+            sendKnockDisconnectBeacon();
+            closeGuestVm();
             setConnStatus("err", "Shell exited");
+            appendTerminalAnsi(
+              "\r\n\x1b[2m[vakhta] Shell exited — closing tab…\x1b[0m\r\n",
+            );
+            window.close();
           }
         }
       })();

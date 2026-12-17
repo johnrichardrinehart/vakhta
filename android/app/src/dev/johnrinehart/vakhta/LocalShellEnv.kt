@@ -134,6 +134,7 @@ object LocalShellEnv {
         val ompLib = File(nativeDir, "libvakhta_omp.so")
         val piNativesLib = File(nativeDir, "libvakhta_pi_natives.so")
         val ldLib = File(nativeDir, "libvakhta_glibc_ld.so")
+        val seccompLib = File(nativeDir, "libvakhta_glibc_seccomp.so")
 
         symlinkForce(bashLib.absolutePath, File(binDir, "bash"))
         symlinkForce(busyboxLib.absolutePath, File(binDir, "busybox"))
@@ -144,10 +145,7 @@ object LocalShellEnv {
         if (clearLib.exists()) symlinkForce(clearLib.absolutePath, File(binDir, "clear"))
 
         for (applet in BUSYBOX_APPLETS) {
-            val target = File(binDir, applet)
-            if (!target.exists()) {
-                symlinkForce(busyboxLib.absolutePath, target)
-            }
+            symlinkForce(busyboxLib.absolutePath, File(binDir, applet))
         }
 
         for ((soname, libName) in GLIBC_SHIM_LIBS) {
@@ -231,14 +229,25 @@ object LocalShellEnv {
                 } ?: ""
 
         val rcFile = File(rootDir, "run/bashrc")
+        val preloadArg =
+            if (seccompLib.exists()) {
+                "    --preload \"${seccompLib.absolutePath}\" \\\n"
+            } else {
+                ""
+            }
         val ompFnBlock =
             if (ompLib.exists() && ldLib.exists()) {
                 """
                 omp() {
+                  GLIBC_TUNABLES=glibc.pthread.rseq=0 \
                   PI_SKIP_VERSION_CHECK=1 \
-                  LD_LIBRARY_PATH="${ompLibDir.absolutePath}${'$'}{LD_LIBRARY_PATH:+:${'$'}LD_LIBRARY_PATH}" \
                   "${ldLib.absolutePath}" \
                     --library-path "${ompLibDir.absolutePath}" \
+                """
+                    .trimIndent() +
+                    "\n" +
+                    preloadArg +
+                    """
                     "${ompBinDir.absolutePath}/omp" \
                     --allow-home \
                     --extension "${ompExtDir.absolutePath}" \
@@ -246,7 +255,8 @@ object LocalShellEnv {
                 }
                 export -f omp
                 """
-                    .trimIndent() + "\n"
+                        .trimIndent() +
+                    "\n"
             } else {
                 ""
             }

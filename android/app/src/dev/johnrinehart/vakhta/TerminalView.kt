@@ -25,6 +25,7 @@ import dev.johnrinehart.vakhta.core.KeyEncoder
 import dev.johnrinehart.vakhta.core.ScrollCaptureGeometry
 import dev.johnrinehart.vakhta.core.TerminalKey
 import dev.johnrinehart.vakhta.core.Vt100Terminal
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Consumer
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -150,7 +151,12 @@ class TerminalView(
             },
         )
 
-    private val dirtyCallback: () -> Unit = { postInvalidateOnAnimation() }
+    private val invalidatePending = AtomicBoolean(false)
+    private val dirtyCallback: () -> Unit = {
+        if (invalidatePending.compareAndSet(false, true)) {
+            postInvalidate()
+        }
+    }
 
     private data class ActiveScrollCapture(
         val snapshot: Vt100Terminal.RenderSnapshot,
@@ -249,10 +255,9 @@ class TerminalView(
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType =
-            InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        // TYPE_NULL disables IME composing/autocorrect/surrounding-text IPC stalls
+        // (matching Termux), delivering keystrokes immediately to the local PTY.
+        outAttrs.inputType = InputType.TYPE_NULL
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
         return TerminalInputConnection(this)
     }
@@ -409,6 +414,7 @@ class TerminalView(
     }
 
     override fun onDraw(canvas: Canvas) {
+        invalidatePending.set(false)
         super.onDraw(canvas)
         canvas.drawColor(Vt100Terminal.DEFAULT_BG)
 

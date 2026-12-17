@@ -103,6 +103,7 @@ class MainActivity : Activity(), SessionController.Listener {
     private var suppressProfileSelect = false
     private var profileFlashRunnable: Runnable? = null
     private var lastPhase: SessionPhase? = null
+    private var lastDotColor: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -920,6 +921,11 @@ class MainActivity : Activity(), SessionController.Listener {
     }
 
     override fun onStateChanged(state: SessionUiState) {
+        if (state.appExitRequested) {
+            controller.consumeAppExit()
+            finishAndRemoveTask()
+            return
+        }
         doorbellWrap.visibility = if (state.doorbellRequired) View.VISIBLE else View.GONE
 
         when (state.phase) {
@@ -988,13 +994,19 @@ class MainActivity : Activity(), SessionController.Listener {
                         ShellConnState.CONNECTING,
                         ShellConnState.RECONNECTING -> getColor(R.color.yellow)
                     }
-                connDot.background = makeCircleDrawable(dotColor)
-                hudTtl.text =
+                if (dotColor != lastDotColor) {
+                    lastDotColor = dotColor
+                    connDot.background = makeCircleDrawable(dotColor)
+                }
+                val ttlDisplay =
                     if (state.ttlText.isNotEmpty()) {
                         "${state.ttlText}  •  ${state.connStatusText}"
                     } else {
                         state.connStatusText
                     }
+                if (hudTtl.text.toString() != ttlDisplay) {
+                    hudTtl.text = ttlDisplay
+                }
 
                 if (state.vpnConsentNeeded) {
                     val prep = VpnService.prepare(this)
