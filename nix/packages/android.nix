@@ -156,10 +156,12 @@ let
   gitFullRev = self.rev or self.dirtyRev or "unknown";
   gitDirty = !(self ? rev);
 
+  apkVersionCode = 16;
+
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
     version = "0.2.0";
-    versionCode = 14;
+    versionCode = apkVersionCode;
 
     src = lib.fileset.toSource {
       root = ../..;
@@ -187,7 +189,7 @@ let
 
       public final class BuildMetadata {
           public static final String VERSION_NAME = "0.2.0";
-          public static final int VERSION_CODE = 10;
+          public static final int VERSION_CODE = ${toString apkVersionCode};
           public static final String GIT_SHORT_REV = "${gitShortRev}";
           public static final String GIT_FULL_REV = "${gitFullRev}";
           public static final boolean GIT_DIRTY = ${if gitDirty then "true" else "false"};

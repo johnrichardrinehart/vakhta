@@ -104,6 +104,8 @@ class MainActivity : Activity(), SessionController.Listener {
     private var profileFlashRunnable: Runnable? = null
     private var lastPhase: SessionPhase? = null
     private var lastDotColor: Int = 0
+    private var vpnConsentInFlight = false
+    private var vpnConsentRequestedAtMs = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -930,6 +932,7 @@ class MainActivity : Activity(), SessionController.Listener {
 
         when (state.phase) {
             SessionPhase.ONBOARDING -> {
+                vpnConsentInFlight = false
                 topBar.visibility = View.GONE
                 partialGrantBanner.visibility = View.GONE
                 shellContainer.visibility = View.GONE
@@ -954,6 +957,7 @@ class MainActivity : Activity(), SessionController.Listener {
                 }
             }
             SessionPhase.WAITING_APPROVAL -> {
+                vpnConsentInFlight = false
                 topBar.visibility = View.GONE
                 partialGrantBanner.visibility = View.GONE
                 shellContainer.visibility = View.GONE
@@ -1008,9 +1012,11 @@ class MainActivity : Activity(), SessionController.Listener {
                     hudTtl.text = ttlDisplay
                 }
 
-                if (state.vpnConsentNeeded) {
+                if (state.vpnConsentNeeded && !vpnConsentInFlight) {
                     val prep = VpnService.prepare(this)
                     if (prep != null) {
+                        vpnConsentInFlight = true
+                        vpnConsentRequestedAtMs = System.currentTimeMillis()
                         @Suppress("DEPRECATION") startActivityForResult(prep, 1002)
                     } else {
                         controller.onVpnConsentGranted()
@@ -1287,8 +1293,14 @@ class MainActivity : Activity(), SessionController.Listener {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1002 && resultCode == RESULT_OK) {
-            controller.onVpnConsentGranted()
+        if (requestCode == 1002) {
+            vpnConsentInFlight = false
+            if (resultCode == RESULT_OK) {
+                controller.onVpnConsentGranted()
+            } else {
+                val elapsedMs = System.currentTimeMillis() - vpnConsentRequestedAtMs
+                controller.onVpnConsentDenied(instantReject = elapsedMs < 350L)
+            }
         }
     }
 

@@ -483,6 +483,28 @@ class SessionController(private val appContext: Context) {
         launchVpnService(creds, ticket)
     }
 
+    fun onVpnConsentDenied(instantReject: Boolean) {
+        pendingVpnCreds = null
+        pendingVpnRelayTicket = null
+        updateState {
+            copy(
+                vpnConsentNeeded = false,
+                connState = ShellConnState.RECONNECTING,
+                connStatusText = "local (no VPN)",
+            )
+        }
+        if (instantReject) {
+            terminal.write(
+                "\r\n\u001b[33m[vakhta] Android VPN consent was rejected immediately — another app (such as Mobile Nebula) likely has Always-On VPN enabled.\u001b[0m\r\n" +
+                    "\u001b[33m[vakhta] Turn off Always-On VPN in Android Settings -> Network & internet -> VPN, then reconnect to join nebula.vakhta.\u001b[0m\r\n"
+            )
+        } else {
+            terminal.write(
+                "\r\n\u001b[33m[vakhta] Android VPN consent declined; local shell remains active without nebula.vakhta.\u001b[0m\r\n"
+            )
+        }
+    }
+
     private fun launchVpnService(creds: TabClientCredentials, fallbackRelayTicket: String?) {
         val neb = creds.nebula ?: return
         if (neb.cidr.isBlank() || neb.configYaml.isBlank()) return
@@ -490,7 +512,13 @@ class SessionController(private val appContext: Context) {
         if (VpnService.prepare(appContext) != null) {
             pendingVpnCreds = creds
             pendingVpnRelayTicket = effectiveTicket
-            updateState { copy(vpnConsentNeeded = true) }
+            updateState {
+                copy(
+                    vpnConsentNeeded = true,
+                    connState = ShellConnState.CONNECTING,
+                    connStatusText = "VPN consent…",
+                )
+            }
             return
         }
         VakhtaVpnService.start(
@@ -503,6 +531,13 @@ class SessionController(private val appContext: Context) {
             serverUrl = activeServerUrl,
             relayTicket = effectiveTicket,
         )
+        updateState {
+            copy(
+                vpnConsentNeeded = false,
+                connState = ShellConnState.LIVE,
+                connStatusText = neb.cidr,
+            )
+        }
     }
 
     private fun startLocalShellAndVpn(
@@ -544,15 +579,27 @@ class SessionController(private val appContext: Context) {
                 return@execute
             }
 
-            mainHandler.post { launchVpnService(fetchedCreds, fallbackRelayTicket) }
+            val vpnNeedsConsent =
+                fetchedCreds.nebula != null &&
+                    fetchedCreds.nebula.cidr.isNotBlank() &&
+                    VpnService.prepare(appContext) != null
             spawnLocalShellOnCurrentThread(
                 attemptGen = attemptGen,
                 requestId = requestId,
                 creds = fetchedCreds,
                 connectivityNote = failureNote,
-                connectedStatusText = fetchedCreds.nebula?.cidr ?: "local",
-                connectedConnState = ShellConnState.LIVE,
+                connectedStatusText =
+                    if (vpnNeedsConsent) "VPN consent…" else (fetchedCreds.nebula?.cidr ?: "local"),
+                connectedConnState =
+                    if (vpnNeedsConsent) ShellConnState.CONNECTING else ShellConnState.LIVE,
             )
+            if (attemptGen == shellAttemptGen) {
+                mainHandler.post {
+                    if (attemptGen == shellAttemptGen) {
+                        launchVpnService(fetchedCreds, fallbackRelayTicket)
+                    }
+                }
+            }
         }
     }
 

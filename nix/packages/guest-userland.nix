@@ -292,6 +292,8 @@ let
       setupWizard: false
       checkUpdate: false
       changelogMode: never
+    eval:
+      py: false
     enabledModels:
       - "vakhta/*"
     EOF
@@ -344,6 +346,7 @@ let
     set -eu
     ROOT="''${VAKHTA_OMP_ROOT:-/opt/vakhta/opt/vakhta-omp}"
     export PI_SKIP_VERSION_CHECK=1
+    export PI_PY=0
     export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     exec "$ROOT/lib/ld-linux-aarch64.so.1" \
       --library-path "$ROOT/lib" \

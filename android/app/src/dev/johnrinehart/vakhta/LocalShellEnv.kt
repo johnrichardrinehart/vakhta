@@ -1,6 +1,7 @@
 package dev.johnrinehart.vakhta
 
 import android.content.Context
+import android.net.VpnService
 import android.system.Os
 import dev.johnrinehart.vakhta.core.TabClientCredentials
 import java.io.File
@@ -187,7 +188,7 @@ object LocalShellEnv {
         val ompConfig = File(ompAgentDir, "config.yml")
         if (!ompConfig.exists()) {
             ompConfig.writeText(
-                "setupVersion: 99\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\nenabledModels:\n  - \"vakhta/*\"\n",
+                "setupVersion: 99\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\neval:\n  py: false\nenabledModels:\n  - \"vakhta/*\"\n",
                 StandardCharsets.UTF_8,
             )
         }
@@ -208,11 +209,13 @@ object LocalShellEnv {
         val vpnCidr = creds?.nebula?.cidr?.takeIf { it.isNotBlank() }
         val authenticated =
             creds != null && (!creds.clientCertPem.isNullOrBlank() || creds.spiffeId.isNotBlank())
+        val vpnReady = vpnCidr != null && VpnService.prepare(context) == null
         val vpnStatusLine =
-            if (vpnCidr != null) {
-                "\\033[32m$vpnCidr (nebula.vakhta)\\033[0m"
-            } else {
-                "\\033[33mdisconnected (offline — tap Connect to join nebula.vakhta)\\033[0m"
+            when {
+                vpnCidr != null && vpnReady -> "\\033[32m$vpnCidr (nebula.vakhta)\\033[0m"
+                vpnCidr != null -> "\\033[33mawaiting Android VPN permission ($vpnCidr)\\033[0m"
+                else ->
+                    "\\033[33mdisconnected (offline — tap Connect to join nebula.vakhta)\\033[0m"
             }
         val cpStatusLine =
             if (authenticated) {
@@ -241,6 +244,7 @@ object LocalShellEnv {
                 omp() {
                   GLIBC_TUNABLES=glibc.pthread.rseq=0 \
                   PI_SKIP_VERSION_CHECK=1 \
+                  PI_PY=0 \
                   "${ldLib.absolutePath}" \
                     --library-path "${ompLibDir.absolutePath}" \
                 """
