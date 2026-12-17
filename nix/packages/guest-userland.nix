@@ -240,6 +240,14 @@ let
     aws-lc = awsLcUnprefixed;
   };
 
+  # With FEATURE_SUID, busybox calls setgid() and setuid() before it runs an applet. The
+  # Android app seccomp filter traps both syscalls, so the applet dies with SIGSYS.
+  busyboxNoSuid = pkgsMusl.busybox.override {
+    extraConfig = ''
+      CONFIG_FEATURE_SUID n
+    '';
+  };
+
   vakhta-cli-aarch64-static = pkgsMusl.rustPlatform.buildRustPackage {
     pname = "vakhta-cli-aarch64-static";
     version = "0.1.0";
@@ -487,7 +495,7 @@ let
 
     # Static musl aarch64 binaries
     cp -L "${pkgsMusl.bashInteractive}/bin/bash" "$out/bin/bash"
-    cp -L "${pkgsMusl.busybox}/bin/busybox" "$out/bin/busybox"
+    cp -L "${busyboxNoSuid}/bin/busybox" "$out/bin/busybox"
     cp -L "${pkgsMusl.iproute2}/bin/ip" "$out/bin/ip"
     cp -L "${pkgsMusl.jq}/bin/jq" "$out/bin/jq"
     cp -L "${pkgsMusl.nebula}/bin/nebula" "$out/bin/nebula"
