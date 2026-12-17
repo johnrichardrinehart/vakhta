@@ -230,7 +230,7 @@ object LocalShellEnv {
         ompAgentDir.mkdirs()
         val ompConfig = File(ompAgentDir, "config.yml")
         val desiredConfig =
-            "setupVersion: 99\nmodels:\n  offline: true\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\nenabledModels:\n  - \"vakhta/*\"\n"
+            "setupVersion: 99\nmodels:\n  offline: true\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\n"
         if (!ompConfig.exists()) {
             ompConfig.writeText(desiredConfig, StandardCharsets.UTF_8)
         } else {
@@ -240,11 +240,12 @@ object LocalShellEnv {
                 } catch (_: Throwable) {
                     ""
                 }
-            if (existing.contains("eval:\n  py: false")) {
-                ompConfig.writeText(
-                    existing.replace("eval:\n  py: false\n", ""),
-                    StandardCharsets.UTF_8,
-                )
+            val migrated =
+                existing
+                    .replace("eval:\n  py: false\n", "")
+                    .replace("enabledModels:\n  - \"vakhta/*\"\n", "")
+            if (migrated != existing) {
+                ompConfig.writeText(migrated, StandardCharsets.UTF_8)
             }
         }
         val ompModels = File(ompAgentDir, "models.yml")
