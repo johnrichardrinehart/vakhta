@@ -505,6 +505,20 @@ class SessionController(private val appContext: Context) {
         }
     }
 
+    /** Called by [VakhtaVpnService] when the nebula.vakhta tunnel fails to start or stops. */
+    fun onVpnTunnelStopped(reason: String) {
+        mainHandler.post {
+            if (state.phase != SessionPhase.ACTIVE_SHELL) return@post
+            terminal.write(
+                "\r\n\u001b[31m[vakhta] nebula.vakhta VPN is down: $reason\u001b[0m\r\n" +
+                    "\u001b[33m[vakhta] Commands that use https://10.78.0.1:8443 fail until you disconnect and reconnect.\u001b[0m\r\n"
+            )
+            updateState {
+                copy(connState = ShellConnState.RECONNECTING, connStatusText = "local (no VPN)")
+            }
+        }
+    }
+
     private fun launchVpnService(creds: TabClientCredentials, fallbackRelayTicket: String?) {
         val neb = creds.nebula ?: return
         if (neb.cidr.isBlank() || neb.configYaml.isBlank()) return
@@ -649,8 +663,9 @@ class SessionController(private val appContext: Context) {
             val pid = spawned[1]
 
             if (attemptGen != shellAttemptGen) {
-                NativePty.killChild(pid, 15)
                 NativePty.closeFd(masterFd)
+                NativePty.killChild(pid, 9)
+                NativePty.waitChild(pid)
                 return
             }
 
@@ -853,7 +868,7 @@ class SessionController(private val appContext: Context) {
             // Interactive bash ignores SIGTERM; send SIGHUP then SIGKILL so old shells exit.
             NativePty.killChild(pid, 1)
             NativePty.killChild(pid, 9)
-            NativePty.waitChild(pid)
+            io.execute { NativePty.waitChild(pid) }
         }
         localPtyReaderThread?.interrupt()
         localPtyReaderThread = null

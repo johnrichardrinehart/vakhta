@@ -3,10 +3,13 @@ package dev.johnrinehart.vakhta
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import dev.johnrinehart.vakhta.core.Rfc6455WebSocket
 import dev.johnrinehart.vakhta.core.UdpRelayFrame
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -18,13 +21,18 @@ import java.util.concurrent.atomic.AtomicInteger
  * Android VpnService bringing up the dedicated `vakhta` Nebula VPN (`10.78.0.0/16`) using an
  * ephemeral certificate minted by `vakhtad`. Spawns the static ARM64 `libvakhta_nebula.so` binary
  * bound directly to Android's TUN fd, and runs an optional loopback `/ws/udp` bridge so Nebula
- * succeeds even when direct UDP 4243 is firewalled.
+ * succeeds even when direct UDP 4243 is firewalled. If Nebula exits or Android revokes the VPN, the
+ * service removes the TUN so traffic does not stall in it, and tells [SessionController].
  */
 class VakhtaVpnService : VpnService() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
     private var tunPfd: ParcelFileDescriptor? = null
     private var nebulaPid: Int = -1
+    // Incremented by teardown() so the reaper of a stopped Nebula process stays silent.
+    @Volatile private var tunnelGen: Long = 0L
     private val relayRunning = AtomicBoolean(false)
-    private var relayWs: Rfc6455WebSocket? = null
+    @Volatile private var relayWs: Rfc6455WebSocket? = null
     private var localUdp: DatagramSocket? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -57,7 +65,12 @@ class VakhtaVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        teardown()
+        val wasActive = teardown()
+        if (wasActive) {
+            reportStopped(
+                "Android revoked the VPN. Another VPN app started, or the VPN was disconnected in Settings."
+            )
+        }
         super.onRevoke()
     }
 
@@ -76,8 +89,12 @@ class VakhtaVpnService : VpnService() {
         relayTicket: String?,
     ) {
         teardown()
-        val (addrIp, addrPrefix) = parseCidr(overlayCidr) ?: return
+        val (addrIp, addrPrefix) =
+            parseCidr(overlayCidr) ?: return failStart("invalid overlay CIDR '$overlayCidr'")
         val (routeIp, routePrefix) = parseCidr(networkCidr) ?: ("10.78.0.0" to 16)
+
+        val nebulaExe = File(applicationInfo.nativeLibraryDir, "libvakhta_nebula.so")
+        if (!nebulaExe.exists()) return failStart("${nebulaExe.name} is missing from the APK")
 
         val pfd =
             try {
@@ -87,10 +104,16 @@ class VakhtaVpnService : VpnService() {
                     .addAddress(addrIp, addrPrefix)
                     .addRoute(routeIp, routePrefix)
                     .establish()
-            } catch (_: Throwable) {
-                null
-            } ?: return
-        tunPfd = pfd
+            } catch (e: Throwable) {
+                return failStart(
+                    "VpnService.establish() failed: ${e.message ?: e.javaClass.simpleName}"
+                )
+            } ?: return failStart("VpnService.establish() failed: the app has no VPN consent")
+        val gen =
+            synchronized(stateLock) {
+                tunPfd = pfd
+                tunnelGen
+            }
 
         var effectiveYaml = configYaml
         if (
@@ -98,7 +121,7 @@ class VakhtaVpnService : VpnService() {
                 !relayTicket.isNullOrBlank() &&
                 lighthouseEndpoint.isNotBlank()
         ) {
-            val localPort = startLocalWsUdpBridge(serverUrl, relayTicket, lighthouseEndpoint)
+            val localPort = startLocalWsUdpBridge(gen, serverUrl, relayTicket, lighthouseEndpoint)
             if (localPort > 0) {
                 effectiveYaml =
                     effectiveYaml.replace(
@@ -116,9 +139,6 @@ class VakhtaVpnService : VpnService() {
         cfgFile.setReadable(true, true)
         val logFile = File(runDir, "nebula.log")
 
-        val nebulaExe = File(applicationInfo.nativeLibraryDir, "libvakhta_nebula.so")
-        if (!nebulaExe.exists()) return
-
         val fd = pfd.fd
         val pid =
             NativePty.spawnWithInheritedFd(
@@ -128,11 +148,92 @@ class VakhtaVpnService : VpnService() {
                 inheritFd = fd,
                 logPath = logFile.absolutePath,
             )
-        nebulaPid = pid
-        activeOverlayIp = overlayCidr
+        if (pid <= 0) return failStart("fork() for ${nebulaExe.name} failed")
+        val stillCurrent =
+            synchronized(stateLock) {
+                if (gen != tunnelGen) {
+                    false
+                } else {
+                    nebulaPid = pid
+                    activeOverlayIp = overlayCidr
+                    true
+                }
+            }
+        if (!stillCurrent) {
+            NativePty.killChild(pid, 15)
+            Thread({ NativePty.waitChild(pid) }, "vakhta-nebula-reaper").apply {
+                isDaemon = true
+                start()
+            }
+            return
+        }
+        superviseNebula(pid, gen, logFile)
     }
 
+    /** Reaps the Nebula process. An unexpected exit removes the TUN and reports the exit. */
+    private fun superviseNebula(pid: Int, gen: Long, logFile: File) {
+        Thread(
+                {
+                    val status = NativePty.waitChild(pid)
+                    if (gen != tunnelGen) return@Thread
+                    val detail = lastLogLine(logFile)
+                    mainHandler.post {
+                        val shouldReport =
+                            synchronized(stateLock) {
+                                if (gen != tunnelGen) {
+                                    false
+                                } else {
+                                    nebulaPid = -1
+                                    teardownLocked()
+                                    true
+                                }
+                            }
+                        if (!shouldReport) return@post
+                        stopSelf()
+                        reportStopped("Nebula exited with status $status: $detail")
+                    }
+                },
+                "vakhta-nebula-reaper",
+            )
+            .apply {
+                isDaemon = true
+                start()
+            }
+    }
+
+    private fun failStart(reason: String) {
+        teardown()
+        stopSelf()
+        reportStopped(reason)
+    }
+
+    private fun reportStopped(reason: String) {
+        (application as? VakhtaApp)?.controller?.onVpnTunnelStopped(reason)
+    }
+
+    private fun lastLogLine(logFile: File): String =
+        try {
+            RandomAccessFile(logFile, "r").use { raf ->
+                val len = raf.length()
+                if (len <= 0L) {
+                    null
+                } else {
+                    val toRead = minOf(len, 8192L).toInt()
+                    raf.seek(len - toRead)
+                    val buf = ByteArray(toRead)
+                    raf.readFully(buf)
+                    String(buf, StandardCharsets.UTF_8)
+                        .lineSequence()
+                        .map { it.trim() }
+                        .lastOrNull { it.isNotEmpty() }
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: "no output in ${logFile.name}"
+
     private fun startLocalWsUdpBridge(
+        gen: Long,
         serverUrl: String,
         relayTicket: String,
         lighthouseEndpoint: String,
@@ -147,8 +248,16 @@ class VakhtaVpnService : VpnService() {
             } catch (_: Throwable) {
                 return -1
             }
-        localUdp = sock
-        relayRunning.set(true)
+        synchronized(stateLock) {
+            if (gen != tunnelGen) {
+                try {
+                    sock.close()
+                } catch (_: Throwable) {}
+                return -1
+            }
+            localUdp = sock
+            relayRunning.set(true)
+        }
         val nebulaPeerPort = AtomicInteger(0)
 
         val wsListener =
@@ -179,9 +288,23 @@ class VakhtaVpnService : VpnService() {
                 {
                     try {
                         val ws = TabnetClient.connectBlindRelay(serverUrl, relayTicket, wsListener)
-                        relayWs = ws
+                        val active =
+                            synchronized(stateLock) {
+                                if (!relayRunning.get() || gen != tunnelGen) {
+                                    false
+                                } else {
+                                    relayWs = ws
+                                    true
+                                }
+                            }
+                        if (!active) {
+                            try {
+                                ws.close(1000, "vpn stopped")
+                            } catch (_: Throwable) {}
+                            return@Thread
+                        }
                         val buf = ByteArray(4096)
-                        while (relayRunning.get() && !sock.isClosed) {
+                        while (relayRunning.get() && gen == tunnelGen && !sock.isClosed) {
                             val pkt = DatagramPacket(buf, buf.size)
                             sock.receive(pkt)
                             nebulaPeerPort.set(pkt.port)
@@ -201,7 +324,11 @@ class VakhtaVpnService : VpnService() {
         return sock.localPort
     }
 
-    private fun teardown() {
+    private fun teardown(): Boolean = synchronized(stateLock) { teardownLocked() }
+
+    private fun teardownLocked(): Boolean {
+        val wasActive = tunPfd != null || nebulaPid > 1
+        tunnelGen++
         relayRunning.set(false)
         try {
             relayWs?.close(1000, "vpn stopped")
@@ -220,6 +347,7 @@ class VakhtaVpnService : VpnService() {
         } catch (_: Throwable) {}
         tunPfd = null
         activeOverlayIp = null
+        return wasActive
     }
 
     private fun parseCidr(raw: String): Pair<String, Int>? {

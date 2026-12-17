@@ -29,6 +29,10 @@ object NativePty {
 
     @JvmStatic external fun killChild(pid: Int, signal: Int)
 
+    /**
+     * Blocks until child [pid] exits and reaps it. Returns its exit status, 128 + signal number for
+     * a killed child, or -1 on error.
+     */
     @JvmStatic external fun waitChild(pid: Int): Int
 
     @JvmStatic external fun readFd(fd: Int, buf: ByteArray, offset: Int, len: Int): Int

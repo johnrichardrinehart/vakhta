@@ -210,7 +210,10 @@ JNIEXPORT jint JNICALL Java_dev_johnrinehart_vakhta_NativePty_waitChild(
     (void)clazz;
     if (pid <= 1) return -1;
     int status = 0;
-    pid_t r = waitpid(pid, &status, WNOHANG);
+    pid_t r;
+    do {
+        r = waitpid(pid, &status, 0);
+    } while (r < 0 && errno == EINTR);
     if (r <= 0) return -1;
     if (WIFEXITED(status)) return (jint)WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return (jint)(128 + WTERMSIG(status));
