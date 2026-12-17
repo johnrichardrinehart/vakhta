@@ -158,6 +158,10 @@ let
       cp -r --no-preserve=mode "${pkgs.nebula.goModules}" vendor
       mkdir -p cmd/vakhta-nebula-android
       cp "${../../android/native/nebula/main.go}" cmd/vakhta-nebula-android/main.go
+      cp "${../../android/native/nebula/main_test.go}" cmd/vakhta-nebula-android/main_test.go
+
+      # Run certificate clock-lag regression tests on the build host before cross-compiling.
+      GOOS="" GOARCH="" go test -mod=vendor -v ./cmd/vakhta-nebula-android
 
       go build -mod=vendor -buildvcs=false -trimpath -ldflags="-s -w" \
         -o vakhta-nebula-android ./cmd/vakhta-nebula-android
@@ -184,7 +188,7 @@ let
   gitFullRev = self.rev or self.dirtyRev or "unknown";
   gitDirty = !(self ? rev);
 
-  apkVersionCode = 21;
+  apkVersionCode = 22;
 
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
@@ -352,7 +356,10 @@ let
 
     src = lib.fileset.toSource {
       root = ../..;
-      fileset = ../../android/core;
+      fileset = lib.fileset.unions [
+        ../../android/core
+        ../../android/app/AndroidManifest.xml
+      ];
     };
 
     nativeBuildInputs = [
@@ -365,7 +372,8 @@ let
       kotlinc -Werror -jvm-target 17 \
         -classpath ${kotlin}/lib/kotlin-test.jar \
         -d build android/core/src android/core/test
-      java -classpath build:${kotlin}/lib/kotlin-stdlib.jar:${kotlin}/lib/kotlin-test.jar \
+      VAKHTA_ANDROID_MANIFEST="$PWD/android/app/AndroidManifest.xml" \
+        java -classpath build:${kotlin}/lib/kotlin-stdlib.jar:${kotlin}/lib/kotlin-test.jar \
         dev.johnrinehart.vakhta.core.TestMainKt
       runHook postBuild
     '';

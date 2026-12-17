@@ -12,7 +12,6 @@ let
   inherit (pkgs) lib;
   pkgsMusl = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
   pkgsCrossGlibc = pkgs.pkgsCross.aarch64-multiplatform;
-  aarch64Glibc = pkgsCrossGlibc;
 
   llmAgentsBuild = (inputs.llm-agents.overlays.shared-nixpkgs pkgs pkgs).llm-agents;
   ompNative = llmAgentsBuild.omp;
@@ -285,18 +284,18 @@ let
     fi
 
     for f in \
-      "${aarch64Glibc.glibc}/lib/ld-linux-aarch64.so.1" \
-      "${aarch64Glibc.glibc}/lib/libc.so.6" \
-      "${aarch64Glibc.glibc}/lib/libm.so.6" \
-      "${aarch64Glibc.glibc}/lib/libpthread.so.0" \
-      "${aarch64Glibc.glibc}/lib/libdl.so.2" \
-      "${aarch64Glibc.glibc}/lib/librt.so.1" \
-      "${aarch64Glibc.glibc}/lib/libresolv.so.2" \
-      "${aarch64Glibc.zstd.out}/lib/libzstd.so.1" \
-      "${aarch64Glibc.oniguruma.lib}/lib/libonig.so.5" \
-      "${aarch64Glibc.stdenv.cc.cc.lib}/lib/libgcc_s.so.1" \
-      "${aarch64Glibc.stdenv.cc.cc.lib}/lib/libstdc++.so.6" \
-      "${aarch64Glibc.zlib}/lib/libz.so.1"
+      "${pkgsCrossGlibc.glibc}/lib/ld-linux-aarch64.so.1" \
+      "${pkgsCrossGlibc.glibc}/lib/libc.so.6" \
+      "${pkgsCrossGlibc.glibc}/lib/libm.so.6" \
+      "${pkgsCrossGlibc.glibc}/lib/libpthread.so.0" \
+      "${pkgsCrossGlibc.glibc}/lib/libdl.so.2" \
+      "${pkgsCrossGlibc.glibc}/lib/librt.so.1" \
+      "${pkgsCrossGlibc.glibc}/lib/libresolv.so.2" \
+      "${pkgsCrossGlibc.zstd.out}/lib/libzstd.so.1" \
+      "${pkgsCrossGlibc.oniguruma.lib}/lib/libonig.so.5" \
+      "${pkgsCrossGlibc.stdenv.cc.cc.lib}/lib/libgcc_s.so.1" \
+      "${pkgsCrossGlibc.stdenv.cc.cc.lib}/lib/libstdc++.so.6" \
+      "${pkgsCrossGlibc.zlib}/lib/libz.so.1"
     do
       if [ -e "$f" ]; then
         cp -L "$f" "$out/lib/$(basename "$f")"
@@ -401,7 +400,6 @@ let
           - id: default
     EOF
     fi
-
     if [ -r /run/vakhta/env.sh ]; then
       # shellcheck disable=SC1091
       . /run/vakhta/env.sh
@@ -485,55 +483,77 @@ let
   '';
 
   # Unified aarch64 userland directory tree: static musl tools + python3 + glibc-shimmed upstream omp.
-  vakhta-guest-userland = pkgs.runCommand "vakhta-guest-userland-aarch64" { } ''
-    mkdir -p \
-      "$out/bin" \
-      "$out/lib" \
-      "$out/opt/vakhta-omp" \
-      "$out/share/terminfo/x" \
-      "$out/etc/ssl/certs"
+  vakhta-guest-userland =
+    pkgs.runCommand "vakhta-guest-userland-aarch64"
+      {
+        nativeBuildInputs = [ pkgs.binutils ];
+      }
+      ''
+        mkdir -p \
+          "$out/bin" \
+          "$out/lib" \
+          "$out/opt/vakhta-omp" \
+          "$out/share/terminfo/x" \
+          "$out/etc/ssl/certs"
 
-    # Static musl aarch64 binaries
-    cp -L "${pkgsMusl.bashInteractive}/bin/bash" "$out/bin/bash"
-    cp -L "${busyboxNoSuid}/bin/busybox" "$out/bin/busybox"
-    cp -L "${pkgsMusl.iproute2}/bin/ip" "$out/bin/ip"
-    cp -L "${pkgsMusl.jq}/bin/jq" "$out/bin/jq"
-    cp -L "${pkgsMusl.nebula}/bin/nebula" "$out/bin/nebula"
-    cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
-    cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
-    cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
-    cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
-    chmod 0755 \
-      "$out/bin/bash" \
-      "$out/bin/busybox" \
-      "$out/bin/ip" \
-      "$out/bin/jq" \
-      "$out/bin/nebula" \
-      "$out/bin/vakhta" \
-      "$out/bin/clear" \
-      "$out/bin/tput" \
-      "$out/bin/python3"
-    ln -s python3 "$out/bin/python"
-    cp -a "${python3GuestBundle}/lib/." "$out/lib/"
+        # Static musl aarch64 binaries
+        cp -L "${pkgsMusl.bashInteractive}/bin/bash" "$out/bin/bash"
+        cp -L "${busyboxNoSuid}/bin/busybox" "$out/bin/busybox"
+        cp -L "${pkgsMusl.iproute2}/bin/ip" "$out/bin/ip"
+        cp -L "${pkgsMusl.jq}/bin/jq" "$out/bin/jq"
+        cp -L "${pkgsMusl.nebula}/bin/nebula" "$out/bin/nebula"
+        cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
+        cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
+        cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
+        cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
+        chmod 0755 \
+          "$out/bin/bash" \
+          "$out/bin/busybox" \
+          "$out/bin/ip" \
+          "$out/bin/jq" \
+          "$out/bin/nebula" \
+          "$out/bin/vakhta" \
+          "$out/bin/clear" \
+          "$out/bin/tput" \
+          "$out/bin/python3"
+        ln -s python3 "$out/bin/python"
+        cp -a "${python3GuestBundle}/lib/." "$out/lib/"
 
-    for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip setsid; do
-      if [ ! -e "$out/bin/$applet" ]; then
-        ln -s busybox "$out/bin/$applet"
-      fi
-    done
+        # Regression check: guest musl binaries must be pure static ELFs (no PT_INTERP), and
+        # busybox must be built without CONFIG_FEATURE_SUID so Android seccomp does not kill applets.
+        for bin in bash busybox ip jq nebula vakhta clear tput python3; do
+          if readelf -l "$out/bin/$bin" | grep -q "INTERP"; then
+            echo "ERROR: $bin is dynamically linked (PT_INTERP found)" >&2
+            exit 1
+          fi
+        done
+        if strings "$out/bin/busybox" | grep -q "must be suid"; then
+          echo "ERROR: busybox was built with CONFIG_FEATURE_SUID enabled" >&2
+          exit 1
+        fi
 
-    # Unmodified upstream omp + vakhta-omp-extension
-    cp -rL "${ompGlibcShim}/." "$out/opt/vakhta-omp/"
-    cp "${ompGuestShimScript}" "$out/bin/omp"
-    cp "${guestBootScript}" "$out/bin/vakhta-guest-boot"
-    chmod 0755 "$out/bin/omp" "$out/bin/vakhta-guest-boot"
+        for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip setsid; do
+          if [ ! -e "$out/bin/$applet" ]; then
+            ln -s busybox "$out/bin/$applet"
+          fi
+        done
 
-    # Terminfo + TLS trust store
-    if [ -f "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" ]; then
-      cp -L "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" "$out/share/terminfo/x/xterm-256color"
-    fi
-    cp -L "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$out/etc/ssl/certs/ca-certificates.crt"
-  '';
+        # Unmodified upstream omp + vakhta-omp-extension
+        cp -rL "${ompGlibcShim}/." "$out/opt/vakhta-omp/"
+        cp "${ompGuestShimScript}" "$out/bin/omp"
+        cp "${guestBootScript}" "$out/bin/vakhta-guest-boot"
+        chmod 0755 "$out/bin/omp" "$out/bin/vakhta-guest-boot"
+        if [ ! -x "$out/opt/vakhta-omp/bin/omp" ] || [ ! -x "$out/opt/vakhta-omp/lib/ld-linux-aarch64.so.1" ]; then
+          echo "ERROR: upstream glibc-shimmed omp runtime is missing from guest userland" >&2
+          exit 1
+        fi
+
+        # Terminfo + TLS trust store
+        if [ -f "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" ]; then
+          cp -L "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" "$out/share/terminfo/x/xterm-256color"
+        fi
+        cp -L "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$out/etc/ssl/certs/ca-certificates.crt"
+      '';
 
   # LZ4HC-compressed read-only EROFS image served via HTTP Range requests to unkernel.
   vakhta-guest-erofs =

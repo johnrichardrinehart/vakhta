@@ -379,13 +379,7 @@ in
       cliPackage = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
         default = null;
-        description = "Optional vakhta-cli package placed on the restricted PATH of approved in-tab sandbox shells.";
-      };
-
-      ompPackage = lib.mkOption {
-        type = lib.types.nullOr lib.types.package;
-        default = null;
-        description = "Optional omp wrapper package (preloaded with vakhta-omp-extension) placed on the sandbox shell PATH.";
+        description = "Optional vakhta-cli package installed in environment.systemPackages on the host.";
       };
 
       doorbellCodeFile = lib.mkOption {

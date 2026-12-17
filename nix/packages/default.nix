@@ -151,6 +151,10 @@
           nativeBuildInputs = [
             pkgs.go
           ];
+          nativeCheckInputs = [
+            pkgs.nodejs
+          ];
+          doCheck = true;
           buildPhase = ''
             runHook preBuild
             export HOME="$TMPDIR"
@@ -161,6 +165,11 @@
               GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$TMPDIR/tabnet.wasm" .
             )
             runHook postBuild
+          '';
+          checkPhase = ''
+            runHook preCheck
+            node --test web/test/tabnet.test.mjs
+            runHook postCheck
           '';
           installPhase = ''
             runHook preInstall
@@ -275,7 +284,6 @@
           vakhtaCliPkg = config.packages.vakhta-cli;
           vakhtaRelayPkg = config.packages.vakhta-relay;
           vakhtaTabnetPkg = config.packages.vakhta-tabnet-wasm;
-          vakhtaOmpPkg = config.packages.vakhta-omp;
           vakhtaModule = import ../modules/vakhta.nix;
         };
       };
