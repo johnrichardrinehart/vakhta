@@ -7,6 +7,8 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -20,6 +22,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.TextAttribute
 import android.widget.OverScroller
 import dev.johnrinehart.vakhta.core.KeyEncoder
 import dev.johnrinehart.vakhta.core.ScrollCaptureGeometry
@@ -151,10 +154,15 @@ class TerminalView(
             },
         )
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val invalidatePending = AtomicBoolean(false)
+    private val invalidateRunnable = Runnable {
+        invalidatePending.set(false)
+        invalidate()
+    }
     private val dirtyCallback: () -> Unit = {
         if (invalidatePending.compareAndSet(false, true)) {
-            postInvalidate()
+            uiHandler.post(invalidateRunnable)
         }
     }
 
@@ -180,12 +188,29 @@ class TerminalView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         terminal.setDirtyListener(dirtyCallback)
+        invalidate()
     }
 
     override fun onDetachedFromWindow() {
         activeScrollCapture = null
         terminal.setDirtyListener(null)
+        uiHandler.removeCallbacks(invalidateRunnable)
+        invalidatePending.set(false)
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) {
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) {
+            invalidate()
+        }
     }
 
     fun setFontSizeSp(sp: Float, notify: Boolean = false) {
@@ -311,9 +336,46 @@ class TerminalView(
             return true
         }
 
+        override fun deleteSurroundingTextInCodePoints(
+            beforeLength: Int,
+            afterLength: Int,
+        ): Boolean = deleteSurroundingText(beforeLength, afterLength)
+
+        override fun replaceText(
+            start: Int,
+            end: Int,
+            text: CharSequence,
+            newCursorPosition: Int,
+            textAttribute: TextAttribute?,
+        ): Boolean {
+            composingText = ""
+            val deletions = (end - start).coerceAtLeast(0)
+            if (deletions > 0) {
+                dispatchRawInput("\u007F".repeat(deletions))
+            }
+            val str = text.toString()
+            if (str.isNotEmpty()) {
+                dispatchTextFromIme(str)
+            }
+            return true
+        }
+
+        @Suppress("DEPRECATION")
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (handleHardwareKeyDown(event.keyCode, event)) {
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_MULTIPLE) {
+                val chars = event.characters
+                if (!chars.isNullOrEmpty()) {
+                    dispatchTextFromIme(chars)
+                    return true
+                }
+                if (
+                    event.keyCode != KeyEvent.KEYCODE_UNKNOWN &&
+                        handleHardwareKeyDown(event.keyCode, event)
+                ) {
                     return true
                 }
             }
@@ -326,6 +388,16 @@ class TerminalView(
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        val chars = event.characters
+        if (!chars.isNullOrEmpty()) {
+            dispatchTextFromIme(chars)
+            return true
+        }
+        return super.onKeyMultiple(keyCode, repeatCount, event)
     }
 
     private fun handleHardwareKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -414,7 +486,6 @@ class TerminalView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        invalidatePending.set(false)
         super.onDraw(canvas)
         canvas.drawColor(Vt100Terminal.DEFAULT_BG)
 

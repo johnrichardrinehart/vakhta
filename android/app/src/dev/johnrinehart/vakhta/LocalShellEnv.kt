@@ -176,16 +176,35 @@ object LocalShellEnv {
             )
         }
 
-        extractAssetDir(context, "vakhta-omp-extension", ompExtDir)
-        extractAssetFile(
-            context,
-            "terminfo/x/xterm-256color",
-            File(terminfoDir, "x/xterm-256color"),
-        )
+        val terminfoFile = File(terminfoDir, "x/xterm-256color")
         val caBundleFile = File(sslDir, "ca-certificates.crt")
-        extractAssetFile(context, "ca-certificates.crt", caBundleFile)
         val pythonZipFile = File(libDir, "python3.zip")
-        extractAssetFile(context, "python3.zip", pythonZipFile)
+        val assetsStampFile = File(rootDir, "run/assets.stamp")
+        val desiredStamp = "${BuildMetadata.VERSION_CODE}:${BuildMetadata.GIT_SHORT_REV}"
+        val existingStamp =
+            try {
+                if (assetsStampFile.exists())
+                    assetsStampFile.readText(StandardCharsets.UTF_8).trim()
+                else ""
+            } catch (_: Throwable) {
+                ""
+            }
+        val assetsCurrent =
+            existingStamp == desiredStamp &&
+                terminfoFile.exists() &&
+                caBundleFile.exists() &&
+                pythonZipFile.exists() &&
+                (ompExtDir.list()?.isNotEmpty() == true)
+        if (!assetsCurrent) {
+            extractAssetDir(context, "vakhta-omp-extension", ompExtDir)
+            extractAssetFile(context, "terminfo/x/xterm-256color", terminfoFile)
+            extractAssetFile(context, "ca-certificates.crt", caBundleFile)
+            extractAssetFile(context, "python3.zip", pythonZipFile)
+            try {
+                assetsStampFile.parentFile?.mkdirs()
+                assetsStampFile.writeText(desiredStamp, StandardCharsets.UTF_8)
+            } catch (_: Throwable) {}
+        }
 
         // Android 10+ SELinux (targetSdk 36) forbids execve() on files inside app_data_file
         // (filesDir), so omp is exposed as an exported bash function invoking ld-linux-aarch64

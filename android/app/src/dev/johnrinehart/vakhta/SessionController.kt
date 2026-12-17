@@ -844,13 +844,16 @@ class SessionController(private val appContext: Context) {
     private fun closeLocalPty() {
         val pid = localPtyPid
         localPtyPid = -1
-        if (pid > 1) {
-            NativePty.killChild(pid, 15)
-        }
         val fd = localPtyMasterFd
         localPtyMasterFd = -1
         if (fd >= 0) {
             NativePty.closeFd(fd)
+        }
+        if (pid > 1) {
+            // Interactive bash ignores SIGTERM; send SIGHUP then SIGKILL so old shells exit.
+            NativePty.killChild(pid, 1)
+            NativePty.killChild(pid, 9)
+            NativePty.waitChild(pid)
         }
         localPtyReaderThread?.interrupt()
         localPtyReaderThread = null
