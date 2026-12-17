@@ -4,6 +4,7 @@ pub use llm_shim::LlmLoopbackShim;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::{Client, Identity, Method};
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
@@ -29,6 +30,29 @@ pub enum CliError {
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+impl From<reqwest::Error> for CliError {
+    fn from(err: reqwest::Error) -> Self {
+        CliError::Http(error_chain(&err))
+    }
+}
+
+/// Format `err` and its `source()` chain. reqwest's own message omits the cause, such as a
+/// connect timeout, a refused connection, or a TLS verification failure.
+pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        msg.push_str(": ");
+        msg.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    msg
+}
+
+/// Bounds TCP and TLS connection setup. Without it, a request to an unreachable control plane
+/// blocks for the kernel SYN retry period of about two minutes.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ClientConnectionConfig {
@@ -88,7 +112,7 @@ impl VakhtaClient {
         };
 
         let _ = aws_lc_rs::default_provider().install_default();
-        let mut builder = Client::builder();
+        let mut builder = Client::builder().connect_timeout(CONNECT_TIMEOUT);
 
         if let Some(ca_path) = cfg.tls_ca.as_deref() {
             let ca_certs = load_pem_certs(ca_path)?;
@@ -156,7 +180,7 @@ impl VakhtaClient {
             return Err(CliError::InvalidUrl(server.to_string()));
         }
         let _ = aws_lc_rs::default_provider().install_default();
-        let mut builder = Client::builder();
+        let mut builder = Client::builder().connect_timeout(CONNECT_TIMEOUT);
 
         if let Some(ca_path) = tls_ca {
             let ca_certs = load_pem_certs(ca_path)?;
@@ -247,10 +271,7 @@ impl VakhtaClient {
         for (name, value) in extra_headers {
             req = req.header(*name, value.as_str());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CliError::Http(e.to_string()))?;
+        let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -292,15 +313,9 @@ pub async fn send_json_request_with_headers(
         builder = builder.json(&val);
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let resp = builder.send().await?;
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let bytes = resp.bytes().await?;
 
     if !status.is_success() {
         return Err(CliError::Server {
@@ -326,15 +341,9 @@ pub async fn get_raw_bytes_with_headers(
         builder = builder.header(*name, value.as_str());
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let resp = builder.send().await?;
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let bytes = resp.bytes().await?;
 
     if !status.is_success() {
         return Err(CliError::Server {
@@ -363,15 +372,9 @@ pub async fn post_raw_bytes_with_headers(
         builder = builder.header(*name, value.as_str());
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let resp = builder.send().await?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?;
+    let text = resp.text().await?;
 
     if !status.is_success() {
         return Err(CliError::Server {
@@ -688,4 +691,48 @@ pub fn format_llm_budgets_styled(report: &LlmBudgetReport, color: bool) -> Strin
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct TestError {
+        msg: &'static str,
+        source: Option<Box<TestError>>,
+    }
+
+    impl fmt::Display for TestError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for TestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|s| s as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn error_chain_joins_all_sources() {
+        let err = TestError {
+            msg: "error sending request",
+            source: Some(Box::new(TestError {
+                msg: "tcp connect error",
+                source: Some(Box::new(TestError {
+                    msg: "operation timed out",
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            error_chain(&err),
+            "error sending request: tcp connect error: operation timed out"
+        );
+    }
 }

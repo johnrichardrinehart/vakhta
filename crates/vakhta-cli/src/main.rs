@@ -15,10 +15,10 @@ use rustls::crypto::aws_lc_rs;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
-    CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient, build_auth_headers,
-    fetch_public_routes, format_llm_budgets_styled, format_llm_routes_styled,
-    get_raw_bytes_with_headers, parse_budget_report_value, parse_public_routes_value,
-    post_raw_bytes_with_headers, send_json_request_with_headers,
+    CONNECT_TIMEOUT, CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient,
+    build_auth_headers, error_chain, fetch_public_routes, format_llm_budgets_styled,
+    format_llm_routes_styled, get_raw_bytes_with_headers, parse_budget_report_value,
+    parse_public_routes_value, post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -1668,20 +1668,28 @@ async fn run_watch_url(
     }
 
     let endpoint = format!("{}/v1/guest/onboard", relay_url.trim_end_matches('/'));
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .map_err(|err| CliError::Http(format!("build HTTP client: {}", error_chain(&err))))?;
     let resp = http
         .post(&endpoint)
         .json(&Value::Object(body))
         .send()
         .await
         .map_err(|err| {
-            CliError::Http(format!("failed to reach vakhta-relay at {endpoint}: {err}"))
+            CliError::Http(format!(
+                "failed to reach vakhta-relay at {endpoint}: {}",
+                error_chain(&err)
+            ))
         })?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|err| CliError::Http(format!("failed to read vakhta-relay response: {err}")))?;
+    let text = resp.text().await.map_err(|err| {
+        CliError::Http(format!(
+            "failed to read vakhta-relay response: {}",
+            error_chain(&err)
+        ))
+    })?;
     if !status.is_success() {
         return Err(CliError::Http(format!(
             "vakhta-relay returned HTTP {}: {text}",
@@ -1996,11 +2004,7 @@ where
     F: FnMut(&str),
 {
     let mut pending = String::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?
-    {
+    while let Some(chunk) = resp.chunk().await? {
         pending.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = pending.find('\n') {
             let line = pending[..pos].trim_end_matches('\r');
@@ -2358,11 +2362,7 @@ async fn run_attach(
     let mut current_event = "semantic_delta".to_string();
     let mut render = AttachStreamRenderState::new(use_color());
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CliError::Http(e.to_string()))?
-    {
+    while let Some(chunk) = resp.chunk().await? {
         pending.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = pending.find('\n') {
             let line = pending[..pos].trim_end_matches('\r').to_string();

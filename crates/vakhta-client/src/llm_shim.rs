@@ -501,7 +501,10 @@ async fn proxy_llm_request(
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
-                format!("upstream llm gateway request failed: {err}"),
+                format!(
+                    "upstream llm gateway request failed: {}",
+                    crate::error_chain(&err)
+                ),
             )
                 .into_response();
         }

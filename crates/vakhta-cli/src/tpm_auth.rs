@@ -9,7 +9,7 @@ use base64::Engine as _;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vakhta_client::{CliError, ClientConnectionConfig, VakhtaClient};
+use vakhta_client::{CliError, ClientConnectionConfig, VakhtaClient, error_chain};
 
 /// Default lifetime (15 minutes) for short-lived OpenBao mTLS certificates minted via TPM 2.0.
 pub const DEFAULT_TPM_CERT_TTL_SECS: u64 = 900;
@@ -1164,12 +1164,14 @@ pub async fn authenticate_with_tpm2(
         .json(&json!({ "device_id": tpm.device_id }))
         .send()
         .await
-        .map_err(|err| CliError::Http(format!("device challenge request failed: {err}")))?;
+        .map_err(|err| {
+            CliError::Http(format!(
+                "device challenge request failed: {}",
+                error_chain(&err)
+            ))
+        })?;
     let challenge_status = challenge_resp.status();
-    let challenge_body = challenge_resp
-        .text()
-        .await
-        .map_err(|err| CliError::Http(err.to_string()))?;
+    let challenge_body = challenge_resp.text().await?;
     if !challenge_status.is_success() {
         return Err(CliError::Http(format!(
             "TPM challenge failed (HTTP {}): {challenge_body}",
@@ -1220,12 +1222,14 @@ pub async fn authenticate_with_tpm2(
         }))
         .send()
         .await
-        .map_err(|err| CliError::Http(format!("device exchange request failed: {err}")))?;
+        .map_err(|err| {
+            CliError::Http(format!(
+                "device exchange request failed: {}",
+                error_chain(&err)
+            ))
+        })?;
     let ex_status = exchange_resp.status();
-    let ex_body = exchange_resp
-        .text()
-        .await
-        .map_err(|err| CliError::Http(err.to_string()))?;
+    let ex_body = exchange_resp.text().await?;
     if !ex_status.is_success() {
         return Err(CliError::Http(format!(
             "TPM challenge exchange failed (HTTP {}): {ex_body}",
