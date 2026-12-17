@@ -6,6 +6,7 @@ members = [
   "crates/vakhta-client",
   "crates/vakhta-control",
   "crates/vakhta-cli",
+  "crates/vakhta-omp",
   "crates/vakhta-runner",
   "crates/vakhta-relay",
 ]

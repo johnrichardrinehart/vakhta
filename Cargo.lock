@@ -2873,6 +2873,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vakhta-omp"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vakhta-client",
+]
+
+[[package]]
 name = "vakhta-relay"
 version = "0.1.0"
 dependencies = [

@@ -229,7 +229,7 @@ let
       EOF
 
             # Stage architecture-independent runtime assets (omp extension, terminfo, CA bundle).
-            cp -rL "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/extension/." build/assets/vakhta-omp-extension/
+            cp -rL "${guestUserland.ompGlibcShim}/extension/." build/assets/vakhta-omp-extension/
             if [ -f "${guestUserland.vakhta-guest-userland}/share/terminfo/x/xterm-256color" ]; then
               cp -L "${guestUserland.vakhta-guest-userland}/share/terminfo/x/xterm-256color" build/assets/terminfo/x/xterm-256color
             fi
@@ -249,12 +249,12 @@ let
             cp -L "${guestUserland.vakhta-guest-userland}/bin/python3" "$LIBDIR/libvakhta_python3.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/clear" "$LIBDIR/libvakhta_clear.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/tput" "$LIBDIR/libvakhta_tput.so"
-            cp -L "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/bin/omp" "$LIBDIR/libvakhta_omp.so"
-            if [ -f "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib/pi_natives.linux-arm64.node" ]; then
-              cp -L "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib/pi_natives.linux-arm64.node" "$LIBDIR/libvakhta_pi_natives.so"
+            cp -L "${guestUserland.ompGlibcShim}/bin/omp" "$LIBDIR/libvakhta_omp.so"
+            if [ -f "${guestUserland.ompGlibcShim}/lib/pi_natives.linux-arm64.node" ]; then
+              cp -L "${guestUserland.ompGlibcShim}/lib/pi_natives.linux-arm64.node" "$LIBDIR/libvakhta_pi_natives.so"
             fi
 
-            OMPLIB="${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/lib"
+            OMPLIB="${guestUserland.ompGlibcShim}/lib"
             cp -L "${libvakhta-glibc-seccomp}/lib/libvakhta_glibc_seccomp.so" "$LIBDIR/libvakhta_glibc_seccomp.so"
             cp -L "${androidGlibc}/lib/ld-linux-aarch64.so.1" "$LIBDIR/libvakhta_glibc_ld.so"
             cp -L "${androidGlibc}/lib/libc.so.6" "$LIBDIR/libvakhta_glibc_libc.so"

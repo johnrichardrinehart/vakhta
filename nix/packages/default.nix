@@ -259,6 +259,7 @@
           ;
         inherit (guestUserland)
           vakhta-cli-aarch64-static
+          vakhta-omp-aarch64-static
           ompGlibcShim
           vakhta-guest-userland
           vakhta-guest-erofs
