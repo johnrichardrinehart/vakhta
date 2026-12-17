@@ -356,6 +356,80 @@ export function buildUnifiedVakhtaProviderConfig(routes, localToken) {
 }
 
 /**
+ * Rewrite a running `vakhta llm-shim` instance's route URLs from one session
+ * path (`/s/<old>/r/<route>`) to another (`/s/<sessionId>/r/<route>`) so a
+ * single loopback shim process can serve both ambient and driver sessions.
+ */
+export function rewriteRoutesForSession(routes, sessionId) {
+  if (!Array.isArray(routes) || !sessionId) return [];
+  const encoded = encodeURIComponent(String(sessionId));
+  return routes.map((route) => {
+    if (!route || typeof route !== "object") return route;
+    const rawUrl = String(route.base_url ?? "");
+    const nextUrl = rawUrl.replace(/\/s\/[^/]+\/r\//, `/s/${encoded}/r/`);
+    return { ...route, base_url: nextUrl };
+  });
+}
+
+function pickPreferredCandidate(candidates, preferredModel) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const pref = String(preferredModel ?? "").trim();
+  if (pref) {
+    const bare = pref.includes("/") ? pref.slice(pref.indexOf("/") + 1) : pref;
+    const exact = candidates.find(
+      (m) => m.id === pref || m.id === bare || `${m.provider}/${m.id}` === pref,
+    );
+    if (exact) return exact;
+    const partial = candidates.find(
+      (m) => m.id.includes(bare) || bare.includes(m.id),
+    );
+    if (partial) return partial;
+  }
+  const opusCandidates = candidates.filter((m) => /opus/i.test(m.id));
+  const sonnetCandidates = candidates.filter((m) => /sonnet/i.test(m.id));
+  const preferredDefault =
+    opusCandidates[opusCandidates.length - 1] ||
+    sonnetCandidates[sonnetCandidates.length - 1];
+  return preferredDefault || candidates[0];
+}
+
+/**
+ * Reuse an already-finalized omp Model object (preserving internal fields such
+ * as `identity` and `compat`) with an updated session `baseUrl` from `cfg`,
+ * avoiding `modelRegistry.getProviderModels()` full-catalog composition under
+ * 1-vCPU WASM when the active model ID already matches the target model.
+ */
+export function selectModelFromProviderConfig(
+  providerName,
+  cfg,
+  preferredModel,
+  currentModel = null,
+) {
+  const rawModels = Array.isArray(cfg?.models) ? cfg.models : [];
+  if (rawModels.length === 0) return null;
+  const candidates = rawModels.map((m) => ({
+    ...m,
+    provider: providerName,
+    api: m.api || cfg.api,
+    baseUrl: m.baseUrl || cfg.baseUrl,
+  }));
+  const picked = pickPreferredCandidate(candidates, preferredModel);
+  if (!picked) return null;
+  if (
+    currentModel &&
+    currentModel.provider === providerName &&
+    currentModel.id === picked.id
+  ) {
+    return {
+      ...currentModel,
+      api: picked.api || currentModel.api,
+      baseUrl: picked.baseUrl || currentModel.baseUrl,
+    };
+  }
+  return null;
+}
+
+/**
  * Find the best registered omp Model object matching `preferredModel` across
  * the session-bound `vakhta-*` providers.
  */
@@ -378,26 +452,7 @@ export function selectPreferredOmpModel(
     const all = modelRegistry.getAll();
     candidates = all.filter((m) => registeredProviders.includes(m?.provider));
   }
-  if (candidates.length === 0) return null;
-
-  const pref = String(preferredModel ?? "").trim();
-  if (pref) {
-    const bare = pref.includes("/") ? pref.slice(pref.indexOf("/") + 1) : pref;
-    const exact = candidates.find(
-      (m) => m.id === pref || m.id === bare || `${m.provider}/${m.id}` === pref,
-    );
-    if (exact) return exact;
-    const partial = candidates.find(
-      (m) => m.id.includes(bare) || bare.includes(m.id),
-    );
-    if (partial) return partial;
-  }
-  const opusCandidates = candidates.filter((m) => /opus/i.test(m.id));
-  const sonnetCandidates = candidates.filter((m) => /sonnet/i.test(m.id));
-  const preferredDefault =
-    opusCandidates[opusCandidates.length - 1] ||
-    sonnetCandidates[sonnetCandidates.length - 1];
-  return preferredDefault || candidates[0];
+  return pickPreferredCandidate(candidates, preferredModel);
 }
 
 /**

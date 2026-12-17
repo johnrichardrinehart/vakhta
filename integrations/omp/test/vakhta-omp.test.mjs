@@ -1249,8 +1249,10 @@ describe("vakhta omp extension lifecycle", () => {
       assert.ok(
         invocations.some((a) => a[0] === "driver" && a[1] === "release"),
       );
-      assert.ok(
-        invocations.some((a) => a[0] === "llm-shim" && a[1] === "sess-alpha"),
+      assert.equal(
+        invocations.filter((a) => a[0] === "llm-shim").length,
+        1,
+        "must reuse the single ambient llm-shim without spawning a redundant second shim",
       );
       assert.ok(
         invocations.some((a) => a[0] === "mcp" && a[1] === "sess-alpha"),
@@ -1739,5 +1741,169 @@ if (cmd === "mcp") {
       ),
       true,
     );
+  });
+
+  it("auto-managed first prompt reuses single ambient llm-shim without spawning a second shim or touching modelRegistry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-fast-first-prompt-"));
+    const logPath = join(dir, "cli.log");
+    const mockBin = join(dir, "vakhta-mock");
+    const harness = createHarness();
+    try {
+      writeFileSync(
+        mockBin,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, args.join(" ") + "\\n");
+if (args[0] === "llm-shim") {
+  const sid = args[1];
+  console.log(JSON.stringify({
+    bind_addr: "127.0.0.1:41973",
+    port: 41973,
+    local_token: "tok-ambient",
+    session_id: sid,
+    routes: [{
+      name: "claude-pro-max",
+      protocol: "anthropic",
+      base_url: "http://127.0.0.1:41973/s/" + sid + "/r/claude-pro-max",
+      models: ["claude-opus-5-5"],
+    }],
+  }));
+  process.stdin.resume();
+  return;
+}
+if (args[0] === "new") {
+  console.log(JSON.stringify({
+    session: { session_id: "fast-sess-1", host_id: "unassigned", epoch: 1, deltas: [] },
+  }));
+  return;
+}
+if (args[0] === "driver" && args[1] === "acquire") {
+  console.log(JSON.stringify({
+    session: { session_id: args[2], host_id: "uz801-1", epoch: 1, deltas: [] },
+    lease: { epoch: 1 },
+  }));
+  return;
+}
+if (args[0] === "driver" && args[1] === "release") {
+  console.log(JSON.stringify({ ok: true }));
+  return;
+}
+if (args[0] === "mcp") {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    if (req.method === "initialize") {
+      console.log(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { serverInfo: { name: "vakhta-runner-mcp-uz801-1" } },
+      }));
+    } else if (req.method === "tools/list") {
+      console.log(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { tools: [{ name: "remote_ping", description: "ping", inputSchema: { type: "object" } }] },
+      }));
+    }
+  });
+  return;
+}
+console.log(JSON.stringify({ ok: true }));
+`,
+        { mode: 0o755 },
+      );
+
+      const registered = new Map();
+      const setModels = [];
+      let getProviderModelsCalls = 0;
+      harness.pi.registerProvider = (name, cfg) => {
+        registered.set(name, cfg);
+      };
+      harness.pi.setModel = async (m) => {
+        setModels.push(m);
+        harness.ctx.model = m;
+        return true;
+      };
+      harness.pi.getActiveTools = () => ["bash", "vakhta"];
+      harness.pi.setActiveTools = async () => {};
+      harness.ctx.model = {
+        provider: "vakhta",
+        id: "claude-opus-5-5",
+        api: "anthropic-messages",
+        baseUrl: "http://127.0.0.1:41973/s/llm-gateway/r/claude-pro-max",
+        identity: { class: "anthropic", family: "claude-opus" },
+      };
+      harness.ctx.modelRegistry = {
+        getProviderModels() {
+          getProviderModelsCalls += 1;
+          throw new Error(
+            "must not trigger modelRegistry.getProviderModels() when selecting from unifiedCfg",
+          );
+        },
+      };
+
+      await vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        homeDir: dir,
+        env: { HOME: dir, VAKHTA_AUTO_SESSION: "1" },
+        autoManageSessions: true,
+        eagerProvider: true,
+        registerSignals: false,
+      });
+      await harness.emit("session_start", {});
+
+      const res = await harness.emit("input", {
+        source: "user",
+        text: "first prompt!",
+      });
+      assert.equal(res, undefined, "input should proceed natively to omp");
+      assert.equal(
+        getProviderModelsCalls,
+        0,
+        "must not touch modelRegistry.getProviderModels()",
+      );
+      assert.equal(
+        harness.ctx.model.baseUrl,
+        "http://127.0.0.1:41973/s/fast-sess-1/r/claude-pro-max",
+      );
+      assert.deepEqual(
+        harness.ctx.model.identity,
+        { class: "anthropic", family: "claude-opus" },
+        "must preserve omp finalized model identity metadata",
+      );
+      assert.equal(
+        registered.get("vakhta")?.baseUrl,
+        "http://127.0.0.1:41973/s/fast-sess-1/r/claude-pro-max",
+      );
+
+      const invocations = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      const shimSpawns = invocations.filter((l) => l.startsWith("llm-shim "));
+      assert.equal(
+        shimSpawns.length,
+        1,
+        `expected only 1 ambient llm-shim spawn, got: ${JSON.stringify(shimSpawns)}`,
+      );
+
+      // Detaching restores ambient llm-gateway URLs without spawning another shim.
+      const vakhtaCmd = harness.commands.get("vakhta");
+      await vakhtaCmd.handler("detach", harness.ctx);
+      assert.equal(
+        harness.ctx.model.baseUrl,
+        "http://127.0.0.1:41973/s/llm-gateway/r/claude-pro-max",
+      );
+      assert.equal(
+        registered.get("vakhta")?.baseUrl,
+        "http://127.0.0.1:41973/s/llm-gateway/r/claude-pro-max",
+      );
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
