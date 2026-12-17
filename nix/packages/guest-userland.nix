@@ -416,7 +416,12 @@ let
 
     if [ -r /run/vakhta/nebula.yml ]; then
       if ! pidof nebula >/dev/null 2>&1; then
-        /opt/vakhta/bin/nebula -config /run/vakhta/nebula.yml </dev/null >/run/vakhta/nebula.log 2>&1 &
+        (
+          while :; do
+            /opt/vakhta/bin/nebula -config /run/vakhta/nebula.yml
+            sleep 1
+          done
+        ) </dev/null >/run/vakhta/nebula.log 2>&1 &
       fi
       waited=0
       while ! /opt/vakhta/bin/ip -4 addr show dev nebula.vakhta 2>/dev/null | grep -q "inet "; do

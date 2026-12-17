@@ -246,7 +246,7 @@ pub fn render_client_nebula_config(
     let crt_indented = indent_pem_block(host_crt_pem);
     let key_indented = indent_pem_block(host_key_pem);
     format!(
-        "pki:\n  ca: |\n{ca_indented}  cert: |\n{crt_indented}  key: |\n{key_indented}\nstatic_host_map:\n  \"{lighthouse_overlay_ip}\": [\"{lighthouse_endpoint}\"]\n\nlighthouse:\n  am_lighthouse: false\n  interval: 60\n  hosts:\n    - \"{lighthouse_overlay_ip}\"\n\nlisten:\n  host: 0.0.0.0\n  port: 0\n\ntun:\n  disabled: false\n  dev: nebula.vakhta\n  mtu: 1300\n\nfirewall:\n  outbound:\n    - port: 8443\n      proto: tcp\n      groups:\n        - control-plane\n    - proto: icmp\n      groups:\n        - control-plane\n  inbound:\n    - proto: icmp\n      groups:\n        - control-plane\n"
+        "pki:\n  ca: |\n{ca_indented}  cert: |\n{crt_indented}  key: |\n{key_indented}\nstatic_host_map:\n  \"{lighthouse_overlay_ip}\": [\"{lighthouse_endpoint}\"]\n\nlighthouse:\n  am_lighthouse: false\n  interval: 15\n  hosts:\n    - \"{lighthouse_overlay_ip}\"\n\npunchy:\n  punch: true\n  respond: true\n  delay: 1s\n\nlisten:\n  host: 0.0.0.0\n  port: 0\n\ntun:\n  disabled: false\n  dev: nebula.vakhta\n  mtu: 1300\n\nfirewall:\n  outbound:\n    - port: 8443\n      proto: tcp\n      groups:\n        - control-plane\n    - proto: icmp\n      groups:\n        - control-plane\n  inbound:\n    - proto: icmp\n      groups:\n        - control-plane\n"
     )
 }
 

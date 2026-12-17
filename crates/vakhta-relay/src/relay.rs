@@ -44,6 +44,13 @@ pub const MAX_BYTES_CEILING: u64 = 1024 * 1024 * 1024;
 /// Maximum UDP datagram payload accepted in a single relay frame.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
 
+/// 4-byte application-level WebSocket heartbeat frame echoed by `/ws/udp`.
+///
+/// Strictly shorter than the 6-byte UDP frame header so it never collides with
+/// tunneled datagrams, allowing browser clients to detect half-open sockets
+/// across Wi-Fi/cellular handovers and intermittent tunnels.
+pub const RELAY_HEARTBEAT_FRAME: &[u8] = b"VKHB";
+
 static TICKET_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by relay ticket signing, HTTP onboarding, or UDP-over-WS forwarding.
@@ -2446,6 +2453,14 @@ async fn handle_ws_udp(
     let deadline = tokio::time::sleep(Duration::from_millis(remaining_ms));
     tokio::pin!(deadline);
 
+    // Send periodic WebSocket Ping frames so reverse proxies and NATs keep idle
+    // `/ws/udp` tunnels alive and half-open peers are detected promptly.
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(25),
+        Duration::from_secs(25),
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             () = &mut deadline => {
@@ -2454,9 +2469,28 @@ async fn handle_ws_udp(
                     .await;
                 break;
             }
+            _ = keepalive.tick() => {
+                if ws_writer
+                    .write_message(&WsMessage::Ping(b"keepalive".to_vec()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             ws_res = ws_reader.read_message() => {
                 match ws_res {
                     Ok(Some(WsMessage::Binary(frame))) => {
+                        if frame.as_slice() == RELAY_HEARTBEAT_FRAME {
+                            if ws_writer
+                                .write_message(&WsMessage::Binary(RELAY_HEARTBEAT_FRAME.to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         let Ok((dest_v4, payload)) = decode_udp_frame(&frame) else {
                             continue;
                         };

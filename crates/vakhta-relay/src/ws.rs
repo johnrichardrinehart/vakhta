@@ -197,14 +197,25 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// Reading half of an RFC 6455 WebSocket connection.
+///
+/// `read_message` is cancel-safe: raw bytes read from `reader` accumulate in
+/// `buf` and `pos` only advances once a complete frame is buffered, so
+/// cancelling `read_message` inside `tokio::select!` never discards partial
+/// frame headers or payload bytes.
 pub struct WsReader<R> {
     reader: R,
     role: WsRole,
     max_frame_size: usize,
-    prefix: Vec<u8>,
-    prefix_pos: usize,
+    buf: Vec<u8>,
+    pos: usize,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
+}
+
+struct ParsedFrame {
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> WsReader<R> {
@@ -215,124 +226,149 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
             reader,
             role,
             max_frame_size,
-            prefix,
-            prefix_pos: 0,
+            buf: prefix,
+            pos: 0,
             frag_opcode: None,
             frag_buf: Vec::new(),
         }
     }
 
-    async fn read_exact_or_eof(&mut self, dst: &mut [u8]) -> Result<bool, WsError> {
-        let mut filled = 0;
-        if self.prefix_pos < self.prefix.len() {
-            let avail = self.prefix.len() - self.prefix_pos;
-            let take = avail.min(dst.len());
-            dst[..take].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + take]);
-            self.prefix_pos += take;
-            filled += take;
-            if self.prefix_pos == self.prefix.len() {
-                self.prefix.clear();
-                self.prefix_pos = 0;
-            }
+    fn compact_buf(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 8192 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
-        while filled < dst.len() {
-            let n = self.reader.read(&mut dst[filled..]).await?;
-            if n == 0 {
-                if filled == 0 {
-                    return Ok(false);
-                }
-                return Err(WsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF inside WebSocket frame",
-                )));
-            }
-            filled += n;
-        }
-        Ok(true)
     }
 
-    async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), WsError> {
-        if self.read_exact_or_eof(dst).await? {
-            Ok(())
-        } else {
-            Err(WsError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF inside WebSocket frame",
-            )))
+    fn try_parse_frame(&mut self) -> Result<Option<ParsedFrame>, WsError> {
+        let avail = &self.buf[self.pos..];
+        if avail.len() < 2 {
+            return Ok(None);
         }
+
+        let fin = (avail[0] & 0x80) != 0;
+        let rsv = avail[0] & 0x70;
+        if rsv != 0 {
+            return Err(WsError::Protocol(format!(
+                "non-zero RSV bits in frame: 0x{rsv:02x}"
+            )));
+        }
+        let opcode = avail[0] & 0x0f;
+        let masked = (avail[1] & 0x80) != 0;
+
+        match self.role {
+            WsRole::Server if !masked => return Err(WsError::UnmaskedClientFrame),
+            WsRole::Client if masked => return Err(WsError::MaskedServerFrame),
+            _ => {}
+        }
+
+        let len_code = avail[1] & 0x7f;
+        let mut cursor = 2usize;
+        let payload_len: usize = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                if avail.len() < cursor + 2 {
+                    return Ok(None);
+                }
+                let ext = [avail[cursor], avail[cursor + 1]];
+                cursor += 2;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                if avail.len() < cursor + 8 {
+                    return Ok(None);
+                }
+                let ext: [u8; 8] = avail[cursor..cursor + 8].try_into().unwrap();
+                cursor += 8;
+                let raw = u64::from_be_bytes(ext);
+                if (raw & (1u64 << 63)) != 0 {
+                    return Err(WsError::Protocol("64-bit length has MSB set".into()));
+                }
+                usize::try_from(raw).map_err(|_| WsError::FrameTooLarge {
+                    actual: usize::MAX,
+                    max: self.max_frame_size,
+                })?
+            }
+            _ => unreachable!(),
+        };
+
+        if payload_len > self.max_frame_size {
+            return Err(WsError::FrameTooLarge {
+                actual: payload_len,
+                max: self.max_frame_size,
+            });
+        }
+
+        let mask_key = if masked {
+            if avail.len() < cursor + 4 {
+                return Ok(None);
+            }
+            let key = [
+                avail[cursor],
+                avail[cursor + 1],
+                avail[cursor + 2],
+                avail[cursor + 3],
+            ];
+            cursor += 4;
+            Some(key)
+        } else {
+            None
+        };
+
+        let Some(frame_len) = cursor.checked_add(payload_len) else {
+            return Err(WsError::FrameTooLarge {
+                actual: usize::MAX,
+                max: self.max_frame_size,
+            });
+        };
+        if avail.len() < frame_len {
+            return Ok(None);
+        }
+
+        let mut payload = avail[cursor..frame_len].to_vec();
+        if let Some(key) = mask_key {
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= key[i & 3];
+            }
+        }
+        self.pos += frame_len;
+        self.compact_buf();
+
+        Ok(Some(ParsedFrame {
+            fin,
+            opcode,
+            payload,
+        }))
     }
 
     /// Read the next complete RFC 6455 message, or `Ok(None)` on clean EOF.
+    ///
+    /// Cancel-safe for use inside `tokio::select!`.
     pub async fn read_message(&mut self) -> Result<Option<WsMessage>, WsError> {
+        let mut tmp = [0u8; 8192];
         loop {
-            let mut header = [0u8; 2];
-            if !self.read_exact_or_eof(&mut header).await? {
-                return Ok(None);
-            }
-
-            let fin = (header[0] & 0x80) != 0;
-            let rsv = header[0] & 0x70;
-            if rsv != 0 {
-                return Err(WsError::Protocol(format!(
-                    "non-zero RSV bits in frame: 0x{rsv:02x}"
-                )));
-            }
-            let opcode = header[0] & 0x0f;
-            let masked = (header[1] & 0x80) != 0;
-
-            match self.role {
-                WsRole::Server if !masked => return Err(WsError::UnmaskedClientFrame),
-                WsRole::Client if masked => return Err(WsError::MaskedServerFrame),
-                _ => {}
-            }
-
-            let len_code = header[1] & 0x7f;
-            let payload_len: usize = match len_code {
-                0..=125 => usize::from(len_code),
-                126 => {
-                    let mut ext = [0u8; 2];
-                    self.read_exact(&mut ext).await?;
-                    usize::from(u16::from_be_bytes(ext))
-                }
-                127 => {
-                    let mut ext = [0u8; 8];
-                    self.read_exact(&mut ext).await?;
-                    let raw = u64::from_be_bytes(ext);
-                    if (raw & (1u64 << 63)) != 0 {
-                        return Err(WsError::Protocol("64-bit length has MSB set".into()));
+            let Some(ParsedFrame {
+                fin,
+                opcode,
+                payload,
+            }) = self.try_parse_frame()?
+            else {
+                let n = self.reader.read(&mut tmp).await?;
+                if n == 0 {
+                    if self.pos < self.buf.len() || self.frag_opcode.is_some() {
+                        return Err(WsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside WebSocket frame",
+                        )));
                     }
-                    usize::try_from(raw).map_err(|_| WsError::FrameTooLarge {
-                        actual: usize::MAX,
-                        max: self.max_frame_size,
-                    })?
+                    return Ok(None);
                 }
-                _ => unreachable!(),
+                self.buf.extend_from_slice(&tmp[..n]);
+                continue;
             };
-
-            if payload_len > self.max_frame_size {
-                return Err(WsError::FrameTooLarge {
-                    actual: payload_len,
-                    max: self.max_frame_size,
-                });
-            }
-
-            let mask_key = if masked {
-                let mut key = [0u8; 4];
-                self.read_exact(&mut key).await?;
-                Some(key)
-            } else {
-                None
-            };
-
-            let mut payload = vec![0u8; payload_len];
-            if payload_len > 0 {
-                self.read_exact(&mut payload).await?;
-            }
-            if let Some(key) = mask_key {
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= key[i & 3];
-                }
-            }
 
             // Control frames (0x8..=0xA) must not be fragmented and have payload <= 125 bytes.
             if opcode >= 0x8 {
@@ -758,5 +794,61 @@ mod tests {
         );
 
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn read_message_is_cancel_safe_across_split_frames_in_select() {
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let mut reader = WsReader::new(server_io, WsRole::Server, DEFAULT_MAX_FRAME_SIZE, vec![]);
+
+        // Build two valid masked client frames (16-bit extended length + small frame).
+        let payload1: Vec<u8> = (0..300u32).map(|i| (i & 0xff) as u8).collect();
+        let payload2 = b"second-frame-ok".to_vec();
+        let mut wire = Vec::new();
+        for payload in [&payload1, &payload2] {
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            wire.push(0x82); // FIN + Binary
+            if payload.len() <= 125 {
+                wire.push(0x80 | (payload.len() as u8));
+            } else {
+                wire.push(0x80 | 126);
+                wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            wire.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                wire.push(b ^ mask[i & 3]);
+            }
+        }
+
+        // Trickle the wire stream in tiny chunks while a competing channel fires
+        // continuously to cancel in-flight `read_message()` futures inside `select!`.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
+        let writer_task = tokio::spawn(async move {
+            for chunk in wire.chunks(3) {
+                client_io.write_all(chunk).await.expect("write chunk");
+                let _ = tx.send(()).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            tokio::select! {
+                biased;
+                Some(()) = rx.recv() => {
+                    // Competing event cancels in-flight read_message() mid-frame.
+                }
+                res = reader.read_message() => {
+                    let msg = res.expect("cancel-safe read must not fail").expect("frame");
+                    received.push(msg);
+                }
+            }
+        }
+
+        writer_task.await.expect("writer join");
+        assert_eq!(
+            received,
+            vec![WsMessage::Binary(payload1), WsMessage::Binary(payload2)]
+        );
     }
 }

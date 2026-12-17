@@ -6,8 +6,8 @@ use tokio::net::{TcpStream, UdpSocket};
 use vakhta_core::identity::SpiffeIdentity;
 use vakhta_core::now_ms;
 use vakhta_relay::relay::{
-    OnboardResponse, RelayConfig, RelayServer, RelayTicket, decode_udp_frame, encode_udp_frame,
-    sign_ticket, start_guest_tunnel,
+    OnboardResponse, RELAY_HEARTBEAT_FRAME, RelayConfig, RelayServer, RelayTicket,
+    decode_udp_frame, encode_udp_frame, sign_ticket, start_guest_tunnel,
 };
 use vakhta_relay::ws::{WsError, WsMessage, connect_websocket};
 
@@ -188,6 +188,17 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
     let (reply_peer, reply_payload) = decode_udp_frame(&reply_frame).expect("decode reply");
     assert_eq!(reply_peer, echo_v4);
     assert_eq!(reply_payload, opaque_ciphertext.as_slice());
+
+    // 6b. Application-level VKHB heartbeat frame echoes back for browser handover liveness detection.
+    ws.write_message(&WsMessage::Binary(RELAY_HEARTBEAT_FRAME.to_vec()))
+        .await
+        .expect("send VKHB heartbeat");
+    let hb_reply = tokio::time::timeout(Duration::from_secs(2), ws.read_message())
+        .await
+        .expect("VKHB recv timeout")
+        .expect("VKHB read ok")
+        .expect("VKHB frame");
+    assert_eq!(hb_reply, WsMessage::Binary(RELAY_HEARTBEAT_FRAME.to_vec()));
 
     // 7. Send frame targeting disallowed UDP trap peer and prove ZERO packets reach it.
     let disallowed_frame = encode_udp_frame(trap_v4, b"must-never-leave-relay");
