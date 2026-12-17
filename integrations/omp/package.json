@@ -12,6 +12,7 @@
   "files": [
     "index.mjs",
     "client.mjs",
+    "driver.mjs",
     "env.mjs",
     "session-mirror.mjs",
     "stream-state.mjs",

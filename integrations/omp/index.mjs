@@ -2179,7 +2179,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     try {
       const shim = await spawnLlmShim("llm-gateway", {
         ...cliOptions,
-        timeoutMs: testOptions.eagerShimTimeoutMs ?? 3_000,
+        timeoutMs: testOptions.eagerShimTimeoutMs ?? 15_000,
       });
       const routes = Array.isArray(shim.info?.routes) ? shim.info.routes : [];
       const unifiedCfg = buildUnifiedVakhtaProviderConfig(
