@@ -32,10 +32,15 @@ use vakhta_core::session::{
 };
 use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
+const CLI_VERSION: &str = match option_env!("VAKHTA_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vakhta",
-    version,
+    version = CLI_VERSION,
     about = "Controller CLI for the vakhta control plane"
 )]
 struct Cli {

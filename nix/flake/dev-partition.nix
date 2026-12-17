@@ -35,6 +35,28 @@
           }
         else
           { };
+      commitMsgHook = pkgs.writeShellScript "vakhta-commit-msg" ''
+        export PATH="${
+          pkgs.lib.makeBinPath [
+            pkgs.coreutils
+            pkgs.git
+            pkgs.python3
+          ]
+        }:$PATH"
+        repo_root="$(git rev-parse --show-toplevel)"
+        exec python3 "$repo_root/scripts/semver.py" lint-msg --allow-autosquash "$@"
+      '';
+      semverHistoryHook = pkgs.writeShellScript "vakhta-semver-history" ''
+        export PATH="${
+          pkgs.lib.makeBinPath [
+            pkgs.coreutils
+            pkgs.git
+            pkgs.python3
+          ]
+        }:$PATH"
+        repo_root="$(git rev-parse --show-toplevel)"
+        exec python3 "$repo_root/scripts/semver.py" check-range
+      '';
     in
     {
       treefmt = {
@@ -73,6 +95,25 @@
         check-added-large-files.enable = true;
         check-merge-conflicts.enable = true;
 
+        vakhta-commit-msg = {
+          enable = true;
+          name = "conventional commits";
+          entry = "${commitMsgHook}";
+          always_run = true;
+          pass_filenames = true;
+          stages = [ "commit-msg" ];
+        };
+
+        vakhta-semver-history = {
+          enable = true;
+          name = "semver commit history";
+          entry = "${semverHistoryHook}";
+          always_run = true;
+          pass_filenames = false;
+          verbose = true;
+          stages = [ "pre-push" ];
+        };
+
         flake-check-before-push = {
           enable = true;
           name = "authoritative Nix checks";
@@ -93,6 +134,21 @@
         vakhta-tabnet-wasm = config.packages.vakhta-tabnet-wasm;
         vakhta-omp-extension = config.packages.vakhta-omp-extension;
         terraform-provider-vakhta = config.packages.terraform-provider-vakhta;
+        semver =
+          pkgs.runCommand "vakhta-semver-check"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.git
+                pkgs.python3
+              ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              bash ${../../scripts/tests/semver-test.sh} ${../../scripts/semver.py}
+              touch "$out"
+            '';
         clippy = pkgs.rustPlatform.buildRustPackage {
           pname = "vakhta-clippy";
           version = "0.1.0";
@@ -128,6 +184,7 @@
           pkgs.clippy
           pkgs.nixd
           pkgs.openbao
+          pkgs.python3
           pkgs.rust-analyzer
           pkgs.rustc
           pkgs.rustfmt

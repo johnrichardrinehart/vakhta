@@ -7,6 +7,8 @@
   workspaceSrc,
   vakhtaOmpExtension,
   cargoLockFile,
+  buildVersion ? "0.2.0",
+  gitShortRev ? "unknown",
 }:
 let
   inherit (pkgs) lib;
@@ -249,9 +251,11 @@ let
 
   vakhta-cli-aarch64-static = pkgsMusl.rustPlatform.buildRustPackage {
     pname = "vakhta-cli-aarch64-static";
-    version = "0.1.0";
+    version = buildVersion;
     src = workspaceSrc;
     cargoLock.lockFile = cargoLockFile;
+    VAKHTA_BUILD_VERSION = buildVersion;
+    VAKHTA_BUILD_REVISION = gitShortRev;
     cargoBuildFlags = [
       "-p"
       "vakhta-cli"

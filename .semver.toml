@@ -1,0 +1,17 @@
+# SemVer anchor for automatic commit-history version folding.
+#
+# `scripts/semver.py` starts from the nearest reachable `vX.Y.Z` git tag if one
+# is at or after `anchor_commit`, otherwise from `(base_version, anchor_commit)`.
+# Every commit after the anchor (along `--first-parent --reverse`) is folded
+# left-to-right according to Conventional Commits 1.0.0 + SemVer 2.0.0:
+#
+#   - breaking (`!` or `BREAKING CHANGE:` footer):
+#       major == 0 -> bump minor (0.y.z -> 0.(y+1).0)
+#       major >= 1 -> bump major (x.y.z -> (x+1).0.0)
+#   - feat: bump minor (x.y.z -> x.(y+1).0)
+#   - fix, perf, deps, revert: bump patch (x.y.z -> x.y.(z+1))
+#   - build, chore, ci, docs, refactor, style, test: no bump
+#
+# To graduate from 0.x to 1.0.0, create an annotated git tag `v1.0.0`.
+base_version = "0.2.0"
+anchor_commit = "856b9932e4028c2d2127376196afece3670b2ba7"

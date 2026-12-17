@@ -34,15 +34,9 @@
         fileset = ../../terraform-provider-vakhta;
       };
 
-      guestUserland =
-        if system == "x86_64-linux" then
-          import ./guest-userland.nix {
-            inherit inputs pkgs workspaceSrc;
-            vakhtaOmpExtension = config.packages.vakhta-omp-extension;
-            cargoLockFile = ../../Cargo.lock;
-          }
-        else
-          { };
+      semverAnchor = builtins.fromTOML (builtins.readFile ../../.semver.toml);
+      buildVersionEnv = builtins.getEnv "VAKHTA_BUILD_VERSION";
+      buildVersion = if buildVersionEnv != "" then buildVersionEnv else semverAnchor.base_version;
 
       rawLastMod = inputs.self.lastModifiedDate or "19700101000000";
       commitTimestampUtc =
@@ -57,9 +51,26 @@
       gitShortRev = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
       gitFullRev = inputs.self.rev or inputs.self.dirtyRev or "unknown";
       gitDirty = !(inputs.self ? rev);
+
+      guestUserland =
+        if system == "x86_64-linux" then
+          import ./guest-userland.nix {
+            inherit
+              inputs
+              pkgs
+              workspaceSrc
+              buildVersion
+              gitShortRev
+              ;
+            vakhtaOmpExtension = config.packages.vakhta-omp-extension;
+            cargoLockFile = ../../Cargo.lock;
+          }
+        else
+          { };
+
       webVersionJson = pkgs.writeText "vakhta-web-version.json" (
         builtins.toJSON {
-          version = "0.1.0";
+          version = buildVersion;
           inherit
             gitShortRev
             gitFullRev
@@ -77,7 +88,11 @@
           in
           import ./android.nix {
             pkgs = android.androidPkgs;
-            inherit android guestUserland;
+            inherit
+              android
+              guestUserland
+              buildVersion
+              ;
             inherit (inputs) self;
           }
         else
@@ -93,9 +108,11 @@
         }:
         pkgs.rustPlatform.buildRustPackage {
           inherit pname;
-          version = "0.1.0";
+          version = buildVersion;
           src = workspaceSrc;
           cargoLock.lockFile = ../../Cargo.lock;
+          VAKHTA_BUILD_VERSION = buildVersion;
+          VAKHTA_BUILD_REVISION = gitShortRev;
           cargoBuildFlags = [
             "-p"
             cargoPackage
@@ -155,14 +172,14 @@
 
         terraform-provider-vakhta = pkgs.buildGoModule {
           pname = "terraform-provider-vakhta";
-          version = "0.1.0";
+          version = buildVersion;
           src = terraformProviderSrc;
           vendorHash = "sha256-agAcmG+t8d4raXi1B37uVjiI9Z2N3H3hXdnnsKuCKJ4=";
           env.CGO_ENABLED = 0;
           ldflags = [
             "-s"
             "-w"
-            "-X main.version=0.1.0"
+            "-X main.version=${buildVersion}"
           ];
           meta = {
             description = "Terraform / OpenTofu provider for managing vakhtad compute providers, quotas, targets, and golden images";
@@ -172,7 +189,7 @@
 
         vakhta-tabnet-wasm = pkgs.stdenv.mkDerivation {
           pname = "vakhta-tabnet-wasm";
-          version = "0.1.0";
+          version = buildVersion;
           src = tabnetSrc;
           nativeBuildInputs = [
             pkgs.go
@@ -225,7 +242,7 @@
 
         vakhta-omp-extension = pkgs.stdenv.mkDerivation {
           pname = "vakhta-omp-extension";
-          version = "0.1.0";
+          version = buildVersion;
           src = ompExtensionSrc;
           nativeCheckInputs = [
             pkgs.nodejs

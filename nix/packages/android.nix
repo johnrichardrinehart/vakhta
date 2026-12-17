@@ -7,6 +7,7 @@
   android,
   guestUserland ? null,
   self ? { },
+  buildVersion ? (builtins.fromTOML (builtins.readFile ../../.semver.toml)).base_version,
 }:
 let
   inherit (pkgs)
@@ -188,11 +189,17 @@ let
   gitFullRev = self.rev or self.dirtyRev or "unknown";
   gitDirty = !(self ? rev);
 
-  apkVersionCode = 25;
+  semverParts = builtins.map lib.toInt (lib.splitString "." buildVersion);
+  derivedVersionCode =
+    (builtins.elemAt semverParts 0) * 1000000
+    + (builtins.elemAt semverParts 1) * 1000
+    + (builtins.elemAt semverParts 2);
+  versionCodeEnv = builtins.getEnv "VAKHTA_ANDROID_VERSION_CODE";
+  apkVersionCode = if versionCodeEnv != "" then lib.toInt versionCodeEnv else derivedVersionCode;
 
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
-    version = "0.2.0";
+    version = buildVersion;
     versionCode = apkVersionCode;
 
     src = lib.fileset.toSource {
@@ -220,7 +227,7 @@ let
       package dev.johnrinehart.vakhta;
 
       public final class BuildMetadata {
-          public static final String VERSION_NAME = "0.2.0";
+          public static final String VERSION_NAME = "${buildVersion}";
           public static final int VERSION_CODE = ${toString apkVersionCode};
           public static final String GIT_SHORT_REV = "${gitShortRev}";
           public static final String GIT_FULL_REV = "${gitFullRev}";
