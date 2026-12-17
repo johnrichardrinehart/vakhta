@@ -188,7 +188,7 @@ let
   gitFullRev = self.rev or self.dirtyRev or "unknown";
   gitDirty = !(self ? rev);
 
-  apkVersionCode = 22;
+  apkVersionCode = 23;
 
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";

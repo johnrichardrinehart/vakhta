@@ -256,7 +256,9 @@ class VakhtaVpnService : VpnService() {
             } catch (_: Throwable) {
                 return -1
             }
-        val loopback = InetAddress.getLoopbackAddress()
+        // Android's InetAddress.getLoopbackAddress() returns IPv6 ::1, whereas Nebula connects to
+        // IPv4 127.0.0.1:$localPort. Build IPv4 loopback directly without DNS lookup.
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         val sock =
             try {
                 DatagramSocket(0, loopback)
