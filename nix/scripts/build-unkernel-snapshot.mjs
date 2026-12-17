@@ -112,7 +112,7 @@ const prep = await vm.exec("sh", [
     "mkdir -p /opt/vakhta /run/vakhta-creds /run/vakhta /run/vakhta-warm /var/run/nebula /root/.omp/agent /tmp",
     "chmod 0700 /run/vakhta-creds /run/vakhta /run/vakhta-warm",
     "mount -t erofs -o ro /dev/wda /opt/vakhta",
-    "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\nenabledModels:\\n  - \"vakhta/*\"\\n' > /root/.omp/agent/config.yml",
+    "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\n' > /root/.omp/agent/config.yml",
     "printf 'providers:\\n  vakhta:\\n    baseUrl: https://10.78.0.1:8443/v1\\n    api: openai-completions\\n    apiKey: vakhta-mtls\\n    models:\\n      - id: default\\n' > /root/.omp/agent/models.yml",
   ].join(" && "),
 ]);
@@ -251,23 +251,35 @@ while (performance.now() - tIdle0 < 25_000) {
   prevTicks = ticks;
 }
 
-// Prove live interactive keystroke echo before snapshotting, then erase cleanly.
-const beforeProbeLen = probeBuf.length;
-const tKey0 = performance.now();
-await probe.write("Z");
-while (
-  performance.now() - tKey0 < 8_000 &&
-  !stripAnsi(probeBuf.slice(beforeProbeLen)).includes("Z")
-) {
-  await sleep(25);
-}
-if (!stripAnsi(probeBuf.slice(beforeProbeLen)).includes("Z")) {
-  throw new Error("pre-snapshot keystroke probe 'Z' was not echoed by omp");
+// Warm up JSC's interactive typing, slash-command, and backspace paths before
+// snapshotting so the very first keystrokes after restore avoid cold JIT stalls.
+const warmupChars = "warmup-typing";
+const warmupLatencies = [];
+for (const ch of warmupChars) {
+  const beforeLen = probeBuf.length;
+  const tKey = performance.now();
+  await probe.write(ch);
+  while (
+    performance.now() - tKey < 8_000 &&
+    !stripAnsi(probeBuf.slice(beforeLen)).includes(ch)
+  ) {
+    await sleep(15);
+  }
+  if (!stripAnsi(probeBuf.slice(beforeLen)).includes(ch)) {
+    throw new Error(
+      `pre-snapshot keystroke warmup '${ch}' was not echoed by omp`,
+    );
+  }
+  warmupLatencies.push(Math.round(performance.now() - tKey));
 }
 console.log(
-  `[snapshot] pre-snapshot keystroke 'Z' echoed in ${(performance.now() - tKey0).toFixed(0)} ms`,
+  `[snapshot] pre-snapshot typing warmup (${warmupChars.length} keys) ms=[${warmupLatencies.join(", ")}]`,
 );
-await probe.write("\x7f");
+// Clear the editor cleanly via Backspace so the backspace path is warm too.
+for (let i = 0; i < warmupChars.length; i += 1) {
+  await probe.write("\x7f");
+  await sleep(30);
+}
 await sleep(400);
 
 // Disconnect the probe client cleanly (omp remains alive inside _omp-hold).
@@ -345,9 +357,6 @@ const p2 = await vm2.spawn(
 const r2 = p2.output.getReader();
 let out2 = "";
 let banner2At = null;
-let typeOff2 = null;
-let typeT2 = null;
-let echo2At = null;
 let r2Run = true;
 const pump2 = (async () => {
   try {
@@ -360,13 +369,6 @@ const pump2 = (async () => {
         stripAnsi(out2).includes("to change thinking effort")
       ) {
         banner2At = performance.now() - tAtt0;
-      }
-      if (
-        typeOff2 !== null &&
-        echo2At === null &&
-        stripAnsi(out2.slice(typeOff2)).includes("hello-nix")
-      ) {
-        echo2At = performance.now() - typeT2;
       }
     }
   } catch {
@@ -383,24 +385,32 @@ if (banner2At === null) {
   );
 }
 await sleep(150);
-typeOff2 = out2.length;
-typeT2 = performance.now();
-await p2.write("hello-nix");
-while (echo2At === null && performance.now() - typeT2 < 5_000) {
-  await sleep(15);
+const postRestoreKeys = "abcdefgh";
+const postRestoreLatencies = [];
+for (const ch of postRestoreKeys) {
+  const off = out2.length;
+  const tK = performance.now();
+  await p2.write(ch);
+  while (
+    performance.now() - tK < 5_000 &&
+    !stripAnsi(out2.slice(off)).includes(ch)
+  ) {
+    await sleep(10);
+  }
+  if (!stripAnsi(out2.slice(off)).includes(ch)) {
+    throw new Error(
+      `snapshot self-check failed: live keystroke '${ch}' did not echo after restore`,
+    );
+  }
+  postRestoreLatencies.push(Math.round(performance.now() - tK));
 }
 r2Run = false;
 await r2.cancel().catch(() => {});
 await pump2;
 await vm2.stop();
 
-if (echo2At === null) {
-  throw new Error(
-    "snapshot self-check failed: live typing did not echo after restore",
-  );
-}
 console.log(
-  `[snapshot] self-check PASS: decode=${(tRest0 - tDec0).toFixed(0)} ms, restore=${(tRest1 - tRest0).toFixed(0)} ms, attach-banner=${banner2At.toFixed(0)} ms, live-echo=${echo2At.toFixed(0)} ms`,
+  `[snapshot] self-check PASS: decode=${(tRest0 - tDec0).toFixed(0)} ms, restore=${(tRest1 - tRest0).toFixed(0)} ms, attach-banner=${banner2At.toFixed(0)} ms, keystrokes-ms=[${postRestoreLatencies.join(", ")}]`,
 );
 
 fs.mkdirSync(OUT_DIR, { recursive: true });

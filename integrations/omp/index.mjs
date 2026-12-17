@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { hostname, userInfo } from "node:os";
-import { resolve as resolvePath } from "node:path";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { homedir, hostname, userInfo } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 import {
   createSession,
   driverAcquire,
@@ -2196,6 +2196,35 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         const prevShim = ambientShimHandle;
         ambientShimHandle = shim;
         ambientProviderConfig = unifiedCfg;
+        const activeCtx = ctx ?? currentCtx;
+        // Drop the build-time placeholder `models.yml` (`vakhta/default`) before
+        // registering live brokered routes so `/model` lists only live vakhta models.
+        const agentHome =
+          cliOptions.homeDir ??
+          (cliOptions.env ?? process.env)?.HOME ??
+          homedir();
+        const placeholderModelsPath = join(
+          agentHome,
+          ".omp",
+          "agent",
+          "models.yml",
+        );
+        try {
+          if (existsSync(placeholderModelsPath)) {
+            const rawModels = readFileSync(placeholderModelsPath, "utf8");
+            if (
+              rawModels.includes("apiKey: vakhta-mtls") &&
+              rawModels.includes("id: default")
+            ) {
+              unlinkSync(placeholderModelsPath);
+              if (typeof activeCtx?.modelRegistry?.refresh === "function") {
+                await activeCtx.modelRegistry.refresh("offline");
+              }
+            }
+          }
+        } catch {
+          // Best-effort cleanup of build-time placeholder models.yml.
+        }
         pi.registerProvider("vakhta", unifiedCfg);
         if (prevShim && prevShim !== shim) {
           try {
@@ -2204,7 +2233,6 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             // Ignore prior shim teardown errors.
           }
         }
-        const activeCtx = ctx ?? currentCtx;
         if (
           activeCtx?.modelRegistry &&
           typeof pi.setModel === "function" &&

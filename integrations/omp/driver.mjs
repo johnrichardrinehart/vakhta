@@ -385,9 +385,11 @@ export function selectPreferredOmpModel(
     );
     if (partial) return partial;
   }
+  const opusCandidates = candidates.filter((m) => /opus/i.test(m.id));
+  const sonnetCandidates = candidates.filter((m) => /sonnet/i.test(m.id));
   const preferredDefault =
-    candidates.find((m) => /opus/i.test(m.id)) ||
-    candidates.find((m) => /sonnet/i.test(m.id));
+    opusCandidates[opusCandidates.length - 1] ||
+    sonnetCandidates[sonnetCandidates.length - 1];
   return preferredDefault || candidates[0];
 }
 

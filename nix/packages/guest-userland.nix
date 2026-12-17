@@ -380,8 +380,6 @@ let
     startup:
       setupWizard: false
       checkUpdate: false
-    enabledModels:
-      - "vakhta/*"
     EOF
     fi
     if [ ! -f /root/.omp/agent/models.yml ]; then

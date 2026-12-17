@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -1527,8 +1529,25 @@ if (cmd === "mcp") {
       const logPath = join(dir, "calls.jsonl");
       const mockBin = createMockVakhtaBin(dir, logPath);
       const envFile = join(dir, "env.sh");
+      const ompAgentDir = join(dir, ".omp", "agent");
+      mkdirSync(ompAgentDir, { recursive: true });
+      const placeholderModelsPath = join(ompAgentDir, "models.yml");
+      writeFileSync(
+        placeholderModelsPath,
+        [
+          "providers:",
+          "  vakhta:",
+          "    baseUrl: https://10.78.0.1:8443/v1",
+          "    api: openai-completions",
+          "    apiKey: vakhta-mtls",
+          "    models:",
+          "      - id: default",
+          "",
+        ].join("\n"),
+      );
       const registeredProviders = new Map();
       const setModels = [];
+      const refreshModes = [];
 
       const harness = createHarness();
       harness.pi.registerProvider = (name, cfg) => {
@@ -1541,6 +1560,9 @@ if (cmd === "mcp") {
       };
       harness.ctx.model = { provider: "vakhta", id: "default" };
       harness.ctx.modelRegistry = {
+        async refresh(mode) {
+          refreshModes.push(mode);
+        },
         getAll() {
           const all = [];
           for (const [provider, cfg] of registeredProviders.entries()) {
@@ -1583,6 +1605,8 @@ if (cmd === "mcp") {
           () => setModels.some((m) => m.id === "claude-opus-5-5"),
           4000,
         );
+        assert.equal(existsSync(placeholderModelsPath), false);
+        assert.deepEqual(refreshModes, ["offline"]);
         assert.ok(
           setModels.some(
             (m) => m.provider === "vakhta" && m.id === "claude-opus-5-5",

@@ -876,17 +876,31 @@ select {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12.5px;
-  line-height: 1.42;
+  line-height: 18px;
   white-space: pre;
   color: #e2e8f0;
   background: #0b0e14;
   outline: none;
 }
 
+.vt-scrollback,
+.vt-viewport {
+  display: block;
+}
+
 .vt-row {
+  display: block;
   white-space: pre;
-  line-height: 1.42;
-  min-height: 1.42em;
+  height: 18px;
+  line-height: 18px;
+  overflow: hidden;
+}
+
+.vt-row > span {
+  display: inline-block;
+  height: 18px;
+  line-height: 18px;
+  vertical-align: top;
 }
 
 .terminal-screen:focus {
