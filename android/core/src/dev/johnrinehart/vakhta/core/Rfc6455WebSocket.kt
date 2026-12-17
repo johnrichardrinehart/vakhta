@@ -6,6 +6,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
@@ -334,6 +335,7 @@ private constructor(
             maxFrameSize: Int = DEFAULT_MAX_FRAME_SIZE,
             headers: Map<String, String> = emptyMap(),
             threadName: String = "vakhta-ws",
+            protectSocket: ((Socket) -> Unit)? = null,
         ): Rfc6455WebSocket {
             val uri = URI(url)
             val scheme = uri.scheme?.lowercase() ?: throw IOException("Missing scheme in $url")
@@ -352,29 +354,33 @@ private constructor(
             val rawPath = uri.rawPath.orEmpty().ifEmpty { "/" }
             val pathAndQuery = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
 
+            val rawSock = connectTcpWithFallback(host, port, connectTimeoutMs, protectSocket)
             val socket: Socket =
                 if (secure) {
-                    val rawSock = Socket()
-                    rawSock.connect(InetSocketAddress(host, port), connectTimeoutMs)
-                    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                    val ssl = factory.createSocket(rawSock, host, port, true) as SSLSocket
-                    ssl.tcpNoDelay = true
-                    val params = ssl.sslParameters
-                    params.endpointIdentificationAlgorithm = "HTTPS"
-                    ssl.sslParameters = params
-                    ssl.startHandshake()
-                    if (
-                        !HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)
-                    ) {
-                        ssl.close()
-                        throw IOException("TLS hostname verification failed for $host")
+                    try {
+                        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                        val ssl = factory.createSocket(rawSock, host, port, true) as SSLSocket
+                        ssl.tcpNoDelay = true
+                        val params = ssl.sslParameters
+                        params.endpointIdentificationAlgorithm = "HTTPS"
+                        ssl.sslParameters = params
+                        ssl.startHandshake()
+                        if (
+                            !HttpsURLConnection.getDefaultHostnameVerifier()
+                                .verify(host, ssl.session)
+                        ) {
+                            ssl.close()
+                            throw IOException("TLS hostname verification failed for $host")
+                        }
+                        ssl
+                    } catch (e: Throwable) {
+                        try {
+                            rawSock.close()
+                        } catch (_: IOException) {}
+                        throw e
                     }
-                    ssl
                 } else {
-                    Socket().apply {
-                        connect(InetSocketAddress(host, port), connectTimeoutMs)
-                        tcpNoDelay = true
-                    }
+                    rawSock.apply { tcpNoDelay = true }
                 }
 
             try {
@@ -461,6 +467,33 @@ private constructor(
                 } catch (_: IOException) {}
                 throw e
             }
+        }
+
+        private fun connectTcpWithFallback(
+            host: String,
+            port: Int,
+            connectTimeoutMs: Int,
+            protectSocket: ((Socket) -> Unit)?,
+        ): Socket {
+            val addrs = InetAddress.getAllByName(host)
+            if (addrs.isEmpty()) {
+                throw IOException("No addresses resolved for $host")
+            }
+            var lastErr: IOException? = null
+            for (addr in addrs) {
+                val sock = Socket()
+                try {
+                    protectSocket?.invoke(sock)
+                    sock.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+                    return sock
+                } catch (e: IOException) {
+                    lastErr = e
+                    try {
+                        sock.close()
+                    } catch (_: IOException) {}
+                }
+            }
+            throw lastErr ?: IOException("Failed to connect to $host:$port")
         }
 
         private fun readHttpResponseHeaders(input: InputStream): String {

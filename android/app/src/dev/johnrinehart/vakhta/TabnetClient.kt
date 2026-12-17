@@ -17,6 +17,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
@@ -232,11 +233,13 @@ object TabnetClient {
         serverUrl: String,
         ticket: String,
         listener: Rfc6455WebSocket.Listener = object : Rfc6455WebSocket.Listener {},
+        protectSocket: ((Socket) -> Unit)? = null,
     ): Rfc6455WebSocket =
         Rfc6455WebSocket.connect(
             url = TabnetUrls.udpRelayWsUrl(serverUrl, ticket),
             listener = listener,
             threadName = "vakhta-udp-relay-ws",
+            protectSocket = protectSocket,
         )
 
     private fun openConnection(url: String, method: String): HttpURLConnection {

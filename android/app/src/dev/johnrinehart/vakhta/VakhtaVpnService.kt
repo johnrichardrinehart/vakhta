@@ -6,6 +6,8 @@ import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
+import android.util.Log
 import dev.johnrinehart.vakhta.core.Rfc6455WebSocket
 import dev.johnrinehart.vakhta.core.UdpRelayFrame
 import java.io.File
@@ -14,6 +16,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -33,6 +36,7 @@ class VakhtaVpnService : VpnService() {
     @Volatile private var tunnelGen: Long = 0L
     private val relayRunning = AtomicBoolean(false)
     @Volatile private var relayWs: Rfc6455WebSocket? = null
+    private var relayConnectorThread: Thread? = null
     private var localUdp: DatagramSocket? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -103,6 +107,10 @@ class VakhtaVpnService : VpnService() {
                     .setMtu(1300)
                     .addAddress(addrIp, addrPrefix)
                     .addRoute(routeIp, routePrefix)
+                    // Keep split-tunnel IPv6 usable on carrier networks (DNS64/464XLAT) instead of
+                    // installing ::/0 unreachable.
+                    .allowFamily(OsConstants.AF_INET6)
+                    .allowBypass()
                     .establish()
             } catch (e: Throwable) {
                 return failStart(
@@ -260,57 +268,142 @@ class VakhtaVpnService : VpnService() {
         }
         val nebulaPeerPort = AtomicInteger(0)
 
-        val wsListener =
-            object : Rfc6455WebSocket.Listener {
-                override fun onBinary(ws: Rfc6455WebSocket, bytes: ByteArray) {
-                    val decoded =
+        val connector =
+            Thread(
+                {
+                    var backoffMs = 500L
+                    while (relayRunning.get() && gen == tunnelGen && !sock.isClosed) {
+                        val closedLatch = CountDownLatch(1)
+                        val wsListener =
+                            object : Rfc6455WebSocket.Listener {
+                                override fun onBinary(ws: Rfc6455WebSocket, bytes: ByteArray) {
+                                    val decoded =
+                                        try {
+                                            UdpRelayFrame.decode(bytes)
+                                        } catch (_: Throwable) {
+                                            return
+                                        }
+                                    val dstPort = nebulaPeerPort.get()
+                                    if (dstPort <= 0) return
+                                    try {
+                                        val pkt =
+                                            DatagramPacket(
+                                                decoded.payload,
+                                                decoded.payload.size,
+                                                InetAddress.getByName("127.0.0.1"),
+                                                dstPort,
+                                            )
+                                        sock.send(pkt)
+                                    } catch (_: Throwable) {}
+                                }
+
+                                override fun onClosed(
+                                    ws: Rfc6455WebSocket,
+                                    code: Int,
+                                    reason: String,
+                                ) {
+                                    Log.w(
+                                        TAG,
+                                        "UDP relay WebSocket closed: code=$code reason=$reason",
+                                    )
+                                    closedLatch.countDown()
+                                }
+
+                                override fun onError(ws: Rfc6455WebSocket, error: Throwable) {
+                                    Log.w(TAG, "UDP relay WebSocket error: ${error.message}", error)
+                                    closedLatch.countDown()
+                                }
+                            }
+
+                        val connectedAt = System.nanoTime()
+                        var ws: Rfc6455WebSocket? = null
                         try {
-                            UdpRelayFrame.decode(bytes)
-                        } catch (_: Throwable) {
-                            return
-                        }
-                    val dstPort = nebulaPeerPort.get()
-                    if (dstPort <= 0) return
-                    try {
-                        val pkt =
-                            DatagramPacket(
-                                decoded.payload,
-                                decoded.payload.size,
-                                InetAddress.getByName("127.0.0.1"),
-                                dstPort,
+                            ws =
+                                TabnetClient.connectBlindRelay(
+                                    serverUrl = serverUrl,
+                                    ticket = relayTicket,
+                                    listener = wsListener,
+                                    protectSocket = { rawSock -> protect(rawSock) },
+                                )
+                            val active =
+                                synchronized(stateLock) {
+                                    if (!relayRunning.get() || gen != tunnelGen) {
+                                        false
+                                    } else {
+                                        relayWs = ws
+                                        true
+                                    }
+                                }
+                            if (!active) {
+                                try {
+                                    ws.close(1000, "vpn stopped")
+                                } catch (_: Throwable) {}
+                                return@Thread
+                            }
+                            Log.i(TAG, "UDP relay WebSocket connected for $peerIp:$peerPort")
+                            closedLatch.await()
+                        } catch (e: InterruptedException) {
+                            break
+                        } catch (e: Throwable) {
+                            Log.w(
+                                TAG,
+                                "UDP relay WebSocket connect failed: ${e.message ?: e.javaClass.simpleName}",
+                                e,
                             )
-                        sock.send(pkt)
-                    } catch (_: Throwable) {}
-                }
+                        } finally {
+                            synchronized(stateLock) {
+                                if (relayWs === ws) {
+                                    relayWs = null
+                                }
+                            }
+                            try {
+                                ws?.close(1000, "reconnecting")
+                            } catch (_: Throwable) {}
+                        }
+
+                        if (!relayRunning.get() || gen != tunnelGen || sock.isClosed) break
+                        val aliveNs = System.nanoTime() - connectedAt
+                        backoffMs =
+                            if (ws != null && aliveNs >= 5_000_000_000L) {
+                                500L
+                            } else {
+                                (backoffMs * 2L).coerceAtMost(5_000L)
+                            }
+                        try {
+                            Thread.sleep(backoffMs)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                },
+                "vakhta-android-udp-ws",
+            )
+        synchronized(stateLock) {
+            if (gen != tunnelGen) {
+                try {
+                    sock.close()
+                } catch (_: Throwable) {}
+                return -1
             }
+            relayConnectorThread = connector
+        }
+        connector.isDaemon = true
+        connector.start()
 
         Thread(
                 {
+                    val buf = ByteArray(4096)
                     try {
-                        val ws = TabnetClient.connectBlindRelay(serverUrl, relayTicket, wsListener)
-                        val active =
-                            synchronized(stateLock) {
-                                if (!relayRunning.get() || gen != tunnelGen) {
-                                    false
-                                } else {
-                                    relayWs = ws
-                                    true
-                                }
-                            }
-                        if (!active) {
-                            try {
-                                ws.close(1000, "vpn stopped")
-                            } catch (_: Throwable) {}
-                            return@Thread
-                        }
-                        val buf = ByteArray(4096)
                         while (relayRunning.get() && gen == tunnelGen && !sock.isClosed) {
                             val pkt = DatagramPacket(buf, buf.size)
                             sock.receive(pkt)
                             nebulaPeerPort.set(pkt.port)
-                            val payload = buf.copyOf(pkt.length)
-                            val frame = UdpRelayFrame.encode(peerIp, peerPort, payload)
-                            ws.sendBinary(frame)
+                            val ws = relayWs
+                            if (ws != null && ws.isOpen) {
+                                val payload = buf.copyOf(pkt.length)
+                                val frame = UdpRelayFrame.encode(peerIp, peerPort, payload)
+                                ws.sendBinary(frame)
+                            }
                         }
                     } catch (_: Throwable) {}
                 },
@@ -334,6 +427,8 @@ class VakhtaVpnService : VpnService() {
             relayWs?.close(1000, "vpn stopped")
         } catch (_: Throwable) {}
         relayWs = null
+        relayConnectorThread?.interrupt()
+        relayConnectorThread = null
         try {
             localUdp?.close()
         } catch (_: Throwable) {}
@@ -359,6 +454,7 @@ class VakhtaVpnService : VpnService() {
     }
 
     companion object {
+        private const val TAG = "VakhtaVpnService"
         const val ACTION_START = "dev.johnrinehart.vakhta.VPN_START"
         const val ACTION_STOP = "dev.johnrinehart.vakhta.VPN_STOP"
         const val EXTRA_OVERLAY_CIDR = "overlay_cidr"
