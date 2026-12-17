@@ -92,6 +92,43 @@ let
     '';
   };
 
+  # PulseAudio simple API shim (libpulse-simple.so.0 / libpulse.so.0) bridging glibc
+  # audio playback and capture (e.g. omp speaker and microphone) to Android's local
+  # AudioTrack/AudioRecord Unix socket bridge.
+  libvakhta-glibc-pulse = glibcCross.stdenv.mkDerivation {
+    pname = "libvakhta-glibc-pulse";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../../android/native/pulse;
+      fileset = ../../android/native/pulse;
+    };
+    buildPhase = ''
+      runHook preBuild
+      # Verify the PulseAudio simple ABI and wire protocol on the build host before cross-compiling.
+      mkdir -p host-test
+      ${pkgs.stdenv.cc}/bin/cc -shared -fPIC -O2 -Wall -Wextra -Werror \
+        -Wl,-soname,libpulse-simple.so.0 \
+        -o host-test/libvakhta_glibc_pulse.so libvakhta_pulse.c
+      ln -s libvakhta_glibc_pulse.so host-test/libpulse-simple.so.0
+      ln -s libvakhta_glibc_pulse.so host-test/libpulse.so.0
+      ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror \
+        -o host-test/test_pulse_shim test_pulse_shim.c -ldl -pthread
+      ./host-test/test_pulse_shim \
+        "$PWD/host-test/libpulse-simple.so.0" \
+        "$PWD/host-test/libpulse.so.0"
+
+      $CC -shared -fPIC -O2 -Wall -Wextra -Werror \
+        -Wl,-soname,libpulse-simple.so.0 \
+        -o libvakhta_glibc_pulse.so libvakhta_pulse.c
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libvakhta_glibc_pulse.so "$out/lib/libvakhta_glibc_pulse.so"
+      runHook postInstall
+    '';
+  };
+
   # Android-native ip utility compiled against Bionic (API 28+ arm64-v8a).
   # Uses Bionic's getifaddrs() and non-binding RTM_GETROUTE so `ip -br -c a`,
   # `ip link`, and `ip route` work under Android 11+ SELinux (which denies
@@ -267,6 +304,7 @@ let
 
             OMPLIB="${guestUserland.ompGlibcShim}/lib"
             cp -L "${libvakhta-glibc-seccomp}/lib/libvakhta_glibc_seccomp.so" "$LIBDIR/libvakhta_glibc_seccomp.so"
+            cp -L "${libvakhta-glibc-pulse}/lib/libvakhta_glibc_pulse.so" "$LIBDIR/libvakhta_glibc_pulse.so"
             cp -L "${androidGlibc}/lib/ld-linux-aarch64.so.1" "$LIBDIR/libvakhta_glibc_ld.so"
             cp -L "${androidGlibc}/lib/libc.so.6" "$LIBDIR/libvakhta_glibc_libc.so"
             cp -L "${androidGlibc}/lib/libm.so.6" "$LIBDIR/libvakhta_glibc_libm.so"

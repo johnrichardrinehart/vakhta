@@ -30,6 +30,7 @@ fun main() {
     testProfilesRoundtrip()
     testSseParser()
     testUdpRelayFrame()
+    testAudioBridgeProtocol()
     testVt100Terminal()
     testScrollCaptureGeometry()
     testKeyEncoder()
@@ -772,6 +773,7 @@ private fun testAndroidManifestStaticCheck() {
             "android.permission.FOREGROUND_SERVICE",
             "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
             "android.permission.POST_NOTIFICATIONS",
+            "android.permission.RECORD_AUDIO",
         )) {
         assertTrue(xml.contains(perm), "AndroidManifest.xml missing permission $perm")
     }
@@ -783,6 +785,100 @@ private fun testAndroidManifestStaticCheck() {
         xml.contains("stateHidden|adjustResize"),
         "AndroidManifest.xml must declare windowSoftInputMode stateHidden|adjustResize",
     )
+}
+
+private fun testAudioBridgeProtocol() {
+    val playReq =
+        AudioBridgeProtocol.OpenRequest(
+            direction = AudioBridgeProtocol.DIR_PLAYBACK,
+            format = AudioBridgeProtocol.FMT_FLOAT32LE,
+            channels = 1,
+            sampleRate = 24_000,
+            bufferHintBytes = 3_840,
+        )
+    assertEquals(4, playReq.bytesPerSample)
+    assertEquals(4, playReq.frameSizeBytes)
+    val encoded = AudioBridgeProtocol.encodeOpenRequest(playReq)
+    assertEquals(AudioBridgeProtocol.HEADER_BYTES, encoded.size)
+    val parsed = AudioBridgeProtocol.parseOpenRequest(encoded)
+    assertEquals(AudioBridgeProtocol.ParseResult.Ok(playReq), parsed)
+
+    val recReq =
+        AudioBridgeProtocol.OpenRequest(
+            direction = AudioBridgeProtocol.DIR_RECORD,
+            format = AudioBridgeProtocol.FMT_S16LE,
+            channels = 2,
+            sampleRate = 48_000,
+            bufferHintBytes = 0,
+        )
+    assertEquals(4, recReq.frameSizeBytes)
+    assertEquals(
+        AudioBridgeProtocol.ParseResult.Ok(recReq),
+        AudioBridgeProtocol.parseOpenRequest(AudioBridgeProtocol.encodeOpenRequest(recReq)),
+    )
+
+    // Reject bad magic, short header, unsupported format, invalid direction, and out-of-range rate.
+    assertTrue(
+        AudioBridgeProtocol.parseOpenRequest(ByteArray(8)) is AudioBridgeProtocol.ParseResult.Error
+    )
+    val badMagic = encoded.copyOf().apply { this[0] = 'X'.code.toByte() }
+    assertEquals(
+        AudioBridgeProtocol.PA_ERR_PROTOCOL,
+        (AudioBridgeProtocol.parseOpenRequest(badMagic) as AudioBridgeProtocol.ParseResult.Error)
+            .paErrorCode,
+    )
+    val badFmt = encoded.copyOf().apply { this[6] = 99 }
+    assertEquals(
+        AudioBridgeProtocol.PA_ERR_NOTSUPPORTED,
+        (AudioBridgeProtocol.parseOpenRequest(badFmt) as AudioBridgeProtocol.ParseResult.Error)
+            .paErrorCode,
+    )
+    val badRate = AudioBridgeProtocol.encodeOpenRequest(playReq.copy(sampleRate = 4_000))
+    assertEquals(
+        AudioBridgeProtocol.PA_ERR_INVALID,
+        (AudioBridgeProtocol.parseOpenRequest(badRate) as AudioBridgeProtocol.ParseResult.Error)
+            .paErrorCode,
+    )
+
+    // Response encoding.
+    val denied = AudioBridgeProtocol.encodeOpenResponse(AudioBridgeProtocol.PA_ERR_ACCESS)
+    assertEquals(AudioBridgeProtocol.RESPONSE_BYTES, denied.size)
+    assertEquals(AudioBridgeProtocol.PA_ERR_ACCESS, denied[0].toInt() and 0xff)
+
+    // Float32 <-> PCM16 fallback conversion roundtrip + clamping + NaN safety.
+    val floats = floatArrayOf(0.0f, 0.5f, -0.5f, 2.0f, -2.0f, Float.NaN)
+    val fBytes = ByteArray(floats.size * 4)
+    for (i in floats.indices) {
+        val bits = floats[i].toRawBits()
+        fBytes[i * 4] = (bits and 0xff).toByte()
+        fBytes[i * 4 + 1] = ((bits ushr 8) and 0xff).toByte()
+        fBytes[i * 4 + 2] = ((bits ushr 16) and 0xff).toByte()
+        fBytes[i * 4 + 3] = ((bits ushr 24) and 0xff).toByte()
+    }
+    val pcm16 = ByteArray(floats.size * 2)
+    assertEquals(
+        floats.size * 2,
+        AudioBridgeProtocol.float32LeToPcm16Le(fBytes, fBytes.size, pcm16),
+    )
+    val roundtrip = ByteArray(floats.size * 4)
+    assertEquals(
+        floats.size * 4,
+        AudioBridgeProtocol.pcm16LeToFloat32Le(pcm16, pcm16.size, roundtrip),
+    )
+    fun readF32(idx: Int): Float {
+        val bits =
+            (roundtrip[idx * 4].toInt() and 0xff) or
+                ((roundtrip[idx * 4 + 1].toInt() and 0xff) shl 8) or
+                ((roundtrip[idx * 4 + 2].toInt() and 0xff) shl 16) or
+                ((roundtrip[idx * 4 + 3].toInt() and 0xff) shl 24)
+        return Float.fromBits(bits)
+    }
+    assertEquals(0.0f, readF32(0))
+    assertTrue(kotlin.math.abs(readF32(1) - 0.5f) < 0.001f)
+    assertTrue(kotlin.math.abs(readF32(2) + 0.5f) < 0.001f)
+    assertTrue(readF32(3) > 0.99f && readF32(3) <= 1.0f)
+    assertTrue(readF32(4) < -0.99f && readF32(4) >= -1.0f)
+    assertEquals(0.0f, readF32(5))
 }
 
 private fun readHttpRequestHeaders(input: BufferedInputStream): String {

@@ -181,10 +181,22 @@ class MainActivity : Activity(), SessionController.Listener {
 
     override fun onStart() {
         super.onStart()
+        controller.setMicPermissionRequester {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    requestPermissions(
+                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                        REQ_MIC_PERMISSION,
+                    )
+                }
+            }
+            true
+        }
         controller.addListener(this)
     }
 
     override fun onStop() {
+        controller.setMicPermissionRequester(null)
         controller.removeListener(this)
         super.onStop()
     }
@@ -1338,13 +1350,27 @@ class MainActivity : Activity(), SessionController.Listener {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC_PERMISSION) {
+            controller.onMicPermissionResult()
+        }
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (
             Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                     PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIF_PERMISSION,
+            )
         }
     }
 
@@ -1827,5 +1853,10 @@ class MainActivity : Activity(), SessionController.Listener {
         if (text.toString() != value.toString()) {
             text = value
         }
+    }
+
+    companion object {
+        private const val REQ_NOTIF_PERMISSION = 1001
+        private const val REQ_MIC_PERMISSION = 1003
     }
 }

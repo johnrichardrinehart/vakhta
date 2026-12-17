@@ -6,7 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -274,4 +277,103 @@ JNIEXPORT void JNICALL Java_dev_johnrinehart_vakhta_NativePty_closeFd(
     (void)env;
     (void)clazz;
     if (fd >= 0) close(fd);
+}
+
+JNIEXPORT void JNICALL Java_dev_johnrinehart_vakhta_NativePty_shutdownFd(
+    JNIEnv *env,
+    jclass clazz,
+    jint fd
+) {
+    (void)env;
+    (void)clazz;
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_johnrinehart_vakhta_NativePty_bindUnixServer(
+    JNIEnv *env,
+    jclass clazz,
+    jstring jPath
+) {
+    (void)clazz;
+    if (jPath == NULL) return -1;
+    const char *path = (*env)->GetStringUTFChars(env, jPath, NULL);
+    if (path == NULL) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(addr.sun_path)) {
+        (*env)->ReleaseStringUTFChars(env, jPath, path);
+        return -1;
+    }
+    memcpy(addr.sun_path, path, len + 1);
+    (void)unlink(path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        (*env)->ReleaseStringUTFChars(env, jPath, path);
+        return -1;
+    }
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        (*env)->ReleaseStringUTFChars(env, jPath, path);
+        return -1;
+    }
+    (void)chmod(path, 0600);
+    if (listen(fd, 8) != 0) {
+        close(fd);
+        (void)unlink(path);
+        (*env)->ReleaseStringUTFChars(env, jPath, path);
+        return -1;
+    }
+    (*env)->ReleaseStringUTFChars(env, jPath, path);
+    return (jint)fd;
+}
+
+JNIEXPORT jint JNICALL Java_dev_johnrinehart_vakhta_NativePty_acceptUnixClient(
+    JNIEnv *env,
+    jclass clazz,
+    jint serverFd
+) {
+    (void)env;
+    (void)clazz;
+    if (serverFd < 0) return -1;
+    int cfd;
+    do {
+        cfd = accept4(serverFd, NULL, NULL, SOCK_CLOEXEC);
+    } while (cfd < 0 && errno == EINTR);
+    return (jint)cfd;
+}
+
+JNIEXPORT jint JNICALL Java_dev_johnrinehart_vakhta_NativePty_writeSocketFd(
+    JNIEnv *env,
+    jclass clazz,
+    jint fd,
+    jbyteArray buf,
+    jint offset,
+    jint len
+) {
+    (void)clazz;
+    if (fd < 0 || buf == NULL || len <= 0) return -1;
+    jbyte *raw = (*env)->GetByteArrayElements(env, buf, NULL);
+    if (!raw) return -1;
+    ssize_t total = 0;
+    while (total < len) {
+        ssize_t n = send(fd, raw + offset + total, (size_t)(len - total), MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            total = -1;
+            break;
+        }
+        if (n == 0) {
+            total = -1;
+            break;
+        }
+        total += n;
+    }
+    (*env)->ReleaseByteArrayElements(env, buf, raw, JNI_ABORT);
+    return (jint)total;
 }

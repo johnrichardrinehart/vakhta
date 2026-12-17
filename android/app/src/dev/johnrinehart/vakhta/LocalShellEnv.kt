@@ -85,7 +85,12 @@ object LocalShellEnv {
             "libgcc_s.so.1" to "libvakhta_glibc_libgcc_s.so",
             "libstdc++.so.6" to "libvakhta_glibc_libstdcxx.so",
             "libz.so.1" to "libvakhta_glibc_libz.so",
+            "libpulse-simple.so.0" to "libvakhta_glibc_pulse.so",
+            "libpulse.so.0" to "libvakhta_glibc_pulse.so",
         )
+
+    fun audioSocketPath(context: Context): String =
+        File(context.filesDir, "vakhta-linux/run/audio.sock").absolutePath
 
     data class PreparedShell(
         val bashExe: String,
@@ -160,7 +165,9 @@ object LocalShellEnv {
                 File(binDir, "busybox").exists() &&
                 File(binDir, "chown").exists() &&
                 File(binDir, "ip").exists() &&
-                File(binDir, "vakhta").exists()
+                File(binDir, "vakhta").exists() &&
+                File(ompLibDir, "libpulse-simple.so.0").exists() &&
+                File(ompLibDir, "libpulse.so.0").exists()
         val assetsCurrent =
             existingStamp == desiredStamp &&
                 coreSymlinksPresent &&
@@ -369,6 +376,9 @@ object LocalShellEnv {
         if (!requestId.isNullOrBlank()) envList.add("VAKHTA_TAB_GRANT_ID=$requestId")
         envList.add("VAKHTA_AUTO_SESSION=1")
         envList.add("NOSYSBASHRC=1")
+        val audioSock = audioSocketPath(context)
+        envList.add("VAKHTA_AUDIO_SOCK=$audioSock")
+        envList.add("PULSE_SERVER=unix:$audioSock")
         if (creds?.caCertPem != null) envList.add("VAKHTA_TLS_CA=${caFile.absolutePath}")
         if (creds?.clientCertPem != null && creds.clientKeyPem != null) {
             envList.add("VAKHTA_TLS_CERT=${certFile.absolutePath}")

@@ -104,6 +104,16 @@ class SessionController(
     @Volatile private var localPtyMasterFd: Int = -1
     @Volatile private var localPtyPid: Int = -1
     private var localPtyReaderThread: Thread? = null
+    @Volatile private var micPermissionRequester: (() -> Boolean)? = null
+    private val audioBridge =
+        VakhtaAudioBridge(appContext) {
+            val requester = micPermissionRequester
+            if (requester != null) {
+                requester()
+            } else {
+                false
+            }
+        }
     private var pendingVpnCreds: TabClientCredentials? = null
     private var pendingVpnRelayTicket: String? = null
     private var shellAttemptGen: Long = 0L
@@ -120,6 +130,14 @@ class SessionController(
 
     fun removeListener(listener: Listener) {
         listeners.remove(listener)
+    }
+
+    fun setMicPermissionRequester(requester: (() -> Boolean)?) {
+        micPermissionRequester = requester
+    }
+
+    fun onMicPermissionResult() {
+        audioBridge.onMicPermissionResult()
     }
 
     fun refreshKnockConfig(serverUrl: String) {
@@ -646,6 +664,7 @@ class SessionController(
         val rows = lastRows
         try {
             val prepared = LocalShellEnv.prepare(appContext, requestId, creds, connectivityNote)
+            audioBridge.start(LocalShellEnv.audioSocketPath(appContext))
             val spawned =
                 NativePty.spawn(
                     exePath = prepared.bashExe,
@@ -880,6 +899,7 @@ class SessionController(
     }
 
     private fun closeLocalPty() {
+        audioBridge.stop()
         ptyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
         ptyResizeRunnable = null
         val pid = localPtyPid

@@ -40,4 +40,12 @@ object NativePty {
     @JvmStatic external fun writeFd(fd: Int, buf: ByteArray, offset: Int, len: Int): Int
 
     @JvmStatic external fun closeFd(fd: Int)
+
+    @JvmStatic external fun shutdownFd(fd: Int)
+
+    @JvmStatic external fun bindUnixServer(path: String): Int
+
+    @JvmStatic external fun acceptUnixClient(serverFd: Int): Int
+
+    @JvmStatic external fun writeSocketFd(fd: Int, buf: ByteArray, offset: Int, len: Int): Int
 }
