@@ -231,6 +231,8 @@ impl GceConfidentialDriver {
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|err| CloudDriverError::Http(err.to_string()))?;
@@ -552,6 +554,8 @@ impl ExeDevDriver {
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|err| CloudDriverError::Http(err.to_string()))?;

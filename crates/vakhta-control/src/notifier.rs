@@ -286,6 +286,8 @@ impl HttpNtfyNotifier {
     pub fn new(topic_url: impl Into<String>) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -545,6 +547,8 @@ impl HttpTieredNotifier {
     pub fn new() -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());

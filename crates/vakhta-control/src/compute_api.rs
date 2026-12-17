@@ -601,7 +601,7 @@ pub(crate) async fn execute_compute_mcp_tool(
                         }),
                         ts,
                     );
-                    cp.persist_snapshot_locked(&mut guard)?;
+                    cp.persist_snapshot_locked(guard)?;
                     return Ok(Some(mcp_err(rpc_id, err.to_string())));
                 }
                 if let Err(err) = guard.cloud.validate_provision(&spec) {
@@ -652,11 +652,11 @@ pub(crate) async fn execute_compute_mcp_tool(
                             }),
                             ts,
                         );
-                        cp.persist_snapshot_locked(&mut guard)?;
+                        cp.persist_snapshot_locked(guard)?;
                         (inst, *approval)
                     }
                     BrokerDecision::Deny { reason } => {
-                        cp.persist_snapshot_locked(&mut guard)?;
+                        cp.persist_snapshot_locked(guard)?;
                         return Ok(Some(mcp_err(rpc_id, format!("provision denied: {reason}"))));
                     }
                     BrokerDecision::Allow { .. } => {
@@ -908,7 +908,7 @@ pub(crate) async fn request_compute_lease_inner(
                 }),
                 ts,
             );
-            cp.persist_snapshot_locked(&mut guard)?;
+            cp.persist_snapshot_locked(guard)?;
             let status = if err.to_string().contains("disabled by administrator quota") {
                 StatusCode::FORBIDDEN
             } else {
@@ -964,11 +964,11 @@ pub(crate) async fn request_compute_lease_inner(
                         approval.request.session_id.to_string(),
                         approval.created_at_ms,
                     );
-                    cp.persist_snapshot_locked(&mut guard)?;
+                    cp.persist_snapshot_locked(guard)?;
                     *approval
                 }
                 BrokerDecision::Deny { reason } => {
-                    cp.persist_snapshot_locked(&mut guard)?;
+                    cp.persist_snapshot_locked(guard)?;
                     return Err(ApiError::new(StatusCode::FORBIDDEN, reason));
                 }
                 BrokerDecision::Allow { .. } => {
@@ -1004,7 +1004,7 @@ pub(crate) async fn request_compute_lease_inner(
             .budget
             .charge(&sid, req.estimated_cost_units)
             .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, reason))?;
-        cp.persist_snapshot_locked(&mut guard)?;
+        cp.persist_snapshot_locked(guard)?;
     }
 
     // Mint OpenBao SSH CA certificate when OpenBao is configured.
@@ -1158,7 +1158,7 @@ pub(crate) async fn request_compute_lease_inner(
             }),
             ts,
         );
-        cp.persist_snapshot_locked(&mut guard)?;
+        cp.persist_snapshot_locked(guard)?;
         lease
     };
 
@@ -1261,7 +1261,7 @@ pub(crate) async fn revoke_compute_lease_inner(
         json!({ "lease_id": lease_id, "reason": reason }),
         ts,
     );
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(revoked)
 }
 
@@ -1291,21 +1291,20 @@ pub(crate) async fn launch_approved_cloud_instance(
             json!({ "instance_id": instance.instance_id }),
             ts,
         );
-        let _ = cp.persist_snapshot_locked(&mut guard);
+        let _ = cp.persist_snapshot_locked(guard);
         return None;
     };
 
     let ttl_secs = (instance.ttl_ms / 1000).max(60);
-    let mesh = cp
-        .nebula_ca()
-        .mint_session_mesh(
-            instance.session_id.as_str(),
-            &instance.instance_id,
-            None,
-            ttl_secs,
-            ts,
-        )
-        .ok();
+    let nebula_ca = cp.nebula_ca().clone();
+    let sid_owned = instance.session_id.as_str().to_string();
+    let inst_owned = instance.instance_id.clone();
+    let mesh = tokio::task::spawn_blocking(move || {
+        nebula_ca.mint_session_mesh(&sid_owned, &inst_owned, None, ttl_secs, ts)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
 
     let (provenance, provider_image_uri) = {
         let guard = cp.inner_read();
@@ -1417,7 +1416,7 @@ pub(crate) async fn launch_approved_cloud_instance(
         }),
         ts,
     );
-    let _ = cp.persist_snapshot_locked(&mut guard);
+    let _ = cp.persist_snapshot_locked(guard);
     Some((updated, mesh.map(|m| m.spawner)))
 }
 
@@ -1484,7 +1483,7 @@ pub(crate) async fn destroy_cloud_instance_inner(
         }),
         ts,
     );
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(terminated)
 }
 
@@ -1581,7 +1580,7 @@ pub(crate) async fn store_session_artifact_inner(
         }),
         ts,
     );
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(art)
 }
 
@@ -1618,7 +1617,7 @@ pub(crate) async fn upsert_compute_target(
         .compute_broker
         .upsert_target(target)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(saved))
 }
 
@@ -1645,7 +1644,7 @@ pub(crate) async fn register_golden_image(
         .cloud
         .register_golden_image(spec.clone())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(spec))
 }
 
@@ -1692,7 +1691,7 @@ pub(crate) async fn preapprove_session_tailscale(
         .compute_broker
         .tailscale_preapproved_sessions
         .insert(sid);
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(PreapproveTailscaleResp {
         session_id,
         tailscale_preapproved: true,
@@ -2223,7 +2222,7 @@ pub(crate) async fn put_compute_target(
         .compute_broker
         .upsert_target(target)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(saved))
 }
 
@@ -2252,7 +2251,7 @@ pub(crate) async fn delete_compute_target(
             format!("compute target '{id}' not found"),
         )
     })?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(removed))
 }
 
@@ -2295,7 +2294,7 @@ pub(crate) async fn put_golden_image(
         .cloud
         .register_golden_image(spec.clone())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(spec))
 }
 
@@ -2324,7 +2323,7 @@ pub(crate) async fn delete_golden_image(
             format!("golden image '{id}' not found"),
         )
     })?;
-    cp.persist_snapshot_locked(&mut guard)?;
+    cp.persist_snapshot_locked(guard)?;
     Ok(Json(removed))
 }
 
@@ -2409,11 +2408,10 @@ pub(crate) async fn put_provider_quota(
         serde_json::to_value(&saved).unwrap_or(Value::Null),
         ts,
     );
-    cp.persist_snapshot_locked(&mut guard)?;
     let extra = active_cloud_instances_for_provider(&guard, &key);
-    Ok(Json(
-        guard.compute_broker.provider_quota_report(&key, extra, ts),
-    ))
+    let report = guard.compute_broker.provider_quota_report(&key, extra, ts);
+    cp.persist_snapshot_locked(guard)?;
+    Ok(Json(report))
 }
 
 pub(crate) async fn delete_provider_quota(
@@ -2443,11 +2441,10 @@ pub(crate) async fn delete_provider_quota(
         json!({ "provider": key, "reset_to_default": true }),
         ts,
     );
-    cp.persist_snapshot_locked(&mut guard)?;
     let extra = active_cloud_instances_for_provider(&guard, &key);
-    Ok(Json(
-        guard.compute_broker.provider_quota_report(&key, extra, ts),
-    ))
+    let report = guard.compute_broker.provider_quota_report(&key, extra, ts);
+    cp.persist_snapshot_locked(guard)?;
+    Ok(Json(report))
 }
 
 pub(crate) async fn list_compute_providers(
@@ -2531,7 +2528,7 @@ pub(crate) async fn put_compute_provider(
             serde_json::to_value(&saved).unwrap_or(Value::Null),
             ts,
         );
-        cp.persist_snapshot_locked(&mut guard)?;
+        cp.persist_snapshot_locked(guard)?;
     }
 
     let reload = reload_compute_providers_from_openbao(&cp).await;
@@ -2576,7 +2573,7 @@ pub(crate) async fn delete_compute_provider(
             json!({ "provider": key, "deleted": true }),
             ts,
         );
-        cp.persist_snapshot_locked(&mut guard)?;
+        cp.persist_snapshot_locked(guard)?;
     }
 
     match key.as_str() {

@@ -72,8 +72,11 @@ impl EventDrivenClassifier {
             return Err("llm classifier endpoint_url and model must not be empty".to_string());
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let total_timeout = Duration::from_millis(config.timeout_ms.max(250));
         let client = Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(250)))
+            .connect_timeout(Duration::from_secs(10).min(total_timeout))
+            .read_timeout(total_timeout)
+            .timeout(total_timeout)
             .build()
             .map_err(|err| format!("build llm classifier HTTP client: {err}"))?;
         Ok(Self {

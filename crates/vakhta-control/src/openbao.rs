@@ -173,6 +173,8 @@ impl OpenBaoClient {
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|err| OpenBaoError::Http(err.to_string()))?;

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use cedar_policy::{
     Authorizer as CedarEngine, Context, Decision, Entities, Entity, EntityId, EntityTypeName,
@@ -436,6 +437,29 @@ impl CedarAuthorizer {
     }
 }
 
+static BUILTIN_POLICY_SET: OnceLock<PolicySet> = OnceLock::new();
+
+fn builtin_policy_set() -> Result<&'static PolicySet, AuthzError> {
+    if let Some(cached) = BUILTIN_POLICY_SET.get() {
+        return Ok(cached);
+    }
+    let mut set = PolicySet::new();
+    for (id, src) in BUILTIN_CEDAR_POLICIES {
+        let pol = Policy::parse(Some(PolicyId::new(*id)), *src).map_err(|err| {
+            AuthzError::InvalidPolicy {
+                policy_id: (*id).to_string(),
+                reason: err.to_string(),
+            }
+        })?;
+        set.add(pol)
+            .map_err(|err| AuthzError::Evaluation(err.to_string()))?;
+    }
+    let _ = BUILTIN_POLICY_SET.set(set);
+    Ok(BUILTIN_POLICY_SET
+        .get()
+        .expect("builtin policy set initialized"))
+}
+
 impl Authorizer for CedarAuthorizer {
     fn engine_name(&self) -> &'static str {
         "cedar"
@@ -446,20 +470,8 @@ impl Authorizer for CedarAuthorizer {
         req: &AuthzRequest,
         state: &AuthzPolicyState,
     ) -> Result<AuthzDecision, AuthzError> {
-        let mut policy_set = PolicySet::new();
-
-        // 1. Built-in structural forbids and base ownership / accepted-share policies.
-        for (id, src) in BUILTIN_CEDAR_POLICIES {
-            let pol = Policy::parse(Some(PolicyId::new(*id)), *src).map_err(|err| {
-                AuthzError::InvalidPolicy {
-                    policy_id: (*id).to_string(),
-                    reason: err.to_string(),
-                }
-            })?;
-            policy_set
-                .add(pol)
-                .map_err(|err| AuthzError::Evaluation(err.to_string()))?;
-        }
+        // 1. Built-in structural forbids and base ownership / accepted-share policies (parsed once).
+        let mut policy_set = builtin_policy_set()?.clone();
 
         // 2. Synthesize Cedar policies from active Postgres atomic grants & operator bundles.
         for grant in state.grants.values() {

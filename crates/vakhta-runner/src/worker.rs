@@ -641,7 +641,6 @@ impl PersistentPsiWorker {
             cmd.env("VAKHTA_INITIAL_MAX_TOKENS", mt.to_string());
         }
         if let Some(shim) = llm_shim {
-            let _ = shim.refresh_routes().await;
             shim.apply_to_command(&mut cmd, session_id, recommended_model);
         }
         if let Some(tshim) = tool_shim {
@@ -1327,6 +1326,68 @@ done
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(pool.reap_idle().await, 1);
         assert!(pool.active_session_ids().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_never_passes_no_session_and_harness_enables_session_persistence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            PSI_PERSISTENT_HARNESS_LUA.contains("psi.no_session = false"),
+            "PSI_PERSISTENT_HARNESS_LUA must explicitly set psi.no_session = false"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vakhta-worker-args-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let args_log = tmp.join("spawn-args.txt");
+        let fake_psi = tmp.join("fake-psi-args.sh");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nprintf '\\036VAKHTA:{{\"event\":\"ready\",\"model\":\"test-model\"}}\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"op\":\"shutdown\"'*) printf '\\036VAKHTA:{{\"event\":\"bye\"}}\\n'; exit 0 ;;\n  esac\ndone\n",
+            args_log.display()
+        );
+        std::fs::write(&fake_psi, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_psi).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_psi, perms).unwrap();
+
+        let jsonl = tmp.join("sess-persist.jsonl");
+        let mut worker = PersistentPsiWorker::spawn(
+            fake_psi.to_str().unwrap(),
+            &tmp,
+            "sess-persist",
+            1,
+            &jsonl,
+            Some("test-model"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn fake persistent worker");
+        worker.shutdown().await;
+
+        let captured = std::fs::read_to_string(&args_log).expect("read captured args");
+        let argv: Vec<&str> = captured.lines().collect();
+        assert!(
+            !argv.is_empty(),
+            "expected spawn argv to include harness eval flag"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains("--no-session")),
+            "PersistentPsiWorker spawn args must never contain --no-session, got: {argv:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

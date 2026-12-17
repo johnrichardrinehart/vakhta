@@ -1652,3 +1652,213 @@ async fn runner_cert_auto_renewal_policy_and_issuance() {
 
     bao_task.abort();
 }
+
+#[tokio::test]
+async fn list_runners_active_sessions_unions_assigned_active_and_excludes_pending_terminated_halted()
+ {
+    use vakhta_core::session::{SessionId, SessionState, SessionStatus};
+    use vakhta_storage::snapshot::{ControlPlaneSnapshot, SnapshotStore};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snapshot_store = Arc::new(JsonFileSnapshotStore::new(dir.path().join("state.json")));
+
+    // Pre-seed four sessions targeting `runner-union` covering every status/flag combination.
+    let mut snap = ControlPlaneSnapshot::default();
+    let host = HostId::new("runner-union");
+
+    let active_sess = SessionState::new(SessionId::new("sess-active"), host.clone(), 1_000);
+    assert_eq!(active_sess.status, SessionStatus::Active);
+
+    let mut pending_sess = SessionState::new(SessionId::new("sess-pending"), host.clone(), 1_000);
+    pending_sess.status = SessionStatus::Pending;
+
+    let mut terminated_sess =
+        SessionState::new(SessionId::new("sess-terminated"), host.clone(), 1_000);
+    terminated_sess.status = SessionStatus::Terminated;
+
+    let mut halted_sess = SessionState::new(SessionId::new("sess-halted"), host.clone(), 1_000);
+    halted_sess.status = SessionStatus::Active;
+    halted_sess.halted_by_revocation = true;
+
+    for s in [active_sess, pending_sess, terminated_sess, halted_sess] {
+        snap.sessions.insert(s.session_id.clone(), s);
+    }
+    snapshot_store.save(&snap).expect("save seed snapshot");
+
+    let cas = Arc::new(MultiBackendCas::new(
+        vec![Arc::new(MemoryObjectStore::new("mem-cas")) as Arc<dyn ObjectStore>],
+        1,
+    ));
+    let notifier = Arc::new(RecordingNotifier::new());
+    let cp = ControlPlane::open(snapshot_store, cas, notifier).expect("open control plane");
+    let router = build_router(cp);
+
+    let (reg_st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/register",
+        Some(json!({
+            "host_id": "runner-union",
+            "capabilities": ["pty", "steer"],
+            "lease_ttl_ms": 30_000,
+            "max_concurrency": 8
+        })),
+    )
+    .await;
+    assert_eq!(reg_st, StatusCode::OK);
+
+    // Runner heartbeat explicitly reports an empty active_sessions list.
+    let (hb_st, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/runners/heartbeat",
+        Some(json!({
+            "host_id": "runner-union",
+            "active_sessions": []
+        })),
+    )
+    .await;
+    assert_eq!(hb_st, StatusCode::OK);
+
+    let (list_st, runners) = send_json(&router, Method::GET, "/v1/runners", None).await;
+    assert_eq!(list_st, StatusCode::OK);
+    let view = runners
+        .as_array()
+        .expect("runners array")
+        .iter()
+        .find(|r| r["host_id"] == "runner-union")
+        .expect("runner-union view");
+    let active: Vec<&str> = view["active_sessions"]
+        .as_array()
+        .expect("active_sessions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        active,
+        vec!["sess-active"],
+        "expected only active non-halted session in union, got {active:?}"
+    );
+}
+
+#[tokio::test]
+async fn authorize_session_mcp_allows_steer_only_tab_grant_and_rejects_readonly() {
+    let (_dir, _cp, router) = build_test_router();
+    let alice = "spiffe://vakhta.internal/human/alice";
+
+    // Create a session owned by Alice.
+    let (st, created) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/sessions",
+        alice,
+        Some(json!({ "session_id": "sess-mcp-authz" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create session failed: {created}");
+
+    // 1. Tab grant with ONLY `session:steer` (no `session:attach_pty`) must be allowed on /mcp.
+    let (st, knock) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/tab-requests",
+        alice,
+        Some(json!({
+            "requester_name": "Steer-Only Tab",
+            "reason": "test steer-only MCP access",
+            "requested_permissions": ["session:steer"],
+            "session_ids": ["sess-mcp-authz"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "knock failed: {knock}");
+    let steer_req_id = knock["request"]["request_id"]
+        .as_str()
+        .expect("steer request_id");
+
+    let (st, approved) = send_json_as(
+        &router,
+        Method::POST,
+        &format!("/v1/tab-requests/{steer_req_id}/approve"),
+        alice,
+        Some(json!({ "approver_spiffe_id": alice })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve failed: {approved}");
+    let steer_tab_spiffe = approved["request"]["grant_spiffe_id"]
+        .as_str()
+        .expect("steer tab spiffe");
+    let granted: Vec<&str> = approved["request"]["granted_permissions"]
+        .as_array()
+        .expect("granted_permissions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(granted, vec!["session:steer"]);
+
+    let (mcp_ok_st, mcp_ok_body) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-authz/mcp",
+        steer_tab_spiffe,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })),
+    )
+    .await;
+    assert_eq!(
+        mcp_ok_st,
+        StatusCode::OK,
+        "steer-only tab grant should be authorized for /mcp, got: {mcp_ok_body}"
+    );
+
+    // 2. Read-only tab grant must be rejected with 403 Forbidden on /mcp.
+    let (st, ro_knock) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/tab-requests",
+        alice,
+        Some(json!({
+            "requester_name": "Read-Only Tab",
+            "reason": "test read-only MCP denial",
+            "requested_permissions": ["session:list", "session:read_metadata", "session:read_transcript"],
+            "session_ids": ["sess-mcp-authz"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "ro knock failed: {ro_knock}");
+    let ro_req_id = ro_knock["request"]["request_id"]
+        .as_str()
+        .expect("ro request_id");
+
+    let (st, ro_approved) = send_json_as(
+        &router,
+        Method::POST,
+        &format!("/v1/tab-requests/{ro_req_id}/approve"),
+        alice,
+        Some(json!({ "approver_spiffe_id": alice, "read_only": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ro approve failed: {ro_approved}");
+    let ro_tab_spiffe = ro_approved["request"]["grant_spiffe_id"]
+        .as_str()
+        .expect("ro tab spiffe");
+
+    let (mcp_ro_st, mcp_ro_body) = send_json_as(
+        &router,
+        Method::POST,
+        "/v1/sessions/sess-mcp-authz/mcp",
+        ro_tab_spiffe,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })),
+    )
+    .await;
+    assert_eq!(
+        mcp_ro_st,
+        StatusCode::FORBIDDEN,
+        "read-only tab grant must be rejected on /mcp, got: {mcp_ro_body}"
+    );
+}

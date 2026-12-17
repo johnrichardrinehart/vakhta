@@ -84,8 +84,11 @@ impl RestateClient {
             )));
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let total_timeout = Duration::from_millis(config.timeout_ms.max(100));
         let http = Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(100)))
+            .connect_timeout(Duration::from_secs(10).min(total_timeout))
+            .read_timeout(total_timeout)
+            .timeout(total_timeout)
             .build()
             .map_err(|err| RestateWireError::Http(err.to_string()))?;
         Ok(Self {

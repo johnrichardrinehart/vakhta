@@ -5,7 +5,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -15,57 +16,89 @@ const MAX_READ_BYTES: usize = 65_536;
 const MAX_POLL_TIMEOUT_MS: i32 = 5_000;
 
 struct SessionPty {
-    master_fd: RawFd,
+    master_fd: RwLock<RawFd>,
+    read_lock: Mutex<()>,
+    write_lock: Mutex<()>,
     child_pid: libc::pid_t,
-    exited_code: Option<i32>,
+    exited_code: Mutex<Option<i32>>,
 }
 
 impl SessionPty {
-    fn poll_exit(&mut self) -> Option<i32> {
-        if let Some(code) = self.exited_code {
+    fn poll_exit(&self) -> Option<i32> {
+        let mut exited = self.exited_code.lock().ok()?;
+        if let Some(code) = *exited {
             return Some(code);
         }
         let mut status: libc::c_int = 0;
         let rc = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
         if rc == self.child_pid {
             let code = decode_wait_status(status);
-            self.exited_code = Some(code);
+            *exited = Some(code);
             return Some(code);
         }
         None
     }
 
-    fn close_and_reap(&mut self) -> i32 {
-        if self.master_fd >= 0 {
-            unsafe {
-                libc::close(self.master_fd);
+    fn close_and_reap(&self) -> i32 {
+        // Close master_fd immediately if no concurrent read/write/resize holds it.
+        if let Ok(mut fd_guard) = self.master_fd.try_write() {
+            if *fd_guard >= 0 {
+                unsafe {
+                    libc::close(*fd_guard);
+                }
+                *fd_guard = -1;
             }
-            self.master_fd = -1;
         }
-        if let Some(code) = self.poll_exit() {
-            return code;
-        }
-        unsafe {
-            libc::kill(self.child_pid, libc::SIGHUP);
-            libc::kill(self.child_pid, libc::SIGTERM);
-        }
-        for _ in 0..20 {
-            if let Some(code) = self.poll_exit() {
-                return code;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        unsafe {
-            libc::kill(self.child_pid, libc::SIGKILL);
-        }
-        let mut status: libc::c_int = 0;
-        let rc = unsafe { libc::waitpid(self.child_pid, &mut status, 0) };
-        let code = if rc == self.child_pid {
-            decode_wait_status(status)
+        let code = if let Some(code) = self.poll_exit() {
+            code
         } else {
-            -1
+            unsafe {
+                libc::kill(self.child_pid, libc::SIGHUP);
+                libc::kill(self.child_pid, libc::SIGTERM);
+            }
+            let mut reaped = None;
+            for _ in 0..20 {
+                if let Some(code) = self.poll_exit() {
+                    reaped = Some(code);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(code) = reaped {
+                code
+            } else {
+                unsafe {
+                    libc::kill(self.child_pid, libc::SIGKILL);
+                }
+                let mut exited = self
+                    .exited_code
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(code) = *exited {
+                    code
+                } else {
+                    let mut status: libc::c_int = 0;
+                    let rc = unsafe { libc::waitpid(self.child_pid, &mut status, 0) };
+                    let code = if rc == self.child_pid {
+                        decode_wait_status(status)
+                    } else {
+                        -1
+                    };
+                    *exited = Some(code);
+                    code
+                }
+            }
         };
-        self.exited_code = Some(code);
+        // Once the child has exited, any active poll() on master_fd wakes with POLLHUP,
+        // so this write lock completes promptly and closes master_fd without fd-reuse races.
+        if let Ok(mut fd_guard) = self.master_fd.write() {
+            if *fd_guard >= 0 {
+                unsafe {
+                    libc::close(*fd_guard);
+                }
+                *fd_guard = -1;
+            }
+        }
         code
     }
 }
@@ -252,9 +285,11 @@ fn spawn_session_pty(
     }
 
     Ok(SessionPty {
-        master_fd,
+        master_fd: RwLock::new(master_fd),
+        read_lock: Mutex::new(()),
+        write_lock: Mutex::new(()),
         child_pid: pid,
-        exited_code: None,
+        exited_code: Mutex::new(None),
     })
 }
 
@@ -264,7 +299,7 @@ fn spawn_session_pty(
 /// on the same host, with every PTY receiving the runner's loopback LLM shim environment.
 #[derive(Default)]
 pub struct PtyManager {
-    sessions: Mutex<HashMap<String, Arc<Mutex<SessionPty>>>>,
+    sessions: Mutex<HashMap<String, Arc<SessionPty>>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -322,7 +357,7 @@ impl PtyManager {
                     Ok(pty) => {
                         let pid = pty.child_pid;
                         if let Ok(mut map) = self.sessions.lock() {
-                            map.insert(session_id.to_string(), Arc::new(Mutex::new(pty)));
+                            map.insert(session_id.to_string(), Arc::new(pty));
                         }
                         json!({
                             "ok": true,
@@ -353,26 +388,34 @@ impl PtyManager {
                     .unwrap_or(200)
                     .min(MAX_POLL_TIMEOUT_MS as u64) as i32;
 
-                let mut guard = match handle.lock() {
+                let _read_guard = match handle.read_lock.lock() {
                     Ok(g) => g,
                     Err(_) => {
-                        return json!({ "ok": false, "op": "pty_read", "error": "pty mutex poisoned" });
+                        return json!({ "ok": false, "op": "pty_read", "error": "pty read mutex poisoned" });
                     }
                 };
-                if guard.master_fd < 0 {
+                let fd_guard = match handle.master_fd.read() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return json!({ "ok": false, "op": "pty_read", "error": "pty fd lock poisoned" });
+                    }
+                };
+                let master_fd = *fd_guard;
+                if master_fd < 0 {
+                    let exit_code = handle.poll_exit();
                     return json!({
                         "ok": true,
                         "op": "pty_read",
                         "data": "",
                         "eof": true,
                         "exited": true,
-                        "exit_code": guard.exited_code,
+                        "exit_code": exit_code,
                     });
                 }
 
                 let mut collected = Vec::new();
                 let mut pfd = libc::pollfd {
-                    fd: guard.master_fd,
+                    fd: master_fd,
                     events: libc::POLLIN,
                     revents: 0,
                 };
@@ -384,7 +427,7 @@ impl PtyManager {
                     while collected.len() < MAX_READ_BYTES {
                         let n = unsafe {
                             libc::read(
-                                guard.master_fd,
+                                master_fd,
                                 tmp.as_mut_ptr().cast::<libc::c_void>(),
                                 tmp.len().min(MAX_READ_BYTES - collected.len()),
                             )
@@ -408,11 +451,21 @@ impl PtyManager {
                             break;
                         }
                     }
-                } else if poll_rc > 0 && (pfd.revents & libc::POLLHUP) != 0 {
-                    eof = true;
                 }
+                drop(fd_guard);
 
-                let exit_code = guard.poll_exit();
+                let mut exit_code = handle.poll_exit();
+                if eof && exit_code.is_none() {
+                    // On Linux, child exit closes slave fds (causing POLLHUP/EIO) slightly
+                    // before waitpid(WNOHANG) observes the zombie.
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        exit_code = handle.poll_exit();
+                        if exit_code.is_some() {
+                            break;
+                        }
+                    }
+                }
                 let exited = eof || exit_code.is_some();
                 if exit_code.is_some() && collected.is_empty() {
                     eof = true;
@@ -442,20 +495,28 @@ impl PtyManager {
                 };
                 let data = request["data"].as_str().unwrap_or("");
                 let bytes = data.as_bytes();
-                let guard = match handle.lock() {
+                let _write_guard = match handle.write_lock.lock() {
                     Ok(g) => g,
                     Err(_) => {
-                        return json!({ "ok": false, "op": "pty_write", "error": "pty mutex poisoned" });
+                        return json!({ "ok": false, "op": "pty_write", "error": "pty write mutex poisoned" });
                     }
                 };
-                if guard.master_fd < 0 {
+                let fd_guard = match handle.master_fd.read() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return json!({ "ok": false, "op": "pty_write", "error": "pty fd lock poisoned" });
+                    }
+                };
+                let master_fd = *fd_guard;
+                if master_fd < 0 {
                     return json!({ "ok": false, "op": "pty_write", "error": "pty closed" });
                 }
+                let deadline = Instant::now() + Duration::from_secs(2);
                 let mut written = 0usize;
                 while written < bytes.len() {
                     let n = unsafe {
                         libc::write(
-                            guard.master_fd,
+                            master_fd,
                             bytes[written..].as_ptr().cast::<libc::c_void>(),
                             bytes.len() - written,
                         )
@@ -464,7 +525,50 @@ impl PtyManager {
                         written += n as usize;
                     } else {
                         let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::EINTR) {
+                        let raw = err.raw_os_error();
+                        if raw == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return json!({
+                                    "ok": false,
+                                    "op": "pty_write",
+                                    "error": format!("pty write timed out: {err}"),
+                                    "written": written,
+                                });
+                            }
+                            let wait_ms = remaining.as_millis().min(200) as i32;
+                            let mut pfd = libc::pollfd {
+                                fd: master_fd,
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                            if prc < 0 {
+                                let perr = std::io::Error::last_os_error();
+                                if perr.raw_os_error() == Some(libc::EINTR) {
+                                    continue;
+                                }
+                                return json!({
+                                    "ok": false,
+                                    "op": "pty_write",
+                                    "error": format!("pty write poll failed: {perr}"),
+                                    "written": written,
+                                });
+                            }
+                            if prc > 0
+                                && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+                                    != 0
+                            {
+                                return json!({
+                                    "ok": false,
+                                    "op": "pty_write",
+                                    "error": "pty closed during write",
+                                    "written": written,
+                                });
+                            }
                             continue;
                         }
                         return json!({
@@ -498,13 +602,16 @@ impl PtyManager {
                     .as_u64()
                     .and_then(|n| u16::try_from(n).ok())
                     .unwrap_or(DEFAULT_COLS);
-                let guard = match handle.lock() {
+                let fd_guard = match handle.master_fd.read() {
                     Ok(g) => g,
                     Err(_) => {
-                        return json!({ "ok": false, "op": "pty_resize", "error": "pty mutex poisoned" });
+                        return json!({ "ok": false, "op": "pty_resize", "error": "pty fd lock poisoned" });
                     }
                 };
-                match set_winsize(guard.master_fd, rows, cols) {
+                if *fd_guard < 0 {
+                    return json!({ "ok": false, "op": "pty_resize", "error": "pty closed" });
+                }
+                match set_winsize(*fd_guard, rows, cols) {
                     Ok(()) => json!({ "ok": true, "op": "pty_resize", "rows": rows, "cols": cols }),
                     Err(err) => json!({ "ok": false, "op": "pty_resize", "error": err }),
                 }
@@ -517,7 +624,7 @@ impl PtyManager {
                     .and_then(|mut g| g.remove(session_id));
                 match removed {
                     Some(handle) => {
-                        let code = handle.lock().map(|mut p| p.close_and_reap()).unwrap_or(-1);
+                        let code = handle.close_and_reap();
                         json!({ "ok": true, "op": "pty_close", "exit_code": code })
                     }
                     None => json!({ "ok": true, "op": "pty_close", "exit_code": 0 }),
@@ -636,5 +743,116 @@ mod tests {
         let close_b = mgr.handle_op("sess-b", &json!({ "op": "pty_close" }), &[], &[]);
         assert_eq!(close_a["ok"], json!(true));
         assert_eq!(close_b["ok"], json!(true));
+    }
+
+    #[test]
+    fn pty_read_reports_natural_child_exit_code() {
+        let mgr = PtyManager::new();
+        let opened = mgr.handle_op(
+            "sess-exit-7",
+            &json!({ "op": "pty_open", "argv": ["/bin/sh", "-c", "exit 7"], "rows": 24, "cols": 80 }),
+            &[],
+            &[],
+        );
+        if opened["ok"] != json!(true)
+            && opened["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("posix_openpt"))
+        {
+            return;
+        }
+        assert_eq!(opened["ok"], json!(true), "open failed: {opened}");
+
+        let mut last = Value::Null;
+        for _ in 0..20 {
+            last = mgr.handle_op(
+                "sess-exit-7",
+                &json!({ "op": "pty_read", "timeout_ms": 200 }),
+                &[],
+                &[],
+            );
+            if last["eof"] == json!(true) {
+                break;
+            }
+        }
+        assert_eq!(last["ok"], json!(true), "unexpected read: {last}");
+        assert_eq!(last["eof"], json!(true), "expected eof=true: {last}");
+        assert_eq!(last["exited"], json!(true), "expected exited=true: {last}");
+        assert_eq!(
+            last["exit_code"],
+            json!(7),
+            "expected exit_code=Some(7): {last}"
+        );
+
+        let _ = mgr.handle_op("sess-exit-7", &json!({ "op": "pty_close" }), &[], &[]);
+    }
+
+    #[test]
+    fn pty_write_completes_immediately_while_pty_read_polls() {
+        let mgr = Arc::new(PtyManager::new());
+        let opened = mgr.handle_op(
+            "sess-concurrent",
+            &json!({ "op": "pty_open", "argv": ["/bin/sh", "-c", "read line; echo GOT:$line"], "rows": 24, "cols": 80 }),
+            &[],
+            &[],
+        );
+        if opened["ok"] != json!(true)
+            && opened["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("posix_openpt"))
+        {
+            return;
+        }
+        assert_eq!(opened["ok"], json!(true), "open failed: {opened}");
+
+        // Start a blocking pty_read with a 2000ms poll timeout in a background thread.
+        let mgr_reader = Arc::clone(&mgr);
+        let reader_thread = std::thread::spawn(move || {
+            mgr_reader.handle_op(
+                "sess-concurrent",
+                &json!({ "op": "pty_read", "timeout_ms": 2000 }),
+                &[],
+                &[],
+            )
+        });
+
+        // Give the reader thread time to enter libc::poll().
+        std::thread::sleep(Duration::from_millis(60));
+
+        let start = Instant::now();
+        let written = mgr.handle_op(
+            "sess-concurrent",
+            &json!({ "op": "pty_write", "data": "ping\n" }),
+            &[],
+            &[],
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(written["ok"], json!(true), "write failed: {written}");
+        assert_eq!(written["written"], json!(5));
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "pty_write blocked for {elapsed:?} while pty_read was polling"
+        );
+
+        let first_read = reader_thread.join().expect("reader thread");
+        let mut combined = first_read["data"].as_str().unwrap_or("").to_string();
+        for _ in 0..10 {
+            if combined.contains("GOT:ping") {
+                break;
+            }
+            let r = mgr.handle_op(
+                "sess-concurrent",
+                &json!({ "op": "pty_read", "timeout_ms": 150 }),
+                &[],
+                &[],
+            );
+            combined.push_str(r["data"].as_str().unwrap_or(""));
+        }
+        assert!(
+            combined.contains("GOT:ping"),
+            "expected GOT:ping after concurrent write, got {combined:?}"
+        );
+
+        let _ = mgr.handle_op("sess-concurrent", &json!({ "op": "pty_close" }), &[], &[]);
     }
 }

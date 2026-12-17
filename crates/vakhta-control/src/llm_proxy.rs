@@ -10,11 +10,11 @@ use axum::response::Response;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use vakhta_core::now_ms;
+use vakhta_core::util::sha256_hex;
 use vakhta_storage::pg::{
     LlmCredentialRecord, LlmCredentialUsageAggregate, LlmProviderModelRecord, LlmProviderRecord,
     LlmUsageAggregate, LlmUsageRecord, PgProjectionStore,
@@ -600,10 +600,12 @@ impl LlmGateway {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
             .connect_timeout(DEFAULT_UPSTREAM_CONNECT_TIMEOUT)
+            .read_timeout(Duration::from_secs(120))
             .build()
             .map_err(|err| LlmProxyError::UpstreamHttp(err.to_string()))?;
         let openbao_http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| LlmProxyError::SecretResolution(err.to_string()))?;
@@ -1535,7 +1537,7 @@ impl LlmGateway {
                 if method_spec.flow != "oauth_pkce" {
                     secret_trimmed
                         .as_deref()
-                        .map(|s| format!("secret-sha256:{}", sha256_hex(s)))
+                        .map(|s| format!("secret-sha256:{}", sha256_hex(s.as_bytes())))
                 } else {
                     None
                 }
@@ -1617,7 +1619,7 @@ impl LlmGateway {
                         .next()
                         .map(sanitize_slug)
                         .unwrap_or_else(|| "user".to_string());
-                    let short_hash = &sha256_hex(&owner_spiffe_id)[..6];
+                    let short_hash = &sha256_hex(owner_spiffe_id.as_bytes())[..6];
                     format!(
                         "cred-{name}-{owner_tag}-{short_hash}-{}",
                         sanitize_slug(&label)
@@ -2631,42 +2633,49 @@ impl LlmGateway {
             }
         }
 
-        // 4. Fresh PG usage query for route & model budget checks.
-        let route_since = bundle
-            .record
-            .window_secs
-            .map(|s| now.saturating_sub(s.saturating_mul(1000)));
-        let route_aggs = self
-            .db_summarize_usage(Some(&bundle.record.name), route_since)
-            .await?;
+        // 4. Fresh PG usage query for route & model budget checks (only when a cap is configured).
+        let matched_model = requested_model
+            .as_deref()
+            .and_then(|req_model| find_model_record(&bundle.models, req_model));
+        let route_has_cap =
+            bundle.record.budget_usd.is_some() || bundle.record.max_requests.is_some();
+        let model_has_cap = matched_model
+            .is_some_and(|spec| spec.budget_usd.is_some() || spec.max_requests.is_some());
+        if route_has_cap || model_has_cap {
+            let route_since = bundle
+                .record
+                .window_secs
+                .map(|s| now.saturating_sub(s.saturating_mul(1000)));
+            let route_aggs = self
+                .db_summarize_usage(Some(&bundle.record.name), route_since)
+                .await?;
 
-        let route_spent: f64 = route_aggs.iter().map(|a| a.spent_usd).sum();
-        let route_requests: u64 = route_aggs.iter().map(|a| a.requests).sum();
-        if let Some(limit) = bundle.record.budget_usd {
-            if route_spent + EPS >= limit {
-                return Err(LlmProxyError::BudgetExceeded {
-                    route: bundle.record.name.clone(),
-                    model: None,
-                    reason: format!(
-                        "route spend ${route_spent:.4} reached budget ceiling ${limit:.4}"
-                    ),
-                });
+            let route_spent: f64 = route_aggs.iter().map(|a| a.spent_usd).sum();
+            let route_requests: u64 = route_aggs.iter().map(|a| a.requests).sum();
+            if let Some(limit) = bundle.record.budget_usd {
+                if route_spent + EPS >= limit {
+                    return Err(LlmProxyError::BudgetExceeded {
+                        route: bundle.record.name.clone(),
+                        model: None,
+                        reason: format!(
+                            "route spend ${route_spent:.4} reached budget ceiling ${limit:.4}"
+                        ),
+                    });
+                }
             }
-        }
-        if let Some(max_req) = bundle.record.max_requests {
-            if route_requests >= max_req {
-                return Err(LlmProxyError::BudgetExceeded {
-                    route: bundle.record.name.clone(),
-                    model: None,
-                    reason: format!(
-                        "route requests {route_requests} reached max_requests ceiling {max_req}"
-                    ),
-                });
+            if let Some(max_req) = bundle.record.max_requests {
+                if route_requests >= max_req {
+                    return Err(LlmProxyError::BudgetExceeded {
+                        route: bundle.record.name.clone(),
+                        model: None,
+                        reason: format!(
+                            "route requests {route_requests} reached max_requests ceiling {max_req}"
+                        ),
+                    });
+                }
             }
-        }
 
-        if let Some(ref req_model) = requested_model {
-            if let Some(spec) = find_model_record(&bundle.models, req_model) {
+            if let Some(spec) = matched_model.filter(|_| model_has_cap) {
                 let id_lower = spec.model_id.to_ascii_lowercase();
                 let mut m_spent = 0.0;
                 let mut m_req = 0u64;
@@ -2728,21 +2737,23 @@ impl LlmGateway {
                 any_in_cooldown = true;
                 continue;
             }
-            let cred_since = cred
-                .window_secs
-                .or(bundle.record.window_secs)
-                .map(|s| now.saturating_sub(s.saturating_mul(1000)));
-            let c_aggs = self
-                .db_summarize_credential_usage(Some(&bundle.record.name), cred_since)
-                .await?;
-            let c_agg = c_aggs.iter().find(|a| a.credential_id == cred.id);
-            let c_spent = c_agg.map(|a| a.spent_usd).unwrap_or(0.0);
-            let c_reqs = c_agg.map(|a| a.requests).unwrap_or(0);
-            if cred.budget_usd.is_some_and(|cap| c_spent + EPS >= cap)
-                || cred.max_requests.is_some_and(|cap| c_reqs >= cap)
-            {
-                any_budget_exhausted = true;
-                continue;
+            if cred.budget_usd.is_some() || cred.max_requests.is_some() {
+                let cred_since = cred
+                    .window_secs
+                    .or(bundle.record.window_secs)
+                    .map(|s| now.saturating_sub(s.saturating_mul(1000)));
+                let c_aggs = self
+                    .db_summarize_credential_usage(Some(&bundle.record.name), cred_since)
+                    .await?;
+                let c_agg = c_aggs.iter().find(|a| a.credential_id == cred.id);
+                let c_spent = c_agg.map(|a| a.spent_usd).unwrap_or(0.0);
+                let c_reqs = c_agg.map(|a| a.requests).unwrap_or(0);
+                if cred.budget_usd.is_some_and(|cap| c_spent + EPS >= cap)
+                    || cred.max_requests.is_some_and(|cap| c_reqs >= cap)
+                {
+                    any_budget_exhausted = true;
+                    continue;
+                }
             }
             eligible_creds.push(cred.clone());
         }
@@ -3032,16 +3043,6 @@ impl LlmGateway {
 }
 
 // ---- Helpers ----
-
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
 
 fn validate_route_name(name: &str) -> Result<(), LlmProxyError> {
     if name.is_empty()
@@ -3674,5 +3675,48 @@ mod tests {
             .expect("recommend")
             .expect("some rec");
         assert_eq!(restricted.model, "claude-haiku-4-5");
+    }
+
+    #[tokio::test]
+    async fn recommend_model_ranks_primary_claude_sonnet_ahead_of_preview_claude_fable() {
+        let gw = LlmGateway::new(None, None, None).expect("gateway");
+        gw.login_provider(
+            "anthropic",
+            LoginProviderReq {
+                auth_kind: Some("api_key".to_string()),
+                secret: Some("sk-ant-secret-1234".to_string()),
+                discover_models: Some(false),
+                ..LoginProviderReq::default()
+            },
+        )
+        .await
+        .expect("login anthropic");
+
+        // Add a lexicographically higher preview model `claude-fable-9-0` in the same balanced tier
+        // alongside `claude-sonnet-4-6` and assert `recommend_model` still picks `claude-sonnet-*`.
+        gw.update_provider_models(
+            "anthropic",
+            UpdateProviderModelsReq {
+                mode: Some("selected".to_string()),
+                selected_models: Some(vec![
+                    "claude-fable-9-0".to_string(),
+                    "claude-sonnet-4-6".to_string(),
+                ]),
+                model_budgets: Vec::new(),
+            },
+        )
+        .await
+        .expect("select models");
+
+        let rec = gw
+            .recommend_model(Some("summarize this file"), None, Some("balanced"))
+            .await
+            .expect("recommend")
+            .expect("some recommendation");
+        assert!(
+            rec.model.starts_with("claude-sonnet-"),
+            "expected primary claude-sonnet-* ahead of preview claude-fable-*, got {}",
+            rec.model
+        );
     }
 }

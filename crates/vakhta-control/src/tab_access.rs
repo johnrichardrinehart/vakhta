@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vakhta_core::now_ms;
+use vakhta_core::util::{constant_time_eq, hex_lower};
 
 use crate::authz::VakhtaAction;
 use crate::nebula_ca::TabNebulaPeerBundle;
@@ -1074,24 +1075,7 @@ fn generate_sas_code() -> String {
 }
 
 fn random_hex(num_bytes: usize) -> String {
-    use std::fmt::Write as _;
-    let bytes = random_bytes(num_bytes);
-    let mut out = String::with_capacity(num_bytes * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    hex_lower(&random_bytes(num_bytes))
 }
 
 #[cfg(test)]

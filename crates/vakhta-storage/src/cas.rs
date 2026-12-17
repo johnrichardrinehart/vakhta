@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
+pub use vakhta_core::util::sha256_hex;
 
 /// Errors returned by content-addressed storage operations.
 #[derive(Debug, Error)]
@@ -46,20 +46,6 @@ pub struct S3BackendConfig {
     pub region: String,
     #[serde(default)]
     pub key_prefix: String,
-}
-
-/// Compute lowercase hex SHA-256 digest of `bytes`.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 pub(crate) fn validate_digest(digest: &str) -> Result<(), StorageError> {

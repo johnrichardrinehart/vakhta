@@ -182,6 +182,9 @@ impl RunnerPool {
     pub async fn wait_for_steer_drain(&self, session_id: &SessionId, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.is_steer_in_flight(session_id) {
                 return true;
             }
@@ -189,7 +192,6 @@ impl RunnerPool {
             if remaining.is_zero() {
                 return false;
             }
-            let notified = self.drain_notify.notified();
             if tokio::time::timeout(remaining, notified).await.is_err() {
                 return !self.is_steer_in_flight(session_id);
             }
@@ -918,5 +920,51 @@ mod tests {
             .expect("join dispatch")
             .expect_err("inflight waiter must fail on reap");
         assert!(err.contains("lease expired"), "unexpected err: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_for_steer_drain_never_loses_concurrent_mark_steer_finished_wakeup() {
+        let pool = std::sync::Arc::new(RunnerPool::new());
+        let host = HostId::new("runner-drain");
+        let sid = SessionId::new("sess-drain");
+        pool.register(host.clone(), vec!["steer".to_string()], 60_000, 4, 1_000);
+
+        for iter in 0..100 {
+            let mut sessions = BTreeMap::new();
+            sessions.insert(
+                sid.clone(),
+                SessionState::new(sid.clone(), host.clone(), 1_000),
+            );
+            pool.enqueue_steer(sid.clone(), format!("req-{iter}"), "ping".to_string());
+            let claimed = pool.take_work_for_runner(&host, &mut sessions, 1_000);
+            assert!(claimed.is_some());
+            assert!(pool.is_steer_in_flight(&sid));
+
+            let pool_wait = pool.clone();
+            let sid_wait = sid.clone();
+            let waiter = tokio::spawn(async move {
+                let start = tokio::time::Instant::now();
+                let drained = pool_wait
+                    .wait_for_steer_drain(&sid_wait, Duration::from_secs(2))
+                    .await;
+                (drained, start.elapsed())
+            });
+
+            // Race mark_steer_finished right against wait_for_steer_drain entering its loop.
+            let pool_fin = pool.clone();
+            let sid_fin = sid.clone();
+            let finisher = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                pool_fin.mark_steer_finished(&sid_fin);
+            });
+
+            let (drained, elapsed) = waiter.await.expect("waiter join");
+            finisher.await.expect("finisher join");
+            assert!(drained, "iteration {iter}: expected clean drain");
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "iteration {iter}: wait_for_steer_drain missed wakeup and took {elapsed:?}"
+            );
+        }
     }
 }

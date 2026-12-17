@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Method, StatusCode, Url};
 use sha2::Sha256;
+use vakhta_core::util::hex_lower;
 
 use crate::cas::{ObjectStore, S3BackendConfig, StorageError, sha256_hex, validate_digest};
 
@@ -61,14 +61,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Canonical request components signed or verified under AWS SigV4.
@@ -254,6 +246,8 @@ impl S3AsyncCore {
         let endpoint_base = config.endpoint.trim_end_matches('/').to_string();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|err| StorageError::Http(format!("build reqwest client: {err}")))?;

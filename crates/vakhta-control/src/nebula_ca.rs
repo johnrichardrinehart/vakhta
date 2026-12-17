@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -8,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use vakhta_core::cloud::EphemeralNebulaOverlay;
+use vakhta_core::util::sha256_hex;
 
 /// Errors produced when generating per-session ephemeral Nebula CAs and host certificates.
 #[derive(Debug, Error)]
@@ -618,15 +618,6 @@ fn sanitize_slug(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

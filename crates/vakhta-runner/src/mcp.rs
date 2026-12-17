@@ -459,6 +459,25 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn truncate_utf8_with_marker(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let boundary = floor_char_boundary(s, max_bytes);
+        s.truncate(boundary);
+        s.push_str("\n... [truncated]");
+    }
+}
+
 async fn tool_host_exec(args: &Value) -> Result<Value, String> {
     let command = args
         .get("command")
@@ -477,7 +496,8 @@ async fn tool_host_exec(args: &Value) -> Result<Value, String> {
     cmd.arg("-c")
         .arg(command)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
         cmd.current_dir(dir);
     }
@@ -500,10 +520,7 @@ async fn tool_host_exec(args: &Value) -> Result<Value, String> {
         }
         combined.push_str(&stderr);
     }
-    if combined.len() > MAX_EXEC_OUTPUT_BYTES {
-        combined.truncate(MAX_EXEC_OUTPUT_BYTES);
-        combined.push_str("\n... [truncated]");
-    }
+    truncate_utf8_with_marker(&mut combined, MAX_EXEC_OUTPUT_BYTES);
     if combined.is_empty() {
         combined = format!("(exit code {exit_code})");
     }
@@ -583,10 +600,7 @@ async fn tool_fs_read(
         .take(limit)
         .collect::<Vec<_>>()
         .join("\n");
-    if slice.len() > MAX_READ_BYTES {
-        slice.truncate(MAX_READ_BYTES);
-        slice.push_str("\n... [truncated]");
-    }
+    truncate_utf8_with_marker(&mut slice, MAX_READ_BYTES);
     Ok(json!({
         "content": [{ "type": "text", "text": slice }]
     }))
@@ -914,6 +928,85 @@ mod tests {
             .await;
         assert_eq!(ex["result"]["exit_code"], 0);
         assert_eq!(ex["result"]["content"][0]["text"], "mcp-ok");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn utf8_truncation_across_exec_and_read_limits_never_panics() {
+        // Multi-byte UTF-8 characters (4-byte '🦀', 3-byte '日', 2-byte 'é') straddling
+        // MAX_EXEC_OUTPUT_BYTES and MAX_READ_BYTES boundaries must truncate cleanly.
+        for (limit, ch) in [
+            (MAX_EXEC_OUTPUT_BYTES, '🦀'),
+            (MAX_READ_BYTES, '日'),
+            (MAX_READ_BYTES, 'é'),
+        ] {
+            for pad in 0..ch.len_utf8() {
+                let mut s = "a".repeat(limit.saturating_sub(pad));
+                s.push(ch);
+                s.push_str("tail");
+                truncate_utf8_with_marker(&mut s, limit);
+                assert!(s.ends_with("\n... [truncated]"));
+                let prefix = s.strip_suffix("\n... [truncated]").unwrap();
+                assert!(prefix.len() <= limit);
+            }
+        }
+
+        // End-to-end host_fs_read with multi-byte UTF-8 straddling MAX_READ_BYTES.
+        let tmp = std::env::temp_dir().join(format!(
+            "vakhta-mcp-utf8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let utf8_file = tmp.join("big-utf8.txt");
+        let mut payload = "a".repeat(MAX_READ_BYTES - 1);
+        payload.push_str("🦀🦀overflow");
+        fs::write(&utf8_file, payload.as_bytes()).unwrap();
+
+        let router = HostMcpRouter::new("test-host".to_string(), Vec::new());
+        let read_resp = router
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "host_fs_read",
+                        "arguments": { "path": utf8_file }
+                    }
+                }),
+                None,
+            )
+            .await;
+        let read_text = read_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("read text");
+        assert!(read_text.ends_with("\n... [truncated]"));
+
+        // End-to-end host_exec emitting multi-byte UTF-8 straddling MAX_EXEC_OUTPUT_BYTES.
+        let exec_resp = router
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "host_exec",
+                        "arguments": { "command": format!("cat '{}'", utf8_file.display()) }
+                    }
+                }),
+                None,
+            )
+            .await;
+        assert_eq!(exec_resp["result"]["exit_code"], 0);
+        let exec_text = exec_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("exec text");
+        assert!(exec_text.ends_with("\n... [truncated]"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -92,7 +92,7 @@ use crate::llm_proxy::{
     UpdateProviderModelsReq,
 };
 use crate::mtls::MtlsPeerIdentity;
-use crate::nebula_ca::{EphemeralNebulaCa, VakhtaNebulaNetworkCa};
+use crate::nebula_ca::{EphemeralNebulaCa, TabNebulaPeerBundle, VakhtaNebulaNetworkCa};
 use crate::nixbuild::{NixBuildPolicy, NixBuildPolicyError, NixBuildSubmitReq};
 use crate::notifier::{
     AgentQuestionNotification, ApprovalNotification, ApprovalNotifier, EscalationAlert,
@@ -197,6 +197,8 @@ enum SessionBroadcastEvent {
 /// Shared control-plane runtime holding authoritative state, CAS, notifiers, and live streams.
 pub struct ControlPlane {
     inner: RwLock<ControlPlaneSnapshot>,
+    persist_seq: AtomicU64,
+    persist_lock: std::sync::Mutex<u64>,
     streams: RwLock<BTreeMap<SessionId, broadcast::Sender<SessionBroadcastEvent>>>,
     topic_streams: RwLock<BTreeMap<String, broadcast::Sender<TopicMessage>>>,
     snapshot_store: Arc<dyn SnapshotStore>,
@@ -319,6 +321,8 @@ impl ControlPlane {
 
         Ok(Arc::new(Self {
             inner: RwLock::new(restored),
+            persist_seq: AtomicU64::new(0),
+            persist_lock: std::sync::Mutex::new(0),
             streams: RwLock::new(streams),
             topic_streams: RwLock::new(topic_streams),
             snapshot_store,
@@ -936,7 +940,7 @@ impl ControlPlane {
 
     pub(crate) fn persist_snapshot_locked(
         &self,
-        guard: &mut ControlPlaneSnapshot,
+        guard: std::sync::RwLockWriteGuard<'_, ControlPlaneSnapshot>,
     ) -> Result<(), ApiError> {
         self.persist_locked(guard)
     }
@@ -988,9 +992,27 @@ impl ControlPlane {
         &self.tiered_notifier
     }
 
-    fn persist_locked(&self, state: &mut ControlPlaneSnapshot) -> Result<(), ApiError> {
-        state.cas_tombstones = self.cas.tombstones();
-        self.snapshot_store.save(state).map_err(ApiError::from)
+    /// Snapshot state under `guard`, release `cp.inner.write()` immediately, then serialize and
+    /// write to `snapshot_store` under `persist_lock` with monotonic sequence fencing so out-of-order
+    /// writers never overwrite a newer snapshot with a stale one.
+    fn persist_locked(
+        &self,
+        mut guard: std::sync::RwLockWriteGuard<'_, ControlPlaneSnapshot>,
+    ) -> Result<(), ApiError> {
+        guard.cas_tombstones = self.cas.tombstones();
+        let seq = self.persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let snapshot = guard.clone();
+        drop(guard);
+
+        let mut last_persisted = self.persist_lock.lock().expect("persist lock poisoned");
+        if seq <= *last_persisted {
+            return Ok(());
+        }
+        self.snapshot_store
+            .save(&snapshot)
+            .map_err(ApiError::from)?;
+        *last_persisted = seq;
+        Ok(())
     }
 
     fn channel_for(&self, session_id: &SessionId) -> broadcast::Sender<SessionBroadcastEvent> {
@@ -1084,7 +1106,7 @@ impl ControlPlane {
                 }
             }
             if !updates.is_empty() {
-                self.persist_locked(&mut guard)?;
+                self.persist_locked(guard)?;
             }
             (ids, updates)
         };
@@ -1120,26 +1142,27 @@ impl ControlPlane {
             let Some(claimed) = claimed else {
                 return Ok(None);
             };
+            let steer_facet = if let RunnerWorkItem::Steer { ref session_id, .. } = claimed.work {
+                Some(guard.classifier.effective(session_id).facet)
+            } else {
+                None
+            };
             let (emb, updated_cls) = if let Some(ref session) = claimed.claimed_session {
                 let cls =
                     guard
                         .classifier
                         .update_host(&session.session_id, session.host_id.clone(), now);
-                self.persist_locked(&mut guard)?;
                 let emb = guard
                     .memory
                     .session_profiles
                     .get(&session.session_id)
                     .map(|p| p.embedding.clone())
                     .unwrap_or_default();
+                self.persist_locked(guard)?;
                 (emb, Some(cls))
             } else {
+                drop(guard);
                 (Vec::new(), None)
-            };
-            let steer_facet = if let RunnerWorkItem::Steer { ref session_id, .. } = claimed.work {
-                Some(guard.classifier.effective(session_id).facet)
-            } else {
-                None
             };
             (claimed, emb, updated_cls, steer_facet)
         };
@@ -1189,7 +1212,7 @@ impl ControlPlane {
                 ts,
             );
             let policy = guard.escalation.policy.clone();
-            self.persist_locked(&mut guard)?;
+            self.persist_locked(guard)?;
             policy
         };
 
@@ -2035,12 +2058,13 @@ async fn create_session(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        let has_human_overrides = guard.classifier.human_overrides.contains_key(&sid);
+        cp.persist_locked(guard)?;
         (
             SessionSummaryView {
                 session,
                 classification,
-                has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
+                has_human_overrides,
             },
             llm_candidate,
             initial_steer,
@@ -2064,7 +2088,7 @@ async fn create_session(
         {
             let mut guard = cp.inner.write().expect("lock poisoned");
             view.classification = guard.classifier.apply_automated(sid.clone(), llm_cls);
-            cp.persist_locked(&mut guard)?;
+            cp.persist_locked(guard)?;
         }
     }
 
@@ -2135,7 +2159,6 @@ async fn update_session_tags(
         }
         session.updated_at_ms = ts;
         let snapshot = session.clone();
-        cp.persist_locked(&mut guard)?;
         let emb = guard
             .memory
             .session_profiles
@@ -2147,6 +2170,7 @@ async fn update_session_tags(
             classification: guard.classifier.effective(&sid),
             has_human_overrides: guard.classifier.human_overrides.contains_key(&sid),
         };
+        cp.persist_locked(guard)?;
         (view, emb)
     };
 
@@ -2281,7 +2305,7 @@ async fn delete_session(
         guard.sessions.remove(&sid);
         guard.classifier.remove_session(&sid);
         guard.memory.session_profiles.remove(&sid);
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
     }
     cp.streams.write().expect("lock poisoned").remove(&sid);
     cp.runner_pool.remove_session(&sid);
@@ -2652,7 +2676,7 @@ async fn append_delta(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (delta, llm_candidate, updated_session)
     };
 
@@ -2664,7 +2688,7 @@ async fn append_delta(
         {
             let mut guard = cp.inner.write().expect("lock poisoned");
             let _ = guard.classifier.apply_automated(sid.clone(), llm_cls);
-            cp.persist_locked(&mut guard)?;
+            cp.persist_locked(guard)?;
         }
     }
 
@@ -2745,7 +2769,7 @@ async fn steer_session(
         let res = cp.session_authz_resource(session);
         cp.authorize(&principal, VakhtaAction::SessionSteer, res)?;
         let receipt = session.apply_steering(&intent)?;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         receipt
     };
 
@@ -2838,7 +2862,7 @@ async fn migrate_session(
             now_ms(),
         )?;
         let updated = session.clone();
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (
             MigrateResp {
                 session: updated,
@@ -2969,7 +2993,7 @@ async fn pin_session(
             now_ms(),
         )?;
         let updated = session.clone();
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (
             PinSessionResp {
                 session: updated,
@@ -3024,7 +3048,7 @@ async fn unpin_session(
         let session = guard.sessions.get_mut(&sid).expect("checked above");
         let delta = session.unpin(now_ms())?;
         let updated = session.clone();
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         PinSessionResp {
             session: updated,
             migrated: false,
@@ -3172,7 +3196,7 @@ async fn override_classification(
         },
         req.context_snippet,
     );
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok(Json(effective))
 }
 
@@ -3193,7 +3217,7 @@ async fn apply_classification(
         classification.updated_at_ms = now_ms();
     }
     let effective = guard.classifier.apply_automated(sid, classification);
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok(Json(effective))
 }
 
@@ -3211,7 +3235,7 @@ async fn register_compute_host(
 ) -> Result<Json<ComputeHost>, ApiError> {
     let mut guard = cp.inner.write().expect("lock poisoned");
     let registered = ComputeFabric::register_host(&mut guard.compute, host)?;
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok(Json(registered))
 }
 
@@ -3283,7 +3307,7 @@ async fn submit_nixbuild(
                 }),
                 ts,
             );
-            cp.persist_locked(&mut guard)?;
+            cp.persist_locked(guard)?;
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 err.to_string(),
@@ -3324,7 +3348,7 @@ async fn submit_nixbuild(
             .copied()
             .unwrap_or(0);
         let remaining = session_limit.saturating_sub(session_spent);
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (decision, remaining, pending)
     };
 
@@ -3605,7 +3629,7 @@ async fn driver_acquire(
         )?;
         deltas.push(delta);
         let snapshot = session.clone();
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (lease, deltas, snapshot)
     };
 
@@ -3672,7 +3696,7 @@ async fn driver_heartbeat(
         )?;
         let host_id = session.host_id.clone();
         let session_epoch = session.epoch;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (lease, host_id, session_epoch)
     };
     Ok(Json(serde_json::json!({
@@ -3773,7 +3797,7 @@ async fn driver_checkpoint(
             }
         }
         let snapshot = session.clone();
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (emitted, lease, snapshot)
     };
 
@@ -3874,7 +3898,7 @@ async fn driver_release(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (delta, restack_steer, effective_digest)
     };
 
@@ -3966,7 +3990,7 @@ async fn request_capability(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (decision, pending)
     };
 
@@ -3999,7 +4023,7 @@ async fn set_trust_mode(
     )?;
     let mut guard = cp.inner.write().expect("lock poisoned");
     guard.broker.trust_policy.set(req.scope.clone(), req.mode);
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok(Json(serde_json::json!({
         "scope": req.scope,
         "mode": req.mode,
@@ -4071,7 +4095,7 @@ async fn resolve_approval(
             }
             ApprovalStatus::Pending => (None, None),
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (resolved, action, cloud_instance)
     };
 
@@ -4118,7 +4142,7 @@ async fn resolve_approval(
         let _ = guard
             .cloud
             .mark_teardown_timer_scheduled(&cloud_inst.instance_id);
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
     }
 
     Ok(Json(resolved))
@@ -4191,7 +4215,7 @@ async fn add_memory_note(
             tombstone: None,
         };
         guard.memory.insert_note(note.clone());
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         note
     };
 
@@ -4248,7 +4272,7 @@ async fn memory_feedback(
         .notes
         .get(&note_id)
         .is_some_and(|n| n.quarantine != QuarantineStatus::Clear);
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
 
     Ok(Json(MemoryFeedbackResp {
         note_id: note_id.to_wire(),
@@ -4288,7 +4312,7 @@ async fn scrub_memory_note(
         if let Some(ref digest) = res.scrubbed_cas_digest {
             let _ = cp.cas.tombstone_and_scrub(digest)?;
         }
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         res
     };
 
@@ -4432,7 +4456,7 @@ async fn sign_csr(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (decision, pending)
     };
 
@@ -4513,7 +4537,7 @@ async fn sign_ssh(
         } else {
             None
         };
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (decision, pending)
     };
 
@@ -4842,7 +4866,7 @@ async fn create_stepup_challenge(
                 .stepup
                 .create_challenge(guest_identity, req.action, req.resource, now_ms())?;
         let notif = ApprovalNotification::for_stepup(&challenge, req.justification.as_deref());
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (challenge, notif)
     };
 
@@ -4947,7 +4971,7 @@ async fn verify_stepup_challenge(
             grant_ttl_ms,
             now_ms(),
         )?;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         grant
     };
 
@@ -4971,7 +4995,7 @@ async fn reject_stepup_challenge(
     let rejected = {
         let mut guard = cp.inner.write().expect("lock poisoned");
         let rejected = guard.stepup.reject_challenge(&id, &approver, now_ms())?;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         rejected
     };
 
@@ -5284,6 +5308,81 @@ fn resolve_tab_approver_principal(
     cp.caller_principal(peer, headers)
 }
 
+struct FinalizedTabCredentials {
+    cert_pem: Option<String>,
+    key_pem: Option<String>,
+    control_plane_url: Option<String>,
+    nebula_bundle: Option<TabNebulaPeerBundle>,
+}
+
+async fn finalize_tab_credentials(
+    cp: &ControlPlane,
+    request_id: &str,
+    grant_spiffe_id: &str,
+    nebula_group: &str,
+    ttl_secs: u64,
+    ts: u64,
+) -> FinalizedTabCredentials {
+    let (cert_pem, key_pem) =
+        if let (Some(openbao), Some(token)) = (&cp.openbao, &cp.openbao_ephemeral_token) {
+            match openbao
+                .issue_ephemeral_client_cert(token, grant_spiffe_id, ttl_secs)
+                .await
+            {
+                Ok((c, k)) => (Some(c), Some(k)),
+                Err(err) => {
+                    eprintln!(
+                        "vakhtad: warning: failed to mint OpenBao cert for {grant_spiffe_id}: {err}"
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+    let control_plane_url = cp
+        .vakhta_nebula_ca
+        .as_ref()
+        .map(|ca| ca.control_plane_url().to_string());
+    let nebula_bundle = if let Some(ca) = cp.vakhta_nebula_ca.clone() {
+        let peer_id = request_id.to_string();
+        let group = nebula_group.to_string();
+        match tokio::task::spawn_blocking(move || {
+            ca.mint_client_peer(&peer_id, &group, ttl_secs, ts)
+        })
+        .await
+        {
+            Ok(Ok(bundle)) => Some(bundle),
+            Ok(Err(err)) => {
+                eprintln!(
+                    "vakhtad: warning: failed to mint vakhta Nebula cert for {request_id}: {err}"
+                );
+                None
+            }
+            Err(err) => {
+                eprintln!("vakhtad: warning: Nebula cert task panicked for {request_id}: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    cp.tab_access.finalize_approval_bundle(
+        request_id,
+        cp.mtls_client_ca_pem.clone(),
+        cert_pem.clone(),
+        key_pem.clone(),
+        control_plane_url.clone(),
+        nebula_bundle.clone(),
+    );
+    FinalizedTabCredentials {
+        cert_pem,
+        key_pem,
+        control_plane_url,
+        nebula_bundle,
+    }
+}
+
 async fn approve_tab_request(
     State(cp): State<Arc<ControlPlane>>,
     peer: Option<Extension<MtlsPeerIdentity>>,
@@ -5344,57 +5443,27 @@ async fn approve_tab_request(
         )
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
-    let (cert_pem, key_pem) =
-        if let (Some(openbao), Some(token)) = (&cp.openbao, &cp.openbao_ephemeral_token) {
-            match openbao
-                .issue_ephemeral_client_cert(token, &grant_spiffe_id, grant_ttl_secs)
-                .await
-            {
-                Ok((c, k)) => (Some(c), Some(k)),
-                Err(err) => {
-                    eprintln!(
-                        "vakhtad: warning: failed to mint OpenBao cert for {grant_spiffe_id}: {err}"
-                    );
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
-    let nebula_group = if view
-        .device_enrollment
-        .as_ref()
-        .is_some_and(|d| d.key_kind.starts_with("android"))
-        || view
-            .user_agent
-            .as_deref()
-            .is_some_and(|ua| ua.to_ascii_lowercase().contains("android"))
-    {
-        "android-client"
-    } else {
-        "tabnet-client"
-    };
-    let nebula_bundle = cp.vakhta_nebula_ca.as_ref().and_then(|ca| {
-        match ca.mint_client_peer(&id, nebula_group, grant_ttl_secs, now_ms()) {
-            Ok(bundle) => Some(bundle),
-            Err(err) => {
-                eprintln!("vakhtad: warning: failed to mint vakhta Nebula cert for {id}: {err}");
-                None
-            }
-        }
-    });
-    let control_plane_url = cp
-        .vakhta_nebula_ca
-        .as_ref()
-        .map(|ca| ca.control_plane_url().to_string());
-    cp.tab_access.finalize_approval_bundle(
+    let _ = finalize_tab_credentials(
+        &cp,
         &id,
-        cp.mtls_client_ca_pem.clone(),
-        cert_pem,
-        key_pem,
-        control_plane_url,
-        nebula_bundle,
-    );
+        &grant_spiffe_id,
+        if view
+            .device_enrollment
+            .as_ref()
+            .is_some_and(|d| d.key_kind.starts_with("android"))
+            || view
+                .user_agent
+                .as_deref()
+                .is_some_and(|ua| ua.to_ascii_lowercase().contains("android"))
+        {
+            "android-client"
+        } else {
+            "tabnet-client"
+        },
+        grant_ttl_secs,
+        now_ms(),
+    )
+    .await;
 
     let enrolled_device = if req.enroll_device {
         if let Some(ref enroll) = view.device_enrollment {
@@ -5813,53 +5882,20 @@ async fn exchange_device_challenge(
                 )
                 .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
-            let (cert_pem, key_pem) = if let (Some(openbao), Some(token)) =
-                (&cp.openbao, &cp.openbao_ephemeral_token)
-            {
-                match openbao
-                    .issue_ephemeral_client_cert(token, &grant_spiffe_id, effective_ttl_secs)
-                    .await
-                {
-                    Ok((c, k)) => (Some(c), Some(k)),
-                    Err(err) => {
-                        eprintln!(
-                            "vakhtad: warning: failed to mint OpenBao cert for {grant_spiffe_id}: {err}"
-                        );
-                        (None, None)
-                    }
-                }
-            } else {
-                (None, None)
-            };
             let nebula_group = if device.key_kind.starts_with("android") {
                 "android-client"
             } else {
                 "tabnet-client"
             };
-            let nebula_bundle = cp.vakhta_nebula_ca.as_ref().and_then(|ca| {
-                match ca.mint_client_peer(&view.request_id, nebula_group, effective_ttl_secs, ts) {
-                    Ok(bundle) => Some(bundle),
-                    Err(err) => {
-                        eprintln!(
-                            "vakhtad: warning: failed to mint vakhta Nebula cert for {}: {err}",
-                            view.request_id
-                        );
-                        None
-                    }
-                }
-            });
-            let control_plane_url = cp
-                .vakhta_nebula_ca
-                .as_ref()
-                .map(|ca| ca.control_plane_url().to_string());
-            cp.tab_access.finalize_approval_bundle(
+            let creds = finalize_tab_credentials(
+                &cp,
                 &view.request_id,
-                cp.mtls_client_ca_pem.clone(),
-                cert_pem.clone(),
-                key_pem.clone(),
-                control_plane_url.clone(),
-                nebula_bundle.clone(),
-            );
+                &grant_spiffe_id,
+                nebula_group,
+                effective_ttl_secs,
+                ts,
+            )
+            .await;
 
             Ok(Json(serde_json::json!({
                 "device_id": device.device_id,
@@ -5869,10 +5905,10 @@ async fn exchange_device_challenge(
                 "credentials": {
                     "spiffe_id": grant_spiffe_id,
                     "ca_cert_pem": cp.mtls_client_ca_pem,
-                    "client_cert_pem": cert_pem,
-                    "client_key_pem": key_pem,
-                    "control_plane_url": control_plane_url,
-                    "nebula": nebula_bundle,
+                    "client_cert_pem": creds.cert_pem,
+                    "client_key_pem": creds.key_pem,
+                    "control_plane_url": creds.control_plane_url,
+                    "nebula": creds.nebula_bundle,
                 },
             })))
         }
@@ -5950,10 +5986,10 @@ async fn revoke_tab_request(
     // so another driver can attach without waiting for lease TTL expiration, and automatically
     // restack any interrupted turn onto an eligible runner host in the pool.
     if let Some(ref spiffe_id) = revoked.grant_spiffe_id {
-        let (released_deltas, restack_jobs) = {
+        let (released_deltas, checkpoint_candidates) = {
             let mut guard = cp.inner.write().expect("lock poisoned");
             let mut deltas = Vec::new();
-            let mut jobs: Vec<(SessionId, String, String, Option<SemanticDelta>)> = Vec::new();
+            let mut candidates: Vec<(SessionId, String)> = Vec::new();
             for session in guard.sessions.values_mut() {
                 if let Some(ref lease) = session.driver_lease {
                     if lease.driver_spiffe_id == *spiffe_id {
@@ -5973,40 +6009,63 @@ async fn revoke_tab_request(
                                 session.host_id = HostId::unassigned();
                                 session.status = SessionStatus::Pending;
                             }
-                            if let Some(prompt) =
-                                session.checkpoint_cas_digest.as_deref().and_then(|d| {
-                                    cp.cas
-                                        .get(d)
-                                        .ok()
-                                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                                        .and_then(|text| checkpoint_unfinished_turn_prompt(&text))
-                                })
-                            {
-                                let intent = SteeringIntent {
-                                    request_id: format!("restack-tab-{now}-{}", session.next_seq),
-                                    session_id: session.session_id.clone(),
-                                    prompt: prompt.clone(),
-                                    requested_by: "vakhta:restack".to_string(),
-                                    timestamp_ms: now,
-                                };
-                                if let Ok(receipt) = session.apply_steering(&intent) {
-                                    jobs.push((
-                                        session.session_id.clone(),
-                                        intent.request_id,
-                                        prompt,
-                                        receipt.delta,
-                                    ));
-                                }
+                            if let Some(digest) = session.checkpoint_cas_digest.clone() {
+                                candidates.push((session.session_id.clone(), digest));
                             }
                         }
                     }
                 }
             }
-            if !deltas.is_empty() || !jobs.is_empty() {
-                let _ = cp.persist_locked(&mut guard);
+            if !deltas.is_empty() {
+                let _ = cp.persist_locked(guard);
             }
-            (deltas, jobs)
+            (deltas, candidates)
         };
+
+        // Fetch CAS checkpoints outside `cp.inner.write()` so remote S3/disk CAS I/O never
+        // blocks other control-plane requests.
+        let restack_prompts: Vec<(SessionId, String)> = checkpoint_candidates
+            .into_iter()
+            .filter_map(|(sid, digest)| {
+                cp.cas
+                    .get(&digest)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|text| checkpoint_unfinished_turn_prompt(&text))
+                    .map(|prompt| (sid, prompt))
+            })
+            .collect();
+
+        let restack_jobs = if restack_prompts.is_empty() {
+            Vec::new()
+        } else {
+            let mut guard = cp.inner.write().expect("lock poisoned");
+            let mut jobs: Vec<(SessionId, String, String, Option<SemanticDelta>)> = Vec::new();
+            for (sid, prompt) in restack_prompts {
+                if let Some(session) = guard.sessions.get_mut(&sid) {
+                    let intent = SteeringIntent {
+                        request_id: format!("restack-tab-{now}-{}", session.next_seq),
+                        session_id: session.session_id.clone(),
+                        prompt: prompt.clone(),
+                        requested_by: "vakhta:restack".to_string(),
+                        timestamp_ms: now,
+                    };
+                    if let Ok(receipt) = session.apply_steering(&intent) {
+                        jobs.push((
+                            session.session_id.clone(),
+                            intent.request_id,
+                            prompt,
+                            receipt.delta,
+                        ));
+                    }
+                }
+            }
+            if !jobs.is_empty() {
+                let _ = cp.persist_locked(guard);
+            }
+            jobs
+        };
+
         if !released_deltas.is_empty() || !restack_jobs.is_empty() {
             for delta in &released_deltas {
                 cp.publish_delta(delta);
@@ -6134,7 +6193,7 @@ async fn provision_cloud(
                 }),
                 ts,
             );
-            cp.persist_locked(&mut guard)?;
+            cp.persist_locked(guard)?;
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 err.to_string(),
@@ -6160,11 +6219,11 @@ async fn provision_cloud(
                     instance.instance_id.clone(),
                     ts,
                 );
-                cp.persist_locked(&mut guard)?;
+                cp.persist_locked(guard)?;
                 (instance, *approval)
             }
             BrokerDecision::Deny { reason } => {
-                cp.persist_locked(&mut guard)?;
+                cp.persist_locked(guard)?;
                 return Err(ApiError::new(StatusCode::FORBIDDEN, reason));
             }
             BrokerDecision::Allow { .. } => {
@@ -6212,7 +6271,7 @@ async fn attest_cloud_instance(
     }
     let host = build_compute_host_for_instance(&instance);
     let registered_host = ComputeFabric::register_host(&mut guard.compute, host)?;
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok(Json(CloudAttestResp {
         instance,
         registered_host,
@@ -6278,7 +6337,7 @@ async fn teardown_cloud_instance(
         ),
         ts,
     );
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
 
     Ok(Json(CloudTeardownResp {
         instance,
@@ -6330,7 +6389,7 @@ async fn publish_pubsub_message(
             trust_mode,
             ts,
         )?;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         msg
     };
 
@@ -6447,7 +6506,7 @@ async fn create_pubsub_subscription(
     let sub = guard
         .pubsub
         .subscribe(SessionId::new(req.session_id), &req.topic, now_ms())?;
-    cp.persist_locked(&mut guard)?;
+    cp.persist_locked(guard)?;
     Ok((StatusCode::CREATED, Json(sub)))
 }
 
@@ -6563,7 +6622,7 @@ async fn escalate_approval(
                 .cloud
                 .reject_pending_for_approval(&id)
                 .map(|inst| inst.instance_id);
-            cp.persist_locked(&mut guard)?;
+            cp.persist_locked(guard)?;
             (resolved, event, terminated_id)
         };
 
@@ -6626,7 +6685,7 @@ async fn escalate_approval(
             channel,
             ts,
         );
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (ev, is_new)
     };
 
@@ -7284,7 +7343,7 @@ async fn record_pty_audit_delta(
         })?;
         let epoch = session.epoch;
         let delta = session.append_delta(epoch, kind, summary, None, payload, now_ms())?;
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         delta
     };
 
@@ -8036,7 +8095,7 @@ async fn session_mcp(
                         );
                         let approval_id = approval.approval_id.clone();
                         let pending = approval.as_ref().clone();
-                        cp.persist_locked(&mut guard)?;
+                        cp.persist_locked(guard)?;
                         (
                             Some(serde_json::json!({
                                 "jsonrpc": "2.0",
@@ -8055,7 +8114,7 @@ async fn session_mcp(
                         )
                     }
                     BrokerDecision::Deny { reason } => {
-                        cp.persist_locked(&mut guard)?;
+                        cp.persist_locked(guard)?;
                         (
                             Some(serde_json::json!({
                                 "jsonrpc": "2.0",
@@ -8073,7 +8132,7 @@ async fn session_mcp(
                         )
                     }
                     BrokerDecision::Allow { .. } => {
-                        cp.persist_locked(&mut guard)?;
+                        cp.persist_locked(guard)?;
                         (None, None)
                     }
                 }
@@ -8084,7 +8143,7 @@ async fn session_mcp(
                     format!("allow: mcp:{tool_name}"),
                     now,
                 );
-                cp.persist_locked(&mut guard)?;
+                cp.persist_locked(guard)?;
                 (None, None)
             }
         };
@@ -9029,7 +9088,7 @@ async fn fork_session(
         guard
             .classifier
             .apply_automated(new_sid.clone(), classification.clone());
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         (
             child.clone(),
             SessionSummaryView {
@@ -9749,7 +9808,7 @@ async fn revoke_session_share(
                 halted.push(h_sid.as_str().to_string());
             }
         }
-        cp.persist_locked(&mut guard)?;
+        cp.persist_locked(guard)?;
         halted
     };
 

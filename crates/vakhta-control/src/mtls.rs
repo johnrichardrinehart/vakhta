@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -198,11 +199,14 @@ pub async fn serve_mtls(
 
     loop {
         let (tcp_stream, _remote_addr) = listener.accept().await?;
+        let _ = tcp_stream.set_nodelay(true);
         let acceptor = acceptor.clone();
         let router = router.clone();
 
         tokio::spawn(async move {
-            let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)).await
+            else {
                 return;
             };
             let peer_identity =

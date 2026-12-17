@@ -92,6 +92,8 @@ impl TailscaleBroker {
         }
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|err| TailscaleBrokerError::Http(err.to_string()))?;

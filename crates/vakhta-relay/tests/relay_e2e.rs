@@ -95,7 +95,7 @@ async fn blind_ws_udp_relay_and_guest_tunnel_enforces_allowlist_tickets_and_quot
     let (status, portal_html) = raw_http(relay_addr, "GET", "/portal", None).await;
     assert_eq!(status, 200);
     assert!(portal_html.contains("vakhta tabnet"));
-    assert!(portal_html.contains("/tabnet/wasm_exec.js"));
+    assert!(portal_html.contains("/tabnet/vt100.js"));
     assert!(portal_html.contains("/tabnet/app.js"));
 
     let (status, app_js) = raw_http(relay_addr, "GET", "/tabnet/app.js", None).await;
@@ -564,5 +564,120 @@ async fn tabnet_readonly_bridge_enforces_tickets_scoping_and_serves_wasm_assets(
 
     server_task.abort();
     upstream_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn tabnet_assets_support_disk_index_precedence_etag_caching_range_416_and_isolation_headers()
+{
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "vakhta-tabnet-assets-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir tabnet dir");
+    let custom_html = "<!doctype html><html><body>CUSTOM-DISK-PORTAL</body></html>";
+    std::fs::write(tmp_dir.join("index.html"), custom_html).expect("write disk index");
+    std::fs::write(tmp_dir.join("sample.wasm"), b"\0asm\x01\0\0\0payload-bytes")
+        .expect("write disk wasm");
+
+    let mut config = RelayConfig::new(
+        vec!["127.0.0.1:4242".parse().unwrap()],
+        "asset-signing-secret",
+        "asset-invite-secret",
+    );
+    config.tabnet_dir = Some(tmp_dir.clone());
+    let server = RelayServer::bind("127.0.0.1:0".parse().unwrap(), config)
+        .await
+        .expect("bind relay");
+    let relay_addr = server.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    // 1. --tabnet-dir/index.html takes precedence on /, /portal, and /request.
+    for path in ["/", "/portal", "/request"] {
+        let (status, headers, body) =
+            raw_http_with_headers(relay_addr, "GET", path, &[], None).await;
+        assert_eq!(status, 200, "path {path}");
+        assert_eq!(body, custom_html, "path {path}");
+        assert!(headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(headers.contains("Cross-Origin-Embedder-Policy: require-corp"));
+        assert!(headers.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(headers.contains("Cache-Control: public, max-age=300"));
+        assert!(headers.contains("ETag: "));
+    }
+
+    // 2. Removing disk index.html falls back cleanly to embedded TABNET_PORTAL_HTML.
+    std::fs::remove_file(tmp_dir.join("index.html")).expect("remove disk index");
+    for path in ["/", "/portal", "/request"] {
+        let (status, _headers, body) =
+            raw_http_with_headers(relay_addr, "GET", path, &[], None).await;
+        assert_eq!(status, 200, "fallback path {path}");
+        assert_eq!(
+            body,
+            vakhta_relay::relay::TABNET_PORTAL_HTML,
+            "expected embedded TABNET_PORTAL_HTML fallback on {path}"
+        );
+    }
+
+    // 3. /ws/tabnet/shell always returns 404.
+    let (shell_status, _, _) =
+        raw_http_with_headers(relay_addr, "GET", "/ws/tabnet/shell", &[], None).await;
+    assert_eq!(shell_status, 404);
+
+    // 4. HEAD, 416 Range Not Satisfiable, ETag/Cache-Control, 304 Not Modified, and COOP/COEP/CORP
+    //    on both embedded and on-disk /tabnet/* assets.
+    for asset_path in ["/tabnet/app.js", "/tabnet/sample.wasm"] {
+        let (head_status, head_headers, head_body) =
+            raw_http_with_headers(relay_addr, "HEAD", asset_path, &[], None).await;
+        assert_eq!(head_status, 200, "HEAD {asset_path}");
+        assert!(
+            head_body.is_empty(),
+            "HEAD body must be empty for {asset_path}"
+        );
+        assert!(head_headers.contains("Accept-Ranges: bytes"));
+        assert!(head_headers.contains("Cache-Control: public, max-age=300"));
+        assert!(head_headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(head_headers.contains("Cross-Origin-Embedder-Policy: require-corp"));
+        assert!(head_headers.contains("Cross-Origin-Resource-Policy: same-origin"));
+
+        let etag = head_headers
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: ").map(str::trim))
+            .expect("ETag header present")
+            .to_string();
+
+        let (not_mod_status, not_mod_headers, not_mod_body) = raw_http_with_headers(
+            relay_addr,
+            "GET",
+            asset_path,
+            &[("If-None-Match", etag.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(not_mod_status, 304, "304 Not Modified on {asset_path}");
+        assert!(not_mod_body.is_empty());
+        assert!(not_mod_headers.contains("Cache-Control: public, max-age=300"));
+        assert!(not_mod_headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+
+        let (bad_range_status, bad_range_headers, bad_range_body) = raw_http_with_headers(
+            relay_addr,
+            "GET",
+            asset_path,
+            &[("Range", "bytes=999999999-")],
+            None,
+        )
+        .await;
+        assert_eq!(
+            bad_range_status, 416,
+            "416 Range Not Satisfiable on {asset_path}"
+        );
+        assert!(bad_range_body.is_empty());
+        assert!(bad_range_headers.contains("Content-Range: bytes */"));
+        assert!(bad_range_headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+    }
+
+    server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

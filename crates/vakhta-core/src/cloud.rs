@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::compute::{AttestationStatus, ConfidentialityLevel};
 use crate::session::{HostId, SessionId};
+use crate::util::hex_lower;
 
 /// Default TTL for ephemeral cloud instances (30 minutes).
 pub const DEFAULT_CLOUD_TTL_MS: u64 = 30 * 60 * 1000;
@@ -957,14 +958,6 @@ fn deterministic_nonce(
 fn is_valid_sha256_hex(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

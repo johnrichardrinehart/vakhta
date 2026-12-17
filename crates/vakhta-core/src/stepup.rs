@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
 
@@ -9,6 +8,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::identity::{SpiffeIdentity, SpiffePrincipal};
+use crate::util::{hex_decode, hex_lower};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -450,7 +450,7 @@ impl StepUpRegistry {
             .ok_or(StepUpError::GrantNotFound)?;
         let (seq_str, sig_hex) = rest.split_once('-').ok_or(StepUpError::GrantNotFound)?;
         let grant_seq: u64 = seq_str.parse().map_err(|_| StepUpError::GrantNotFound)?;
-        let sig_bytes = hex_decode(sig_hex).ok_or(StepUpError::GrantNotFound)?;
+        let sig_bytes = hex_decode(sig_hex).ok().ok_or(StepUpError::GrantNotFound)?;
 
         let mut mac = HmacSha256::new_from_slice(self.signing_secret.as_bytes())
             .expect("HMAC accepts any key length");
@@ -495,41 +495,6 @@ fn generate_nonce(
     hasher.update(resource.as_bytes());
     let digest = hasher.finalize();
     hex_lower(&digest[..16])
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn hex_decode(raw: &str) -> Option<Vec<u8>> {
-    if !raw.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let (pairs, rem) = bytes.as_chunks::<2>();
-    if !rem.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let hi = from_hex_digit(pair[0])?;
-        let lo = from_hex_digit(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-const fn from_hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ pub mod memory;
 pub mod pubsub;
 pub mod session;
 pub mod stepup;
+pub mod util;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

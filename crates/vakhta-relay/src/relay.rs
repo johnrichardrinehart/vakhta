@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use vakhta_client::{ClientConnectionConfig, VakhtaClient};
 use vakhta_core::identity::{SpiffeIdentity, SpiffePrincipal};
 use vakhta_core::now_ms;
+use vakhta_core::util::{constant_time_eq, from_hex_digit, hex_decode, hex_lower, sha256_hex};
 
 use crate::ws::{
     DEFAULT_MAX_FRAME_SIZE, WsError, WsMessage, WsRole, WsStream, compute_accept_key,
@@ -140,6 +141,7 @@ pub fn verify_ticket(
         .split_once('.')
         .ok_or_else(|| RelayError::InvalidTicket("missing signature separator".into()))?;
     let sig_bytes = hex_decode(sig_hex)
+        .ok()
         .ok_or_else(|| RelayError::InvalidTicket("malformed hex signature".into()))?;
 
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
@@ -303,22 +305,46 @@ pub const TABNET_STYLES_CSS: &str = include_str!("../../../tabnet/web/styles.css
 
 const KNOCK_RATE_LIMIT_MAX: usize = 10;
 const KNOCK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const KNOCK_RATE_LIMIT_PRUNE_THRESHOLD: usize = 512;
+const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct KnockRateLimiterState {
+    hits: BTreeMap<String, VecDeque<Instant>>,
+    last_prune: Instant,
+}
 
 struct KnockRateLimiter {
-    hits: Mutex<BTreeMap<String, VecDeque<Instant>>>,
+    state: Mutex<KnockRateLimiterState>,
 }
 
 impl KnockRateLimiter {
     fn new() -> Self {
         Self {
-            hits: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(KnockRateLimiterState {
+                hits: BTreeMap::new(),
+                last_prune: Instant::now(),
+            }),
         }
     }
 
     fn allow(&self, ip: &str) -> bool {
         let now = Instant::now();
-        let mut guard = self.hits.lock().expect("rate limiter poisoned");
-        let queue = guard.entry(ip.to_string()).or_default();
+        let mut guard = self.state.lock().expect("rate limiter poisoned");
+        if now.duration_since(guard.last_prune) >= KNOCK_RATE_LIMIT_WINDOW
+            || guard.hits.len() >= KNOCK_RATE_LIMIT_PRUNE_THRESHOLD
+        {
+            guard.hits.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|ts| now.duration_since(*ts) > KNOCK_RATE_LIMIT_WINDOW)
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            guard.last_prune = now;
+        }
+        let queue = guard.hits.entry(ip.to_string()).or_default();
         while queue
             .front()
             .is_some_and(|ts| now.duration_since(*ts) > KNOCK_RATE_LIMIT_WINDOW)
@@ -372,6 +398,7 @@ impl RelayServer {
     pub async fn serve(self) -> Result<(), RelayError> {
         loop {
             let (stream, peer) = self.listener.accept().await?;
+            let _ = stream.set_nodelay(true);
             let cfg = Arc::clone(&self.config);
             let upstream = self.upstream.clone();
             let limiter = Arc::clone(&self.rate_limiter);
@@ -391,6 +418,12 @@ struct ParsedHttpRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, RelayError> {
+    tokio::time::timeout(HTTP_REQUEST_READ_TIMEOUT, read_http_request_inner(stream))
+        .await
+        .map_err(|_| RelayError::InvalidFrame("HTTP request timed out".into()))?
+}
+
+async fn read_http_request_inner(stream: &mut TcpStream) -> Result<ParsedHttpRequest, RelayError> {
     let mut raw = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -487,8 +520,10 @@ async fn write_http_response(
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    let mut buf = Vec::with_capacity(head.len() + body.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(body);
+    stream.write_all(&buf).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -1288,50 +1323,105 @@ fn parse_single_byte_range(header: &str, total_len: u64) -> Result<Option<(u64, 
     Ok(Some((start, end)))
 }
 
-async fn write_asset_headers_and_slice(
-    stream: &mut TcpStream,
-    is_head: bool,
+const TABNET_ASSET_SECURITY_HEADERS: &str = "Accept-Ranges: bytes\r\n\
+    Cross-Origin-Opener-Policy: same-origin\r\n\
+    Cross-Origin-Embedder-Policy: require-corp\r\n\
+    Cross-Origin-Resource-Policy: same-origin\r\n";
+
+fn cache_control_for_tabnet_asset(rel_path: &Path, target: &str) -> &'static str {
+    if rel_path == Path::new("vakhta-vm.snap.meta.json") {
+        "no-store"
+    } else if target.contains("?v=") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300"
+    }
+}
+
+fn etag_for_bytes(bytes: &[u8]) -> String {
+    let digest = sha256_hex(bytes);
+    format!("\"{}\"", &digest[..16])
+}
+
+fn etag_for_metadata(meta: &std::fs::Metadata) -> String {
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    format!("W/\"{:x}-{:x}-{:x}\"", meta.len(), secs, nanos)
+}
+
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    fn strip_weak(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.strip_prefix("W/").unwrap_or(trimmed)
+    }
+    let target = strip_weak(etag);
+    header.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        trimmed == "*" || strip_weak(trimmed) == target
+    })
+}
+
+enum AssetResponsePlan {
+    NotModified { head: String },
+    RangeNotSatisfiable { head: String },
+    Partial { head: String, start: u64, len: u64 },
+    Full { head: String },
+}
+
+fn plan_tabnet_asset_response(
     content_type: &str,
+    total_len: u64,
+    etag: &str,
+    cache_control: &str,
+    if_none_match: Option<&str>,
     range_header: Option<&str>,
-    bytes: &[u8],
-) -> Result<(), RelayError> {
-    let total_len = bytes.len() as u64;
-    let extra_headers = "Accept-Ranges: bytes\r\n\
-        Cross-Origin-Opener-Policy: same-origin\r\n\
-        Cross-Origin-Embedder-Policy: require-corp\r\n\
-        Cross-Origin-Resource-Policy: same-origin\r\n";
+) -> AssetResponsePlan {
+    let allow_not_modified = cache_control != "no-store";
+    if allow_not_modified
+        && range_header.is_none()
+        && if_none_match.is_some_and(|inm| if_none_match_matches(inm, etag))
+    {
+        let head = format!(
+            "HTTP/1.1 304 Not Modified\r\n\
+             ETag: {etag}\r\n\
+             Cache-Control: {cache_control}\r\n\
+             Content-Length: 0\r\n\
+             {TABNET_ASSET_SECURITY_HEADERS}\
+             Connection: close\r\n\r\n"
+        );
+        return AssetResponsePlan::NotModified { head };
+    }
 
     if let Some(rh) = range_header {
         match parse_single_byte_range(rh, total_len) {
             Ok(Some((start, end))) => {
-                let slice_len = end - start + 1;
+                let len = end - start + 1;
                 let head = format!(
                     "HTTP/1.1 206 Partial Content\r\n\
                      Content-Type: {content_type}\r\n\
                      Content-Range: bytes {start}-{end}/{total_len}\r\n\
-                     Content-Length: {slice_len}\r\n\
-                     {extra_headers}\
+                     Content-Length: {len}\r\n\
+                     ETag: {etag}\r\n\
+                     Cache-Control: {cache_control}\r\n\
+                     {TABNET_ASSET_SECURITY_HEADERS}\
                      Connection: close\r\n\r\n"
                 );
-                stream.write_all(head.as_bytes()).await?;
-                if !is_head {
-                    stream
-                        .write_all(&bytes[start as usize..=end as usize])
-                        .await?;
-                }
-                stream.flush().await?;
-                return Ok(());
+                return AssetResponsePlan::Partial { head, start, len };
             }
             Err(()) => {
                 let head = format!(
                     "HTTP/1.1 416 Range Not Satisfiable\r\n\
                      Content-Range: bytes */{total_len}\r\n\
                      Content-Length: 0\r\n\
+                     ETag: {etag}\r\n\
+                     Cache-Control: {cache_control}\r\n\
+                     {TABNET_ASSET_SECURITY_HEADERS}\
                      Connection: close\r\n\r\n"
                 );
-                stream.write_all(head.as_bytes()).await?;
-                stream.flush().await?;
-                return Ok(());
+                return AssetResponsePlan::RangeNotSatisfiable { head };
             }
             Ok(None) => {}
         }
@@ -1341,12 +1431,57 @@ async fn write_asset_headers_and_slice(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {total_len}\r\n\
-         {extra_headers}\
+         ETag: {etag}\r\n\
+         Cache-Control: {cache_control}\r\n\
+         {TABNET_ASSET_SECURITY_HEADERS}\
          Connection: close\r\n\r\n"
     );
-    stream.write_all(head.as_bytes()).await?;
-    if !is_head {
-        stream.write_all(bytes).await?;
+    AssetResponsePlan::Full { head }
+}
+
+async fn write_asset_headers_and_slice(
+    stream: &mut TcpStream,
+    is_head: bool,
+    content_type: &str,
+    cache_control: &str,
+    if_none_match: Option<&str>,
+    range_header: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), RelayError> {
+    let etag = etag_for_bytes(bytes);
+    match plan_tabnet_asset_response(
+        content_type,
+        bytes.len() as u64,
+        &etag,
+        cache_control,
+        if_none_match,
+        range_header,
+    ) {
+        AssetResponsePlan::NotModified { head }
+        | AssetResponsePlan::RangeNotSatisfiable { head } => {
+            stream.write_all(head.as_bytes()).await?;
+        }
+        AssetResponsePlan::Partial { head, start, len } => {
+            if is_head {
+                stream.write_all(head.as_bytes()).await?;
+            } else {
+                let slice = &bytes[start as usize..(start + len) as usize];
+                let mut buf = Vec::with_capacity(head.len() + slice.len());
+                buf.extend_from_slice(head.as_bytes());
+                buf.extend_from_slice(slice);
+                stream.write_all(&buf).await?;
+            }
+        }
+        AssetResponsePlan::Full { head } => {
+            if is_head {
+                stream.write_all(head.as_bytes()).await?;
+            } else {
+                let mut buf = Vec::with_capacity(head.len() + bytes.len());
+                buf.extend_from_slice(head.as_bytes());
+                buf.extend_from_slice(bytes);
+                stream.write_all(&buf).await?;
+            }
+        }
     }
     stream.flush().await?;
     Ok(())
@@ -1368,75 +1503,42 @@ async fn handle_tabnet_asset(
         return write_json_error(stream, 404, "Not Found", "unknown tabnet asset").await;
     };
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let if_none_match = req.headers.get("if-none-match").map(String::as_str);
     let range_header = req.headers.get("range").map(String::as_str);
+    let cache_control = cache_control_for_tabnet_asset(&rel_path, &req.target);
 
     if let Some(dir) = tabnet_dir {
         let candidate = dir.join(&rel_path);
         if let Ok(mut file) = tokio::fs::File::open(&candidate).await {
             if let Ok(meta) = file.metadata().await {
                 if meta.is_file() {
-                    let total_len = meta.len();
-                    let cache_header = if rel_path == Path::new("vakhta-vm.snap.meta.json") {
-                        "Cache-Control: no-store\r\n"
-                    } else if req.target.contains("?v=") {
-                        "Cache-Control: public, max-age=31536000, immutable\r\n"
-                    } else {
-                        ""
-                    };
-                    let extra_headers = format!(
-                        "Accept-Ranges: bytes\r\n\
-                        {cache_header}\
-                        Cross-Origin-Opener-Policy: same-origin\r\n\
-                        Cross-Origin-Embedder-Policy: require-corp\r\n\
-                        Cross-Origin-Resource-Policy: same-origin\r\n"
-                    );
-
-                    if let Some(rh) = range_header {
-                        match parse_single_byte_range(rh, total_len) {
-                            Ok(Some((start, end))) => {
-                                let slice_len = end - start + 1;
-                                let head = format!(
-                                    "HTTP/1.1 206 Partial Content\r\n\
-                                     Content-Type: {content_type}\r\n\
-                                     Content-Range: bytes {start}-{end}/{total_len}\r\n\
-                                     Content-Length: {slice_len}\r\n\
-                                     {extra_headers}\
-                                     Connection: close\r\n\r\n"
-                                );
-                                stream.write_all(head.as_bytes()).await?;
-                                if !is_head {
-                                    file.seek(SeekFrom::Start(start)).await?;
-                                    let mut limited = file.take(slice_len);
-                                    tokio::io::copy(&mut limited, stream).await?;
-                                }
-                                stream.flush().await?;
-                                return Ok(());
-                            }
-                            Err(()) => {
-                                let head = format!(
-                                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                                     Content-Range: bytes */{total_len}\r\n\
-                                     Content-Length: 0\r\n\
-                                     Connection: close\r\n\r\n"
-                                );
-                                stream.write_all(head.as_bytes()).await?;
-                                stream.flush().await?;
-                                return Ok(());
-                            }
-                            Ok(None) => {}
+                    let etag = etag_for_metadata(&meta);
+                    match plan_tabnet_asset_response(
+                        content_type,
+                        meta.len(),
+                        &etag,
+                        cache_control,
+                        if_none_match,
+                        range_header,
+                    ) {
+                        AssetResponsePlan::NotModified { head }
+                        | AssetResponsePlan::RangeNotSatisfiable { head } => {
+                            stream.write_all(head.as_bytes()).await?;
                         }
-                    }
-
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\n\
-                         Content-Type: {content_type}\r\n\
-                         Content-Length: {total_len}\r\n\
-                         {extra_headers}\
-                         Connection: close\r\n\r\n"
-                    );
-                    stream.write_all(head.as_bytes()).await?;
-                    if !is_head {
-                        tokio::io::copy(&mut file, stream).await?;
+                        AssetResponsePlan::Partial { head, start, len } => {
+                            stream.write_all(head.as_bytes()).await?;
+                            if !is_head {
+                                file.seek(SeekFrom::Start(start)).await?;
+                                let mut limited = file.take(len);
+                                tokio::io::copy(&mut limited, stream).await?;
+                            }
+                        }
+                        AssetResponsePlan::Full { head } => {
+                            stream.write_all(head.as_bytes()).await?;
+                            if !is_head {
+                                tokio::io::copy(&mut file, stream).await?;
+                            }
+                        }
                     }
                     stream.flush().await?;
                     return Ok(());
@@ -1445,68 +1547,29 @@ async fn handle_tabnet_asset(
         }
     }
 
-    match rel_path.to_str() {
-        Some("app.js") => {
+    let embedded = match rel_path.to_str() {
+        Some("app.js") => Some(TABNET_APP_JS.as_bytes()),
+        Some("relay-net.js") => Some(TABNET_RELAY_NET_JS.as_bytes()),
+        Some("vm-worker.js") => Some(TABNET_VM_WORKER_JS.as_bytes()),
+        Some("vt100.js") => Some(TABNET_VT100_JS.as_bytes()),
+        Some("styles.css") => Some(TABNET_STYLES_CSS.as_bytes()),
+        Some("index.html") => Some(TABNET_PORTAL_HTML.as_bytes()),
+        _ => None,
+    };
+    match embedded {
+        Some(bytes) => {
             write_asset_headers_and_slice(
                 stream,
                 is_head,
                 content_type,
+                cache_control,
+                if_none_match,
                 range_header,
-                TABNET_APP_JS.as_bytes(),
+                bytes,
             )
             .await
         }
-        Some("relay-net.js") => {
-            write_asset_headers_and_slice(
-                stream,
-                is_head,
-                content_type,
-                range_header,
-                TABNET_RELAY_NET_JS.as_bytes(),
-            )
-            .await
-        }
-        Some("vm-worker.js") => {
-            write_asset_headers_and_slice(
-                stream,
-                is_head,
-                content_type,
-                range_header,
-                TABNET_VM_WORKER_JS.as_bytes(),
-            )
-            .await
-        }
-        Some("vt100.js") => {
-            write_asset_headers_and_slice(
-                stream,
-                is_head,
-                content_type,
-                range_header,
-                TABNET_VT100_JS.as_bytes(),
-            )
-            .await
-        }
-        Some("styles.css") => {
-            write_asset_headers_and_slice(
-                stream,
-                is_head,
-                content_type,
-                range_header,
-                TABNET_STYLES_CSS.as_bytes(),
-            )
-            .await
-        }
-        Some("index.html") => {
-            write_asset_headers_and_slice(
-                stream,
-                is_head,
-                content_type,
-                range_header,
-                TABNET_PORTAL_HTML.as_bytes(),
-            )
-            .await
-        }
-        _ => write_json_error(stream, 404, "Not Found", "tabnet asset not bundled").await,
+        None => write_json_error(stream, 404, "Not Found", "tabnet asset not bundled").await,
     }
 }
 
@@ -1795,9 +1858,11 @@ async fn proxy_tabnet_sse(
 
 async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> Result<(), RelayError> {
     let prefix = format!("{:x}\r\n", data.len());
-    stream.write_all(prefix.as_bytes()).await?;
-    stream.write_all(data).await?;
-    stream.write_all(b"\r\n").await?;
+    let mut buf = Vec::with_capacity(prefix.len() + data.len() + 2);
+    buf.extend_from_slice(prefix.as_bytes());
+    buf.extend_from_slice(data);
+    buf.extend_from_slice(b"\r\n");
+    stream.write_all(&buf).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -2577,7 +2642,9 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+            if let (Some(hi), Some(lo)) =
+                (from_hex_digit(bytes[i + 1]), from_hex_digit(bytes[i + 2]))
+            {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
@@ -2591,50 +2658,6 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn hex_decode(raw: &str) -> Option<Vec<u8>> {
-    if !raw.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let (pairs, rem) = bytes.as_chunks::<2>();
-    if !rem.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        out.push((from_hex(pair[0])? << 4) | from_hex(pair[1])?);
-    }
-    Some(out)
-}
-
-const fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -2681,5 +2704,64 @@ mod tests {
         ));
         assert!(verify_ticket(&signed, b"wrong-secret", 20_000).is_err());
         assert!(verify_ticket(&format!("{signed}00"), secret, 20_000).is_err());
+    }
+
+    #[test]
+    fn tabnet_asset_cache_control_respects_snapshot_meta_and_versioned_urls() {
+        let meta_cc = cache_control_for_tabnet_asset(
+            Path::new("vakhta-vm.snap.meta.json"),
+            "/tabnet/vakhta-vm.snap.meta.json",
+        );
+        assert_eq!(meta_cc, "no-store");
+        // no-store must never short-circuit to 304 even on matching ETag.
+        match plan_tabnet_asset_response(
+            "application/json",
+            128,
+            "\"abc\"",
+            meta_cc,
+            Some("\"abc\""),
+            None,
+        ) {
+            AssetResponsePlan::Full { head } => {
+                assert!(head.contains("Cache-Control: no-store\r\n"));
+            }
+            _ => panic!("expected Full 200 response for no-store asset"),
+        }
+
+        let versioned_cc = cache_control_for_tabnet_asset(
+            Path::new("vakhta-vm.snap.gz"),
+            "/tabnet/vakhta-vm.snap.gz?v=deadbeef",
+        );
+        assert_eq!(versioned_cc, "public, max-age=31536000, immutable");
+        match plan_tabnet_asset_response(
+            "application/octet-stream",
+            1024,
+            "\"snap\"",
+            versioned_cc,
+            None,
+            None,
+        ) {
+            AssetResponsePlan::Full { head } => {
+                assert!(head.contains("Cache-Control: public, max-age=31536000, immutable\r\n"));
+            }
+            _ => panic!("expected Full 200 response"),
+        }
+
+        let default_cc = cache_control_for_tabnet_asset(Path::new("app.js"), "/tabnet/app.js");
+        assert_eq!(default_cc, "public, max-age=300");
+        match plan_tabnet_asset_response(
+            "application/javascript",
+            512,
+            "\"app\"",
+            default_cc,
+            Some("\"app\""),
+            None,
+        ) {
+            AssetResponsePlan::NotModified { head } => {
+                assert!(head.contains("304 Not Modified"));
+                assert!(head.contains("Cache-Control: public, max-age=300\r\n"));
+            }
+            _ => panic!("expected 304 Not Modified for default cacheable asset"),
+        }
     }
 }

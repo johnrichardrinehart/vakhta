@@ -4,6 +4,7 @@ use rustls::crypto::aws_lc_rs;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vakhta_core::identity::{DeviceKeyAlgorithm, HardwareKeyKind};
+use vakhta_core::util::hex_lower;
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -37,15 +38,6 @@ const GOOGLE_ATTESTATION_ROOT_SPKI_SHA256: &[&str] = &[
     // Google Hardware Attestation Root CA (ECDSA P-384, serial c8a2e9bccf597c2fb6dc4bbad3871ff)
     "a09612f539d4512e8e9f8fb3f273c2a4217eb0a50e0e00462e8e92662f0eb888",
 ];
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
 
 fn read_u16_be(buf: &[u8], pos: &mut usize) -> Result<u16, DeviceAuthError> {
     if *pos + 2 > buf.len() {

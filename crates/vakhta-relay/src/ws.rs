@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -14,7 +15,65 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Default maximum WebSocket frame payload size (256 KiB, above max IPv4 UDP datagram).
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 256 * 1024;
 
-static MASK_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+/// Fast non-blocking PRNG (`xoshiro256**`) seeded once from `/dev/urandom` so WebSocket
+/// frame masking never executes per-frame file open/read syscalls.
+struct FastPrng {
+    state: [u64; 4],
+}
+
+impl FastPrng {
+    fn from_os_entropy() -> Self {
+        let mut seed_bytes = [0u8; 32];
+        let got_os = File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut seed_bytes))
+            .is_ok();
+        let mut state = [0u64; 4];
+        if got_os {
+            for (i, chunk) in seed_bytes.as_chunks::<8>().0.iter().enumerate() {
+                state[i] = u64::from_le_bytes(*chunk);
+            }
+        }
+        if state == [0; 4] {
+            let mut z = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(std::process::id()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            for slot in &mut state {
+                z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut x = z;
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                *slot = x ^ (x >> 31);
+            }
+        }
+        Self { state }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let result = self.state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let t = self.state[1] << 17;
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+        self.state[2] ^= t;
+        self.state[3] = self.state[3].rotate_left(45);
+        result
+    }
+
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        let mut offset = 0;
+        while offset < dst.len() {
+            let word = self.next_u64().to_le_bytes();
+            let take = (dst.len() - offset).min(word.len());
+            dst[offset..offset + take].copy_from_slice(&word[..take]);
+            offset += take;
+        }
+    }
+}
+
+static FRAME_PRNG: OnceLock<Mutex<FastPrng>> = OnceLock::new();
 
 /// Errors returned by RFC 6455 WebSocket handshake and framing operations.
 #[derive(Debug, Error)]
@@ -129,19 +188,11 @@ pub fn compute_accept_key(sec_websocket_key: &str) -> String {
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
-    if File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok()
-    {
-        return buf;
-    }
-    let mut state = MASK_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    for slot in &mut buf {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *slot = (state & 0xff) as u8;
-    }
+    let prng = FRAME_PRNG.get_or_init(|| Mutex::new(FastPrng::from_os_entropy()));
+    let mut guard = prng
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.fill_bytes(&mut buf);
     buf
 }
 
@@ -492,6 +543,7 @@ pub async fn connect_websocket(
     path_and_query: &str,
 ) -> Result<WsStream, WsError> {
     let mut stream = TcpStream::connect((host, port)).await?;
+    let _ = stream.set_nodelay(true);
     let key = BASE64_STD.encode(random_bytes::<16>());
     let expected_accept = compute_accept_key(&key);
 
@@ -604,11 +656,11 @@ mod tests {
     fn sha1_matches_rfc3174_and_rfc6455_accept_vector() {
         // FIPS 180-4 / RFC 3174 test vectors.
         assert_eq!(
-            hex_bytes(&sha1(b"")),
+            vakhta_core::util::hex_lower(&sha1(b"")),
             "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
         assert_eq!(
-            hex_bytes(&sha1(b"abc")),
+            vakhta_core::util::hex_lower(&sha1(b"abc")),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
         // RFC 6455 Section 1.3 example.
@@ -706,14 +758,5 @@ mod tests {
         );
 
         server.await.expect("server join");
-    }
-
-    fn hex_bytes(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            let _ = write!(s, "{b:02x}");
-        }
-        s
     }
 }
