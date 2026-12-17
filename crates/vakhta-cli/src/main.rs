@@ -6,19 +6,17 @@ mod tpm_auth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{IsTerminal, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
 use reqwest::Method;
 use rustls::crypto::aws_lc_rs;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vakhta_client::{
-    CONNECT_TIMEOUT, CliError, ClientConnectionConfig, LlmLoopbackShim, VakhtaClient,
-    build_auth_headers, error_chain, fetch_public_routes, format_llm_budgets_styled,
-    format_llm_routes_styled, get_raw_bytes_with_headers, parse_budget_report_value,
-    parse_public_routes_value, post_raw_bytes_with_headers, send_json_request_with_headers,
+    CONNECT_TIMEOUT, CliError, ClientConnectionConfig, LlmLoopbackShim, SseLineReader,
+    VakhtaClient, build_auth_headers, consume_sse_lines, error_chain, fetch_public_routes,
+    get_raw_bytes_with_headers, post_raw_bytes_with_headers, send_json_request_with_headers,
 };
 use vakhta_core::broker::{TrustMode, TrustScope};
 use vakhta_core::classifier::SessionClassification;
@@ -467,16 +465,10 @@ fn resolve_default_tool_locality() -> CliToolLocality {
             return parsed;
         }
     }
-    let config_path = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|dir| dir.join("vakhta").join("config.toml"));
-    if let Some(path) = config_path {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Some(parsed) = parse_attach_default_tools_toml(&contents) {
-                return parsed;
-            }
+    let config_path = tpm_auth::default_config_path();
+    if let Ok(contents) = fs::read_to_string(config_path) {
+        if let Some(parsed) = parse_attach_default_tools_toml(&contents) {
+            return parsed;
         }
     }
     CliToolLocality::Remote
@@ -1477,9 +1469,11 @@ fn default_host_label() -> String {
     format!("{host}-tpm2")
 }
 
-fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> {
-    let home = std::env::var("HOME").ok()?;
-    let pki_dir = PathBuf::from(home)
+fn fallback_local_vm_pki_paths_for(
+    home: &Path,
+    user: &str,
+) -> Option<(String, PathBuf, PathBuf, PathBuf)> {
+    let pki_dir = home
         .join(".local")
         .join("share")
         .join("vakhta-vm")
@@ -1488,7 +1482,6 @@ fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> 
     if !ca.is_file() {
         return None;
     }
-    let user = std::env::var("USER").unwrap_or_default();
     let mut candidates = Vec::new();
     if !user.is_empty() {
         candidates.push((
@@ -1503,6 +1496,12 @@ fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> 
         }
     }
     None
+}
+
+fn fallback_local_vm_pki_paths() -> Option<(String, PathBuf, PathBuf, PathBuf)> {
+    let home = std::env::var("HOME").ok()?;
+    let user = std::env::var("USER").unwrap_or_default();
+    fallback_local_vm_pki_paths_for(Path::new(&home), &user)
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -1522,22 +1521,9 @@ fn percent_encode_query(input: &str) -> String {
 }
 
 fn generate_ephemeral_csr(identity: &SpiffeIdentity) -> Result<String, CliError> {
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral P-384 key: {err}")))?;
-    let mut params = CertificateParams::default();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, identity.common_name());
-    let uri = identity
-        .to_uri()
-        .try_into()
-        .map_err(|err| CliError::InvalidArg(format!("invalid SPIFFE SAN: {err}")))?;
-    params.subject_alt_names = vec![SanType::URI(uri)];
-    params
-        .serialize_request(&key_pair)
-        .map_err(|err| CliError::InvalidArg(format!("serialize CSR: {err}")))?
-        .pem()
-        .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))
+    let (csr_pem, _key_pem) =
+        tpm_auth::generate_p384_csr_and_key(&identity.common_name(), Some(&identity.to_uri()))?;
+    Ok(csr_pem)
 }
 
 pub(crate) fn use_color() -> bool {
@@ -1999,25 +1985,16 @@ fn format_grouped_sessions_styled(sessions: &[Value], color: bool, current_ms: u
     out
 }
 
-async fn stream_sse_lines<F>(mut resp: reqwest::Response, mut on_data: F) -> Result<(), CliError>
+async fn stream_sse_lines<F>(resp: reqwest::Response, mut on_data: F) -> Result<(), CliError>
 where
     F: FnMut(&str),
 {
-    let mut pending = String::new();
-    while let Some(chunk) = resp.chunk().await? {
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = pending.find('\n') {
-            let line = pending[..pos].trim_end_matches('\r');
-            if let Some(payload) = line.strip_prefix("data:") {
-                on_data(payload.trim());
-            }
-            pending.drain(..=pos);
+    consume_sse_lines(resp, |line| {
+        if let Some(payload) = line.strip_prefix("data:") {
+            on_data(payload.trim());
         }
-    }
-    if let Some(payload) = pending.trim_end_matches('\r').strip_prefix("data:") {
-        on_data(payload.trim());
-    }
-    Ok(())
+    })
+    .await
 }
 
 async fn fetch_cas_text(
@@ -2025,16 +2002,10 @@ async fn fetch_cas_text(
     digest: &str,
     auth_headers: &[(&'static str, String)],
 ) -> Option<String> {
-    let mut builder = client.http().get(client.url(&format!("/v1/cas/{digest}")));
-    for (k, v) in auth_headers {
-        builder = builder.header(*k, v);
-    }
-    let resp = builder.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    String::from_utf8(bytes.to_vec()).ok()
+    let bytes = get_raw_bytes_with_headers(client, &format!("/v1/cas/{digest}"), auth_headers)
+        .await
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn format_attach_delta(delta: &SemanticDelta, full_text: Option<&str>) -> String {
@@ -2324,23 +2295,41 @@ async fn run_attach(
         let _ = std::io::stdout().flush();
     }
 
-    if !read_only {
+    let stdin_task = if read_only {
+        None
+    } else {
+        // Read stdin on a detached OS thread rather than tokio::io::stdin() so
+        // Tokio runtime shutdown does not block waiting on open piped stdin after
+        // the SSE stream reaches EOF.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut input = String::new();
+            loop {
+                input.clear();
+                match reader.read_line(&mut input) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let prompt = input.trim().to_string();
+                        if prompt.is_empty() {
+                            continue;
+                        }
+                        if tx.blocking_send(prompt).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let client_owned = client.clone();
         let id_owned = id.to_string();
         let by_owned = by.to_string();
         let headers_owned = auth_headers.to_vec();
-        tokio::spawn(async move {
-            let mut stdin = BufReader::new(tokio::io::stdin());
-            let mut input = String::new();
-            while let Ok(n) = stdin.read_line(&mut input).await {
-                if n == 0 {
-                    break;
-                }
-                let prompt = input.trim().to_string();
-                input.clear();
-                if prompt.is_empty() {
-                    continue;
-                }
+        Some(tokio::spawn(async move {
+            while let Some(prompt) = rx.recv().await {
                 let req_id = format!("cli-{}", now_ms());
                 let _ = send_json_request_with_headers(
                     &client_owned,
@@ -2355,27 +2344,40 @@ async fn run_attach(
                 )
                 .await;
             }
-        });
-    }
+        }))
+    };
 
-    let mut pending = String::new();
+    let mut reader = SseLineReader::new();
     let mut current_event = "semantic_delta".to_string();
     let mut render = AttachStreamRenderState::new(use_color());
 
-    while let Some(chunk) = resp.chunk().await? {
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = pending.find('\n') {
-            let line = pending[..pos].trim_end_matches('\r').to_string();
-            pending.drain(..=pos);
-            if line.is_empty() {
-                current_event = "semantic_delta".to_string();
-                continue;
+    let stream_res: Result<(), CliError> = async {
+        while let Some(chunk) = resp.chunk().await? {
+            for line in reader.push_chunk(&chunk) {
+                if line.is_empty() {
+                    current_event = "semantic_delta".to_string();
+                    continue;
+                }
+                if let Some(ev) = line.strip_prefix("event:") {
+                    current_event = ev.trim().to_string();
+                    continue;
+                }
+                if let Some(payload) = line.strip_prefix("data:") {
+                    handle_attach_sse_event(
+                        client,
+                        &current_event,
+                        payload.trim(),
+                        summary_only,
+                        as_json,
+                        auth_headers,
+                        &mut render,
+                    )
+                    .await;
+                }
             }
-            if let Some(ev) = line.strip_prefix("event:") {
-                current_event = ev.trim().to_string();
-                continue;
-            }
-            if let Some(payload) = line.strip_prefix("data:") {
+        }
+        if let Some(tail) = reader.finish() {
+            if let Some(payload) = tail.strip_prefix("data:") {
                 handle_attach_sse_event(
                     client,
                     &current_event,
@@ -2388,20 +2390,14 @@ async fn run_attach(
                 .await;
             }
         }
+        Ok(())
     }
-    if let Some(payload) = pending.trim_end_matches('\r').strip_prefix("data:") {
-        handle_attach_sse_event(
-            client,
-            &current_event,
-            payload.trim(),
-            summary_only,
-            as_json,
-            auth_headers,
-            &mut render,
-        )
-        .await;
+    .await;
+
+    if let Some(handle) = stdin_task {
+        handle.abort();
     }
-    Ok(())
+    stream_res
 }
 
 enum PtyStdinEvent {
@@ -2964,26 +2960,55 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
-    // Handle local-first commands before opening an authenticated control-plane client.
-    if let Commands::Auth { action } = &cli.command {
-        return run_auth_command(&cli, action).await;
-    }
-    if let Commands::OmpHold {
-        socket,
-        pid_file,
-        cols,
-        rows,
-        command,
-    } = &cli.command
-    {
-        let code = omp_pty::run_hold(socket, pid_file.as_deref(), *cols, *rows, command)
-            .await
-            .map_err(CliError::Io)?;
-        std::process::exit(code);
-    }
-    if let Commands::OmpAttach { socket } = &cli.command {
-        let code = omp_pty::run_attach(socket).await.map_err(CliError::Io)?;
-        std::process::exit(code);
+    // Handle local-first commands and flag validation before opening an authenticated control-plane client.
+    match &cli.command {
+        Commands::Auth { action } => return run_auth_command(&cli, action).await,
+        Commands::WatchUrl {
+            session_id,
+            ttl,
+            guest_id,
+            relay,
+            invite_secret,
+            invite_secret_file,
+            json: as_json,
+        } => {
+            return run_watch_url(
+                session_id.as_deref(),
+                *ttl,
+                guest_id.as_deref(),
+                relay,
+                invite_secret.as_deref(),
+                invite_secret_file.as_deref(),
+                *as_json,
+            )
+            .await;
+        }
+        Commands::OmpHold {
+            socket,
+            pid_file,
+            cols,
+            rows,
+            command,
+        } => {
+            let code = omp_pty::run_hold(socket, pid_file.as_deref(), *cols, *rows, command)
+                .await
+                .map_err(CliError::Io)?;
+            std::process::exit(code);
+        }
+        Commands::OmpAttach { socket } => {
+            let code = omp_pty::run_attach(socket).await.map_err(CliError::Io)?;
+            std::process::exit(code);
+        }
+        Commands::Attach {
+            pty: true,
+            json: true,
+            ..
+        } => {
+            return Err(CliError::Http(
+                "--json is not supported with --pty attach mode".into(),
+            ));
+        }
+        _ => {}
     }
 
     let client = client_from_cli(&cli).await?;
@@ -3382,37 +3407,21 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Llm { action } => {
             llm_cli::run_llm_command(&client, action, &auth_headers).await?;
         }
-        Commands::LlmRoutes { json: as_json } => {
-            let val = send_json_request_with_headers(
+        Commands::LlmRoutes { json } => {
+            llm_cli::run_llm_command(
                 &client,
-                Method::GET,
-                "/v1/llm/routes",
-                None,
+                llm_cli::LlmCommands::Routes { json },
                 &auth_headers,
             )
             .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                let routes = parse_public_routes_value(&val)?;
-                print!("{}", format_llm_routes_styled(&routes, use_color()));
-            }
         }
-        Commands::LlmBudgets { json: as_json } => {
-            let val = send_json_request_with_headers(
+        Commands::LlmBudgets { json } => {
+            llm_cli::run_llm_command(
                 &client,
-                Method::GET,
-                "/v1/llm/budgets",
-                None,
+                llm_cli::LlmCommands::Budgets { json },
                 &auth_headers,
             )
             .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                let report = parse_budget_report_value(&val)?;
-                print!("{}", format_llm_budgets_styled(&report, use_color()));
-            }
         }
         Commands::Attach {
             id,
@@ -3427,11 +3436,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             json: as_json,
         } => {
             if pty {
-                if as_json {
-                    return Err(CliError::Http(
-                        "--json is not supported with --pty attach mode".into(),
-                    ));
-                }
                 run_attach_pty(&client, &id, read_only, cmd, rows, cols, &auth_headers).await?;
             } else {
                 run_attach(
@@ -3447,27 +3451,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .await?;
             }
         }
-        Commands::WatchUrl {
-            session_id,
-            ttl,
-            guest_id,
-            relay,
-            invite_secret,
-            invite_secret_file,
-            json: as_json,
-        } => {
-            run_watch_url(
-                session_id.as_deref(),
-                ttl,
-                guest_id.as_deref(),
-                &relay,
-                invite_secret.as_deref(),
-                invite_secret_file.as_deref(),
-                as_json,
-            )
-            .await?;
-        }
-        Commands::Auth { .. } | Commands::OmpHold { .. } | Commands::OmpAttach { .. } => {
+        Commands::Auth { .. }
+        | Commands::WatchUrl { .. }
+        | Commands::OmpHold { .. }
+        | Commands::OmpAttach { .. } => {
             unreachable!("handled before client setup")
         }
         Commands::Devices { action } => match action {
@@ -4788,7 +4775,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let _ = std::io::stdout().flush();
 
             // Periodically refresh routes and exit cleanly on SIGINT/SIGTERM or stdin EOF.
-            let mut refresh_tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            let refresh_period = std::time::Duration::from_secs(60);
+            let mut refresh_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + refresh_period,
+                refresh_period,
+            );
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             let mut stdin = tokio::io::stdin();
@@ -4816,8 +4807,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         }
         Commands::Mcp { id } => {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
             let mut reader = BufReader::new(tokio::io::stdin());
             let mut stdout = tokio::io::stdout();
             let mut line = String::new();
@@ -5802,6 +5791,189 @@ default_tools = "local"
         assert_eq!(
             parse_attach_default_tools_toml("[other]\ndefault_tools = \"local\"\n"),
             None
+        );
+    }
+
+    #[test]
+    fn cli_version_cas_driver_and_attach_flags_parse() {
+        let ver_err = Cli::try_parse_from(["vakhta", "--version"]).expect_err("--version");
+        assert_eq!(ver_err.kind(), clap::error::ErrorKind::DisplayVersion);
+
+        let cli = Cli::try_parse_from(["vakhta", "cas", "put", "/tmp/blob.bin", "--json"])
+            .expect("cas put");
+        assert!(matches!(
+            cli.command,
+            Commands::Cas {
+                action: CasCommands::Put { ref file, json: true }
+            } if file == Path::new("/tmp/blob.bin")
+        ));
+
+        for flag in ["-o", "--out", "--output"] {
+            let cli =
+                Cli::try_parse_from(["vakhta", "cas", "get", "deadbeef", flag, "/tmp/out.bin"])
+                    .expect("cas get");
+            assert!(matches!(
+                cli.command,
+                Commands::Cas {
+                    action: CasCommands::Get { ref digest, out: Some(ref p) }
+                } if digest == "deadbeef" && p == Path::new("/tmp/out.bin")
+            ));
+        }
+
+        let cli = Cli::try_parse_from(["vakhta", "driver", "acquire", "sess-1", "--json"])
+            .expect("driver acquire");
+        assert!(matches!(
+            cli.command,
+            Commands::Driver {
+                action: DriverCommands::Acquire { ref id, json: true, .. }
+            } if id == "sess-1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "driver",
+            "heartbeat",
+            "sess-1",
+            "--driver-id",
+            "drv-1",
+            "--epoch",
+            "3",
+            "--json",
+        ])
+        .expect("driver heartbeat");
+        assert!(matches!(
+            cli.command,
+            Commands::Driver {
+                action: DriverCommands::Heartbeat { ref id, epoch: 3, json: true, .. }
+            } if id == "sess-1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "driver",
+            "checkpoint",
+            "sess-1",
+            "--driver-id",
+            "drv-1",
+            "--epoch",
+            "3",
+            "--json",
+        ])
+        .expect("driver checkpoint");
+        assert!(matches!(
+            cli.command,
+            Commands::Driver {
+                action: DriverCommands::Checkpoint { ref id, epoch: 3, json: true, .. }
+            } if id == "sess-1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vakhta",
+            "driver",
+            "release",
+            "sess-1",
+            "--driver-id",
+            "drv-1",
+            "--epoch",
+            "3",
+            "--json",
+        ])
+        .expect("driver release");
+        assert!(matches!(
+            cli.command,
+            Commands::Driver {
+                action: DriverCommands::Release { ref id, epoch: 3, json: true, .. }
+            } if id == "sess-1"
+        ));
+
+        let cli = Cli::try_parse_from(["vakhta", "attach", "sess-1", "--summary-only"])
+            .expect("attach summary-only");
+        assert!(matches!(
+            cli.command,
+            Commands::Attach {
+                ref id,
+                summary_only: true,
+                ..
+            } if id == "sess-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn attach_pty_and_json_combination_is_rejected() {
+        let cli = Cli::try_parse_from(["vakhta", "attach", "sess-1", "--pty", "--json"])
+            .expect("parse attach --pty --json");
+        let err = run(cli).await.expect_err("expected --pty --json rejection");
+        assert!(
+            err.to_string()
+                .contains("--json is not supported with --pty attach mode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fallback_local_vm_pki_prefers_human_over_operator_and_requires_ca() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let pki_dir = home
+            .path()
+            .join(".local")
+            .join("share")
+            .join("vakhta-vm")
+            .join("client-pki");
+        fs::create_dir_all(&pki_dir).unwrap();
+
+        // Missing ca.pem -> None even when certs exist.
+        fs::write(pki_dir.join("operator.pem"), "op-cert").unwrap();
+        fs::write(pki_dir.join("operator.key"), "op-key").unwrap();
+        assert!(fallback_local_vm_pki_paths_for(home.path(), "alice").is_none());
+
+        // With ca.pem and operator.{pem,key} only -> falls back to operator.
+        fs::write(pki_dir.join("ca.pem"), "ca-cert").unwrap();
+        let (server, ca, cert, key) =
+            fallback_local_vm_pki_paths_for(home.path(), "alice").expect("operator fallback");
+        assert_eq!(server, "https://127.0.0.1:8443");
+        assert_eq!(ca, pki_dir.join("ca.pem"));
+        assert_eq!(cert, pki_dir.join("operator.pem"));
+        assert_eq!(key, pki_dir.join("operator.key"));
+
+        // With human-alice.{pem,key} present -> takes precedence over operator.
+        fs::write(pki_dir.join("human-alice.pem"), "alice-cert").unwrap();
+        fs::write(pki_dir.join("human-alice.key"), "alice-key").unwrap();
+        let (_, _, cert, key) =
+            fallback_local_vm_pki_paths_for(home.path(), "alice").expect("human precedence");
+        assert_eq!(cert, pki_dir.join("human-alice.pem"));
+        assert_eq!(key, pki_dir.join("human-alice.key"));
+    }
+
+    #[test]
+    fn generate_ephemeral_csr_emits_p384_pem_with_spiffe_uri_san() {
+        use base64::Engine as _;
+
+        let spiffe_uri = "spiffe://vakhta.internal/human/alice";
+        let identity = SpiffeIdentity::parse(spiffe_uri).expect("parse spiffe");
+        let pem = generate_ephemeral_csr(&identity).expect("generate csr");
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+        assert!(
+            pem.trim_end()
+                .ends_with("-----END CERTIFICATE REQUEST-----")
+        );
+
+        let b64: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64 CSR DER");
+        // OID 1.3.132.0.34 (secp384r1 / P-384) DER encoding: 06 05 2b 81 04 00 22
+        let p384_oid = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+        assert!(
+            der.windows(p384_oid.len()).any(|w| w == p384_oid),
+            "expected secp384r1 (P-384) OID in CSR DER"
+        );
+        assert!(
+            der.windows(spiffe_uri.len())
+                .any(|w| w == spiffe_uri.as_bytes()),
+            "expected SPIFFE URI SAN in CSR DER"
         );
     }
 }

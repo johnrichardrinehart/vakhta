@@ -6,10 +6,12 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384};
+use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P384_SHA384, SanType};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vakhta_client::{CliError, ClientConnectionConfig, VakhtaClient, error_chain};
+use vakhta_client::{
+    CliError, ClientConnectionConfig, VakhtaClient, send_json_request_with_headers,
+};
 
 /// Default lifetime (15 minutes) for short-lived OpenBao mTLS certificates minted via TPM 2.0.
 pub const DEFAULT_TPM_CERT_TTL_SECS: u64 = 900;
@@ -25,8 +27,6 @@ pub const SYSTEM_CONFIG_DIR: &str = "/etc/xdg/vakhta";
 pub struct VakhtaCliConfig {
     pub server: Option<String>,
     pub tls_ca: Option<PathBuf>,
-    pub relay_url: Option<String>,
-    pub relay_invite_secret_file: Option<PathBuf>,
     pub tpm2: Option<Tpm2AuthConfig>,
 }
 
@@ -204,24 +204,26 @@ pub fn default_config_path() -> PathBuf {
     user_config_path()
 }
 
+fn resolve_runtime_cache_dir(uid: u32, xdg_runtime_dir: Option<&str>, temp_dir: &Path) -> PathBuf {
+    if let Some(trimmed) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        // Avoid writing into another user's XDG_RUNTIME_DIR under `sudo -E`.
+        if let Ok(meta) = fs::metadata(trimmed) {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.uid() == uid {
+                return PathBuf::from(trimmed).join("vakhta");
+            }
+        }
+    }
+    temp_dir.join(format!("vakhta-runtime-{uid}"))
+}
+
 /// Directory for RAM-backed ephemeral session certificates (`$XDG_RUNTIME_DIR/vakhta`).
 #[must_use]
 pub fn runtime_cache_dir() -> PathBuf {
     // SAFETY: `getuid` has no preconditions or side effects.
     let uid = unsafe { libc::getuid() };
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        let trimmed = rt.trim();
-        if !trimmed.is_empty() {
-            // Avoid writing into another user's XDG_RUNTIME_DIR under `sudo -E`.
-            if let Ok(meta) = fs::metadata(trimmed) {
-                use std::os::unix::fs::MetadataExt as _;
-                if meta.uid() == uid {
-                    return PathBuf::from(trimmed).join("vakhta");
-                }
-            }
-        }
-    }
-    std::env::temp_dir().join(format!("vakhta-runtime-{uid}"))
+    let xdg_rt = std::env::var("XDG_RUNTIME_DIR").ok();
+    resolve_runtime_cache_dir(uid, xdg_rt.as_deref(), &std::env::temp_dir())
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -374,11 +376,6 @@ pub fn parse_cli_config_toml(contents: &str) -> VakhtaCliConfig {
         server: top.get("server").filter(|s| !s.is_empty()).cloned(),
         tls_ca: top
             .get("tls_ca")
-            .filter(|s| !s.is_empty())
-            .map(|s| expand_tilde(s)),
-        relay_url: top.get("relay_url").filter(|s| !s.is_empty()).cloned(),
-        relay_invite_secret_file: top
-            .get("relay_invite_secret_file")
             .filter(|s| !s.is_empty())
             .map(|s| expand_tilde(s)),
         tpm2,
@@ -1104,10 +1101,37 @@ fn write_mode_600(path: &Path, content: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Inspect any currently cached RAM mTLS certificate without triggering a TPM signature.
-#[must_use]
-pub fn read_cached_tpm_status(server: &str, device_id: &str) -> Option<(TpmSessionCert, u64)> {
-    let dir = runtime_cache_dir();
+/// Generate an ephemeral ECDSA P-384 key pair and PEM-encoded PKCS#10 CSR,
+/// optionally embedding a SPIFFE URI Subject Alternative Name.
+pub fn generate_p384_csr_and_key(
+    common_name: &str,
+    spiffe_uri: Option<&str>,
+) -> Result<(String, String), CliError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral P-384 key: {err}")))?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name.to_string());
+    if let Some(uri_str) = spiffe_uri {
+        let uri = uri_str
+            .try_into()
+            .map_err(|err| CliError::InvalidArg(format!("invalid SPIFFE SAN: {err}")))?;
+        params.subject_alt_names = vec![SanType::URI(uri)];
+    }
+    let csr_pem = params
+        .serialize_request(&key_pair)
+        .map_err(|err| CliError::InvalidArg(format!("serialize P-384 CSR: {err}")))?
+        .pem()
+        .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))?;
+    Ok((csr_pem, key_pair.serialize_pem()))
+}
+
+fn read_cached_tpm_status_in(
+    dir: &Path,
+    server: &str,
+    device_id: &str,
+) -> Option<(TpmSessionCert, u64)> {
     let meta_path = dir.join("tpm-meta.json");
     let cert_path = dir.join("tpm-cert.pem");
     let key_path = dir.join("tpm-key.pem");
@@ -1134,6 +1158,12 @@ pub fn read_cached_tpm_status(server: &str, device_id: &str) -> Option<(TpmSessi
     ))
 }
 
+/// Inspect any currently cached RAM mTLS certificate without triggering a TPM signature.
+#[must_use]
+pub fn read_cached_tpm_status(server: &str, device_id: &str) -> Option<(TpmSessionCert, u64)> {
+    read_cached_tpm_status_in(&runtime_cache_dir(), server, device_id)
+}
+
 /// Obtain a short-lived P-384 mTLS client certificate for `server` by proving hardware possession
 /// via TPM 2.0 challenge-response (or reusing a fresh RAM-cached certificate within `cache_ttl_secs`).
 pub async fn authenticate_with_tpm2(
@@ -1158,27 +1188,21 @@ pub async fn authenticate_with_tpm2(
         tls_key: None,
     })?;
 
-    let challenge_resp = unauth_client
-        .http()
-        .post(unauth_client.url("/v1/auth/device/challenge"))
-        .json(&json!({ "device_id": tpm.device_id }))
-        .send()
-        .await
-        .map_err(|err| {
-            CliError::Http(format!(
-                "device challenge request failed: {}",
-                error_chain(&err)
-            ))
-        })?;
-    let challenge_status = challenge_resp.status();
-    let challenge_body = challenge_resp.text().await?;
-    if !challenge_status.is_success() {
-        return Err(CliError::Http(format!(
-            "TPM challenge failed (HTTP {}): {challenge_body}",
-            challenge_status.as_u16()
-        )));
-    }
-    let challenge: Value = serde_json::from_str(&challenge_body)?;
+    let challenge = send_json_request_with_headers(
+        &unauth_client,
+        reqwest::Method::POST,
+        "/v1/auth/device/challenge",
+        Some(json!({ "device_id": tpm.device_id })),
+        &[],
+    )
+    .await
+    .map_err(|err| match err {
+        CliError::Http(msg) => CliError::Http(format!("device challenge request failed: {msg}")),
+        CliError::Server { status, body } => {
+            CliError::Http(format!("TPM challenge failed (HTTP {status}): {body}"))
+        }
+        other => other,
+    })?;
     let challenge_id = challenge["challenge_id"]
         .as_str()
         .ok_or_else(|| CliError::Http("challenge response missing challenge_id".into()))?;
@@ -1195,48 +1219,30 @@ pub async fn authenticate_with_tpm2(
     )?;
     let sig_b64 = base64::engine::general_purpose::STANDARD.encode(&sig_der);
 
-    let eph_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-        .map_err(|err| CliError::InvalidArg(format!("generate ephemeral P-384 key: {err}")))?;
-    let mut params = CertificateParams::default();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, tpm.device_id.clone());
-    let csr = params
-        .serialize_request(&eph_key)
-        .map_err(|err| CliError::InvalidArg(format!("serialize P-384 CSR: {err}")))?;
-    let csr_pem = csr
-        .pem()
-        .map_err(|err| CliError::InvalidArg(format!("encode CSR PEM: {err}")))?;
-    let key_pem = eph_key.serialize_pem();
+    let (csr_pem, key_pem) = generate_p384_csr_and_key(&tpm.device_id, None)?;
 
-    let exchange_resp = unauth_client
-        .http()
-        .post(unauth_client.url("/v1/auth/device/exchange"))
-        .json(&json!({
+    let exchanged = send_json_request_with_headers(
+        &unauth_client,
+        reqwest::Method::POST,
+        "/v1/auth/device/exchange",
+        Some(json!({
             "challenge_id": challenge_id,
             "device_id": tpm.device_id,
             "signature_b64": sig_b64,
             "grant_mode": "mtls_cert",
             "csr_pem": csr_pem,
             "requested_ttl_secs": tpm.cert_ttl_secs,
-        }))
-        .send()
-        .await
-        .map_err(|err| {
-            CliError::Http(format!(
-                "device exchange request failed: {}",
-                error_chain(&err)
-            ))
-        })?;
-    let ex_status = exchange_resp.status();
-    let ex_body = exchange_resp.text().await?;
-    if !ex_status.is_success() {
-        return Err(CliError::Http(format!(
-            "TPM challenge exchange failed (HTTP {}): {ex_body}",
-            ex_status.as_u16()
-        )));
-    }
-    let exchanged: Value = serde_json::from_str(&ex_body)?;
+        })),
+        &[],
+    )
+    .await
+    .map_err(|err| match err {
+        CliError::Http(msg) => CliError::Http(format!("device exchange request failed: {msg}")),
+        CliError::Server { status, body } => CliError::Http(format!(
+            "TPM challenge exchange failed (HTTP {status}): {body}"
+        )),
+        other => other,
+    })?;
     let cert_pem = exchanged["certificate_pem"]
         .as_str()
         .ok_or_else(|| CliError::Http("exchange response missing certificate_pem".into()))?;
@@ -1375,5 +1381,107 @@ mod tests {
         assert_eq!(der[3], 33);
         assert_eq!(der[4], 0x00);
         assert_eq!(der[5], 0x80);
+    }
+
+    #[test]
+    fn raw_ecdsa_rs_to_der_handles_p384_zeros_and_invalid_lengths() {
+        // 96-byte P-384 with high bit set on r and leading zero on s.
+        let mut p384 = [0u8; 96];
+        p384[0] = 0xff;
+        p384[47] = 0x11;
+        p384[48] = 0x00;
+        p384[49] = 0x05;
+        let der = raw_ecdsa_rs_to_der(&p384).expect("p384 der");
+        assert_eq!(der[0], 0x30);
+        // r is 49 bytes (0x00 + 48 bytes) => 51 bytes TLV; s is 47 bytes => 49 bytes TLV; seq_len = 100.
+        assert_eq!(der[1], 100);
+        assert_eq!(der[2], 0x02);
+        assert_eq!(der[3], 49);
+        assert_eq!(der[4], 0x00);
+        assert_eq!(der[5], 0xff);
+        assert_eq!(der[2 + 51], 0x02);
+        assert_eq!(der[2 + 51 + 1], 47);
+        assert_eq!(der[2 + 51 + 2], 0x05);
+
+        // All-zero coordinates encode as two single-byte zero INTEGERs.
+        let zeros = [0u8; 64];
+        let zero_der = raw_ecdsa_rs_to_der(&zeros).expect("zeros der");
+        assert_eq!(
+            zero_der,
+            vec![0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00]
+        );
+
+        for bad_len in [0usize, 63, 65] {
+            let bad = vec![0x42u8; bad_len];
+            assert!(
+                matches!(raw_ecdsa_rs_to_der(&bad), Err(CliError::InvalidArg(_))),
+                "expected InvalidArg for length {bad_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_cache_dir_checks_uid_ownership_and_falls_back_on_mismatch() {
+        let owned_dir = tempfile::tempdir().expect("tempdir");
+        let fallback_tmp = tempfile::tempdir().expect("fallback");
+        let my_uid = unsafe { libc::getuid() };
+        let owned_str = owned_dir.path().to_str().expect("utf8 path");
+
+        assert_eq!(
+            resolve_runtime_cache_dir(my_uid, Some(owned_str), fallback_tmp.path()),
+            owned_dir.path().join("vakhta")
+        );
+
+        let other_uid = my_uid.wrapping_add(1);
+        assert_eq!(
+            resolve_runtime_cache_dir(other_uid, Some(owned_str), fallback_tmp.path()),
+            fallback_tmp
+                .path()
+                .join(format!("vakhta-runtime-{other_uid}"))
+        );
+
+        assert_eq!(
+            resolve_runtime_cache_dir(my_uid, None, fallback_tmp.path()),
+            fallback_tmp.path().join(format!("vakhta-runtime-{my_uid}"))
+        );
+    }
+
+    #[test]
+    fn read_cached_tpm_status_validates_server_device_and_pem_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = CachedTpmMeta {
+            server: "https://10.78.0.1:8443".to_string(),
+            device_id: "dev-tpm2-123".to_string(),
+            spiffe_id: "spiffe://vakhta.internal/human/alice".to_string(),
+            not_after_unix: now_unix_secs() + 600,
+            cache_until_unix: now_unix_secs() + 300,
+        };
+        fs::write(
+            dir.path().join("tpm-meta.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Missing PEM files -> None.
+        assert!(read_cached_tpm_status_in(dir.path(), &meta.server, &meta.device_id).is_none());
+
+        fs::write(dir.path().join("tpm-cert.pem"), "CERT").unwrap();
+        assert!(read_cached_tpm_status_in(dir.path(), &meta.server, &meta.device_id).is_none());
+
+        fs::write(dir.path().join("tpm-key.pem"), "KEY").unwrap();
+
+        // Exact match -> Some.
+        let (cert, remaining) =
+            read_cached_tpm_status_in(dir.path(), &meta.server, &meta.device_id).expect("cached");
+        assert_eq!(cert.device_id, meta.device_id);
+        assert_eq!(cert.spiffe_id, meta.spiffe_id);
+        assert!(remaining > 0);
+
+        // Server mismatch -> None.
+        assert!(
+            read_cached_tpm_status_in(dir.path(), "https://other:8443", &meta.device_id).is_none()
+        );
+        // Device mismatch -> None.
+        assert!(read_cached_tpm_status_in(dir.path(), &meta.server, "dev-tpm2-other").is_none());
     }
 }

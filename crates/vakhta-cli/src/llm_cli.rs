@@ -1066,4 +1066,59 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn parse_openbao_ref_accepts_valid_and_rejects_malformed() {
+        let parsed = parse_openbao_ref("secret/vakhta/anthropic#api_key").expect("valid ref");
+        assert_eq!(
+            parsed,
+            json!({
+                "mount": "secret",
+                "path": "vakhta/anthropic",
+                "field": "api_key",
+            })
+        );
+
+        for invalid in [
+            "secret/vakhta/anthropic",
+            "secret#field",
+            "/path#field",
+            "mount/#field",
+            "mount/path#",
+            "",
+        ] {
+            assert!(
+                matches!(parse_openbao_ref(invalid), Err(CliError::InvalidArg(_))),
+                "expected InvalidArg for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_localhost_callback_port_handles_loopback_and_non_loopback() {
+        assert_eq!(
+            extract_localhost_callback_port("http://localhost:53692/callback"),
+            Some(53692)
+        );
+        assert_eq!(
+            extract_localhost_callback_port("http://127.0.0.1:8080/oauth/cb"),
+            Some(8080)
+        );
+        assert_eq!(
+            extract_localhost_callback_port("http://localhost:12345"),
+            Some(12345)
+        );
+        assert_eq!(
+            extract_localhost_callback_port("https://localhost:53692/callback"),
+            None
+        );
+        assert_eq!(
+            extract_localhost_callback_port("http://example.com:8080/callback"),
+            None
+        );
+        assert_eq!(
+            extract_localhost_callback_port("http://localhost:notaport/callback"),
+            None
+        );
+    }
 }

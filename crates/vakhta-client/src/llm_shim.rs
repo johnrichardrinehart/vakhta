@@ -539,7 +539,9 @@ async fn proxy_llm_request(
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    let _ = tx
+                        .send(Err(std::io::Error::other(crate::error_chain(&err))))
+                        .await;
                     break;
                 }
             }

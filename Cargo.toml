@@ -71,3 +71,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 x509-parser = "0.16"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
