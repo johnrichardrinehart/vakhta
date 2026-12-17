@@ -536,6 +536,196 @@ describe("vt100.js", () => {
     assert.equal(vt.flushImmediate(12), true);
     assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "ABCD");
   });
+
+  it("predicts printable keys and backspaces after epoch confirmation and reconciles ANSI output", () => {
+    const { container, vt } = createTerminalEnv(60, 8);
+    vt.write("$ ");
+    vt.renderNow();
+    assert.equal(vt.cx, 2);
+
+    // Epoch 1 starts tentative: first key is tracked but not shown until guest confirms
+    assert.equal(vt.predictInput("a"), false);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$");
+    assert.equal(vt.grid[0][2].ch, " ");
+
+    // Guest echoes 'a' with explicit fg color -> confirms epoch 1!
+    vt.write("\x1b[?25l\x1b[38;5;254ma\x1b[39m\x1b[?25h");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ a");
+
+    // Subsequent overlapping keys "bc" render immediately before guest responds
+    assert.equal(vt.predictInput("b"), true);
+    assert.equal(vt.predictInput("c"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abc");
+    // Ground truth remains unmutated until guest confirms
+    assert.equal(vt.grid[0][3].ch, " ");
+
+    // Guest confirms 'b' (with fg color 254) while 'c' is still in flight;
+    // 'c' inherits authoritative fg color from 'b' (rosh style propagation).
+    vt.write(
+      "\x1b[?25l\x1b[?7l\r$ \x1b[38;5;254mab\x1b[39m\x1b[0m\x1b[K\x1b[?7h\x1b[5G\x1b[?25h",
+    );
+    vt.flushImmediate(0);
+    assert.ok(vt.pendingPredictionCount > 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abc");
+    assert.equal(vt._predCells[4].style.fg, "rgb(228,228,228)");
+
+    // Guest confirms 'c'
+    vt.write(
+      "\x1b[?25l\x1b[?7l\r$ \x1b[38;5;254mabc\x1b[39m\x1b[0m\x1b[K\x1b[?7h\x1b[6G\x1b[?25h",
+    );
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abc");
+
+    // Predict Backspace (DEL 0x7f), then re-type 'd' before confirm
+    assert.equal(vt.predictInput("\x7f"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ ab");
+    assert.equal(vt.predictInput("d"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abd");
+
+    // Guest confirms intermediate Backspace (in origChars) without dropping 'd', then confirms 'd'
+    vt.write(
+      "\x1b[?25l\x1b[?7l\r$ \x1b[38;5;254mab\x1b[39m\x1b[0m\x1b[K\x1b[?7h\x1b[5G\x1b[?25h",
+    );
+    vt.flushImmediate(0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abd");
+
+    vt.write(
+      "\x1b[?25l\x1b[?7l\r$ \x1b[38;5;254mabd\x1b[39m\x1b[0m\x1b[K\x1b[?7h\x1b[6G\x1b[?25h",
+    );
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abd");
+
+    // Coalesced type + BS (0x08) + DEL (0x7f) + retype ("xy" -> "\x08\x7f" -> "z")
+    assert.equal(vt.predictInput("x"), true);
+    assert.equal(vt.predictInput("y"), true);
+    assert.equal(vt.predictInput("\x08"), true);
+    assert.equal(vt.predictInput("\x7f"), true);
+    assert.equal(vt.predictInput("z"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abdz");
+    // Guest emits coalesced "abd" then "abdz"
+    vt.write("\x1b[?25l\r$ \x1b[38;5;254mabd\x1b[39m\x1b[K\x1b[6G\x1b[?25h");
+    vt.flushImmediate(0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abdz");
+    vt.write("\x1b[?25l\r$ \x1b[38;5;254mabdz\x1b[39m\x1b[K\x1b[7G\x1b[?25h");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ abdz");
+  });
+
+  it("predicts arrow movement and mid-line insert/delete shifting without corrupting borders", () => {
+    const { container, vt } = createTerminalEnv(50, 6);
+    vt.write("$ hel");
+    vt.renderNow();
+    // Confirm epoch 1 with 'o'
+    assert.equal(vt.predictInput("o"), false);
+    vt.write("o");
+    vt.flushImmediate(0);
+    assert.equal(vt.cx, 6);
+
+    // Move left twice, insert 'l' mid-word ("helo" -> "hello"), move right twice
+    assert.equal(vt.predictInput("\x1b[D"), true);
+    assert.equal(vt.predictInput("\x1bOD"), true);
+    assert.equal(vt.predictInput("l"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ hello");
+    assert.equal(vt.predictInput("\x1b[C"), true);
+    assert.equal(vt.predictInput("\x1bOC"), true);
+    assert.equal(vt._displayCursor().col, 7);
+
+    // Move left once and mid-line backspace 'l' ("hello" -> "helo")
+    assert.equal(vt.predictInput("\x1b[D"), true);
+    assert.equal(vt.predictInput("\x7f"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ helo");
+
+    // Reconcile when guest confirms final "$ helo" with cursor at col 5
+    vt.write("\x1b[?25l\r$ helo\x1b[K\x1b[6G\x1b[?25h");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ helo");
+
+    // Box border protection: never shift into right-side '│' border
+    vt.write("\r$ ab│\x1b[K\x1b[5G");
+    vt.flushImmediate(0);
+    assert.equal(vt.predictInput("c"), false);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ ab│");
+  });
+
+  it("keeps epochs tentative until confirmed, protects silent prompts, and underlines only slow stalls", async () => {
+    const { container, vt } = createTerminalEnv(50, 6);
+    let now = 1000;
+    vt._nowMs = () => now;
+    vt._predFlagThresholdMs = 250;
+    vt._predTimeoutMs = 40;
+
+    // Silent (e.g. password) prompt: tentative predictions never confirm or render
+    vt.write("Password: ");
+    vt.renderNow();
+    assert.equal(vt.predictInput("s"), false);
+    assert.equal(vt.predictInput("e"), false);
+    assert.equal(
+      activeRowDivs(container)[0].textContent.trimEnd(),
+      "Password:",
+    );
+
+    // Alt-screen: never speculate
+    vt.write("\x1b[?1049h$ ");
+    vt.renderNow();
+    assert.equal(vt.predictInput("x"), false);
+    vt.write("\x1b[?1049l");
+
+    // Confirm a new epoch on a generic prompt "> "
+    vt.reset();
+    vt.write("> ");
+    vt.renderNow();
+    assert.equal(vt.predictInput("a"), false);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), ">");
+    vt.write("a");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+
+    // Next key 'b' renders immediately with no underline under 250ms
+    now += 10;
+    assert.equal(vt.predictInput("b"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "> ab");
+    assert.equal(
+      activeRowDivs(container)[0].children.some(
+        (s) => s.style.textDecoration === "underline",
+      ),
+      false,
+    );
+
+    // Past 250ms stall threshold: unconfirmed 'b' gets subtle underline
+    now += 260;
+    vt._markRowDirty(0);
+    vt.renderNow();
+    assert.equal(
+      activeRowDivs(container)[0].children.some(
+        (s) => s.textContent === "b" && s.style.textDecoration === "underline",
+      ),
+      true,
+    );
+
+    // Contradiction: guest echoes 'Z' instead of 'b' -> immediate rollback & tentative epoch
+    vt.write("Z");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "> aZ");
+    // New epoch after contradiction is tentative again until confirmed
+    assert.equal(vt.predictInput("q"), false);
+    vt.write("q");
+    vt.flushImmediate(0);
+
+    // Timeout rollback when guest stops responding
+    vt._predTimeoutMs = 30;
+    assert.equal(vt.predictInput("w"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "> aZqw");
+    await sleep(50);
+    assert.equal(vt.pendingPredictionCount, 0);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "> aZq");
+  });
 });
 
 // ---- relay-net.js tests ----

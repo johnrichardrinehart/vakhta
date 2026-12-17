@@ -216,7 +216,7 @@ function startBackgroundOmpJitWarmup(kernel) {
       };
 
       if (bannerSeen && !jitWarmupCancel) {
-        const sample = "abcd";
+        const sample = "ab";
         for (const ch of sample) {
           if (jitWarmupCancel) break;
           await sendAndAwaitEcho(ch, 5000);

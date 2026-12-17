@@ -170,6 +170,18 @@
       this._prevCursorRow = -1;
       this._prevCursorCol = -1;
       this._prevCursorVisible = true;
+      this._viewportInitialized = false;
+      this._scrollbackHidden = false;
+      // Mosh/rosh-style cell-overlay prediction state (ground-truth grid is never mutated).
+      this._predEpoch = 1;
+      this._confirmedEpoch = 0;
+      this._predRow = -1;
+      this._predCells = null;
+      this._predCursor = null;
+      this._predFlagTimer = 0;
+      this._predExpireTimer = 0;
+      this._predFlagThresholdMs = 250;
+      this._predTimeoutMs = 700;
     }
 
     _doc() {
@@ -201,6 +213,7 @@
     }
 
     scrollToBottom() {
+      if (this.scrollback.length === 0) return;
       this._forceScrollToBottom = true;
       if (this.el && !this.inAltScreen) {
         this.el.scrollTop = this.el.scrollHeight;
@@ -208,6 +221,9 @@
     }
 
     reset() {
+      this.clearPredictions(false);
+      this._predEpoch = 1;
+      this._confirmedEpoch = 0;
       this.scrollback = [];
       this._pendingScrollback.length = 0;
       this._scrollbackReset = true;
@@ -235,6 +251,7 @@
       const nc = Math.max(20, Math.min(240, Math.floor(cols)));
       const nr = Math.max(6, Math.min(100, Math.floor(rows)));
       if (nc === this.cols && nr === this.rows) return;
+      this.clearPredictions(false);
       const resizeGrid = (oldGrid) => {
         const ng = this._newGrid(nc, nr);
         const copyRows = Math.min(oldGrid.length, nr);
@@ -360,7 +377,447 @@
           }
         }
       }
-      if (this.syncDepth === 0) this._scheduleRender();
+      if (this.syncDepth === 0) {
+        if (text.length > 0) this._cullPredictions();
+        this._scheduleRender();
+      }
+    }
+
+    get pendingPredictionCount() {
+      let count = this._predCursor ? 1 : 0;
+      if (this._predCells) {
+        for (let i = 0; i < this._predCells.length; i += 1) {
+          if (this._predCells[i].active) count += 1;
+        }
+      }
+      return count;
+    }
+
+    _becomeTentative() {
+      this._predEpoch += 1;
+    }
+
+    _ensurePredRow(rowIdx) {
+      if (
+        this._predRow === rowIdx &&
+        this._predCells &&
+        this._predCells.length === this.cols
+      ) {
+        return this._predCells;
+      }
+      if (this._predRow >= 0 && this._predRow !== rowIdx) {
+        this.clearPredictions(false);
+      }
+      this._predRow = rowIdx;
+      this._predCells = new Array(this.cols);
+      for (let i = 0; i < this.cols; i += 1) {
+        this._predCells[i] = {
+          active: false,
+          col: i,
+          ch: " ",
+          style: DEFAULT_STYLE,
+          epoch: 0,
+          origChars: [],
+          at: 0,
+        };
+      }
+      return this._predCells;
+    }
+
+    _pushOrigCell(dst, origCh) {
+      if (!dst.active) {
+        dst.origChars = [origCh];
+        return;
+      }
+      if (!dst.origChars.includes(origCh)) dst.origChars.push(origCh);
+      if (!dst.origChars.includes(dst.ch)) dst.origChars.push(dst.ch);
+    }
+
+    _resetOverlayCell(cell) {
+      cell.active = false;
+      cell.ch = " ";
+      cell.style = DEFAULT_STYLE;
+      cell.epoch = 0;
+      cell.origChars.length = 0;
+      cell.at = 0;
+    }
+
+    _clearPredictionTimers() {
+      if (this._predFlagTimer) {
+        clearTimeout(this._predFlagTimer);
+        this._predFlagTimer = 0;
+      }
+      if (this._predExpireTimer) {
+        clearTimeout(this._predExpireTimer);
+        this._predExpireTimer = 0;
+      }
+    }
+
+    _armPredictionTimers() {
+      this._clearPredictionTimers();
+      this._predFlagTimer = setTimeout(() => {
+        this._predFlagTimer = 0;
+        if (this.pendingPredictionCount > 0 && this._predRow >= 0) {
+          this._markRowDirty(this._predRow);
+          this._cancelScheduledRender();
+          this._dirty = false;
+          this.renderNow();
+        }
+      }, this._predFlagThresholdMs);
+      this._predExpireTimer = setTimeout(() => {
+        this._predExpireTimer = 0;
+        if (this.pendingPredictionCount > 0) {
+          this._becomeTentative();
+          this.clearPredictions(true);
+        }
+      }, this._predTimeoutMs);
+    }
+
+    clearPredictions(shouldRender = true) {
+      this._clearPredictionTimers();
+      const oldRow = this._predRow;
+      const hadAny = oldRow >= 0 || this._predCursor !== null;
+      this._predRow = -1;
+      this._predCells = null;
+      this._predCursor = null;
+      if (!hadAny) return;
+      if (oldRow >= 0) this._markRowDirty(oldRow);
+      if (shouldRender && this.syncDepth === 0) {
+        this._cancelScheduledRender();
+        this._dirty = false;
+        this.renderNow();
+      }
+    }
+
+    _displayCursor() {
+      if (this._predCursor && this._predCursor.epoch <= this._confirmedEpoch) {
+        return { row: this._predCursor.row, col: this._predCursor.col };
+      }
+      return { row: this.cy, col: this.cx };
+    }
+
+    _logicalCursor() {
+      if (this._predCursor) {
+        return { row: this._predCursor.row, col: this._predCursor.col };
+      }
+      return { row: this.cy, col: this.cx };
+    }
+
+    _editableRightBound(rowIdx, startCol) {
+      const row = this.grid[rowIdx];
+      if (!row) return startCol;
+      const maxCol = Math.max(startCol, this.cols - 2);
+      const borderRe = /[│┌┐└┘├┤╭╮╰╯]/;
+      for (let c = startCol; c <= maxCol; c += 1) {
+        const cell = row[c];
+        if (!cell) break;
+        if (borderRe.test(cell.ch)) return c - 1;
+        if (cell.style.dim && cell.ch !== " ") return c - 1;
+      }
+      return maxCol;
+    }
+
+    _effectiveCell(rowIdx, col) {
+      if (
+        this._predRow === rowIdx &&
+        this._predCells &&
+        this._predCells[col]?.active
+      ) {
+        const p = this._predCells[col];
+        return { ch: p.ch, style: p.style };
+      }
+      return this.grid[rowIdx]?.[col] || DEFAULT_BLANK_CELL;
+    }
+
+    _lastContentCol(rowIdx, fromCol, rightBound) {
+      for (let c = rightBound; c >= fromCol; c -= 1) {
+        const cell = this._effectiveCell(rowIdx, c);
+        if (cell.ch !== " " && !cell.style.dim) return c;
+      }
+      return fromCol - 1;
+    }
+
+    predictInput(data) {
+      if (typeof data !== "string" || data.length === 0) return false;
+      const isArrowLeft = data === "\x1b[D" || data === "\x1bOD";
+      const isArrowRight = data === "\x1b[C" || data === "\x1bOC";
+      const isBackspace = data === "\x7f" || data === "\x08";
+      const isPrintable =
+        data.length === 1 &&
+        data.charCodeAt(0) >= 0x20 &&
+        data.charCodeAt(0) <= 0x7e;
+
+      if (!isPrintable && !isBackspace && !isArrowLeft && !isArrowRight) {
+        this._becomeTentative();
+        this.clearPredictions(true);
+        return false;
+      }
+
+      if (this.inAltScreen || !this.cursorVisible || this.syncDepth > 0) {
+        this._becomeTentative();
+        return false;
+      }
+
+      const { row, col } = this._logicalCursor();
+      if (row < 0 || row >= this.rows) {
+        this._becomeTentative();
+        this.clearPredictions(true);
+        return false;
+      }
+
+      const epoch = this._predEpoch;
+      const now = this._nowMs();
+      const rightBound = this._editableRightBound(row, col);
+
+      if (isArrowLeft) {
+        if (col === 0) return false;
+        this._ensurePredRow(row);
+        this._predCursor = { row, col: col - 1, epoch, at: now };
+        this._markRowDirty(row);
+        this._armPredictionTimers();
+        if (epoch <= this._confirmedEpoch) {
+          this._cancelScheduledRender();
+          this._dirty = false;
+          this.renderNow();
+          return true;
+        }
+        return false;
+      }
+
+      if (isArrowRight) {
+        const lastContent = this._lastContentCol(row, col, rightBound);
+        const maxCursor = Math.min(rightBound, lastContent + 1);
+        if (col >= maxCursor) return false;
+        this._ensurePredRow(row);
+        this._predCursor = { row, col: col + 1, epoch, at: now };
+        this._markRowDirty(row);
+        this._armPredictionTimers();
+        if (epoch <= this._confirmedEpoch) {
+          this._cancelScheduledRender();
+          this._dirty = false;
+          this.renderNow();
+          return true;
+        }
+        return false;
+      }
+
+      if (isPrintable) {
+        if (col >= rightBound) {
+          this._becomeTentative();
+          return false;
+        }
+        const cells = this._ensurePredRow(row);
+        const lastContent = this._lastContentCol(row, col, rightBound);
+        if (lastContent >= rightBound) {
+          // Shifting right would collide with right margin or box border.
+          this._becomeTentative();
+          return false;
+        }
+
+        // Mid-line insert: shift cells [col..lastContent] right by 1 (rosh overlay.rs).
+        for (let i = lastContent + 1; i > col; i -= 1) {
+          const prev = this._effectiveCell(row, i - 1);
+          const dst = cells[i];
+          const origCh = this.grid[row][i]?.ch ?? " ";
+          this._pushOrigCell(dst, origCh);
+          dst.active = true;
+          dst.ch = prev.ch;
+          dst.style = prev.style;
+          dst.epoch = epoch;
+          dst.at = now;
+        }
+
+        const style =
+          col > 0 ? this._effectiveCell(row, col - 1).style : DEFAULT_STYLE;
+        const target = cells[col];
+        const origCh = this.grid[row][col]?.ch ?? " ";
+        this._pushOrigCell(target, origCh);
+        target.active = true;
+        target.ch = data;
+        target.style = style;
+        target.epoch = epoch;
+        target.at = now;
+
+        this._predCursor = { row, col: col + 1, epoch, at: now };
+        this._markRowDirty(row);
+        this._armPredictionTimers();
+        if (epoch <= this._confirmedEpoch) {
+          this._cancelScheduledRender();
+          this._dirty = false;
+          this.renderNow();
+          return true;
+        }
+        return false;
+      }
+
+      // Backspace (DEL 0x7f or BS 0x08): shift [col..lastContent] left by 1.
+      if (col === 0) return false;
+      const cells = this._ensurePredRow(row);
+      const targetCol = col - 1;
+      const lastContent = this._lastContentCol(row, targetCol, rightBound);
+      const shiftEnd = Math.max(targetCol, lastContent);
+      for (let i = targetCol; i <= shiftEnd; i += 1) {
+        const next =
+          i < shiftEnd ? this._effectiveCell(row, i + 1) : DEFAULT_BLANK_CELL;
+        const dst = cells[i];
+        const origCh = this.grid[row][i]?.ch ?? " ";
+        this._pushOrigCell(dst, origCh);
+        dst.active = true;
+        dst.ch = next.ch;
+        dst.style = next.style;
+        dst.epoch = epoch;
+        dst.at = now;
+      }
+
+      this._predCursor = { row, col: targetCol, epoch, at: now };
+      this._markRowDirty(row);
+      this._armPredictionTimers();
+      if (epoch <= this._confirmedEpoch) {
+        this._cancelScheduledRender();
+        this._dirty = false;
+        this.renderNow();
+        return true;
+      }
+      return false;
+    }
+
+    _killEpoch(epoch) {
+      if (this._predCells) {
+        for (let i = 0; i < this._predCells.length; i += 1) {
+          const c = this._predCells[i];
+          if (c.active && c.epoch >= epoch) {
+            this._resetOverlayCell(c);
+          }
+        }
+      }
+      if (this._predCursor && this._predCursor.epoch >= epoch) {
+        this._predCursor = null;
+      }
+      this._becomeTentative();
+      if (this._predRow >= 0) this._markRowDirty(this._predRow);
+    }
+
+    _cullPredictions() {
+      if (this.inAltScreen) {
+        this._becomeTentative();
+        this.clearPredictions(false);
+        return;
+      }
+      if (this._predRow < 0 && !this._predCursor) return;
+
+      // Wait for end-of-frame cursor restore when TUI brackets redraws with ?25l/?25h.
+      if (!this.cursorVisible) return;
+
+      if (this.cy !== this._predRow) {
+        this._becomeTentative();
+        this.clearPredictions(false);
+        return;
+      }
+
+      const row = this.grid[this._predRow];
+      if (!row || !this._predCells) {
+        this.clearPredictions(false);
+        return;
+      }
+
+      let activeCells = 0;
+      for (let i = 0; i < this._predCells.length; i += 1) {
+        const c = this._predCells[i];
+        if (!c.active) continue;
+        const actual = row[c.col];
+        if (!actual) {
+          this._resetOverlayCell(c);
+          continue;
+        }
+        if (actual.ch === c.ch) {
+          const isBlankOrOrig = c.ch === " " || c.origChars.includes(c.ch);
+          if (!isBlankOrOrig && c.epoch > this._confirmedEpoch) {
+            this._confirmedEpoch = c.epoch;
+          }
+          if (!isBlankOrOrig) {
+            // Propagate authoritative guest renditions to remaining predicted cells to the right.
+            for (let k = i + 1; k < this._predCells.length; k += 1) {
+              const rightCell = this._predCells[k];
+              if (rightCell.active && rightCell.ch !== " ") {
+                rightCell.style = actual.style;
+              }
+            }
+          }
+          this._resetOverlayCell(c);
+          continue;
+        }
+        // Contradiction only when guest overwrote this cell with a NEW unexpected character
+        // (not merely still holding one of its pre-prediction original characters while in flight).
+        if (!c.origChars.includes(actual.ch)) {
+          if (c.epoch > this._confirmedEpoch) {
+            this._killEpoch(c.epoch);
+          } else {
+            this._becomeTentative();
+            this.clearPredictions(false);
+            return;
+          }
+          continue;
+        }
+        activeCells += 1;
+      }
+
+      if (
+        this._predCursor &&
+        activeCells === 0 &&
+        this.cy === this._predCursor.row &&
+        this.cx === this._predCursor.col
+      ) {
+        this._predCursor = null;
+      }
+
+      if (activeCells === 0 && !this._predCursor) {
+        this._predRow = -1;
+        this._predCells = null;
+        this._clearPredictionTimers();
+      } else {
+        this._markRowDirty(this._predRow);
+      }
+    }
+
+    _buildRowWithPredictions(rowIdx) {
+      const base = this.grid[rowIdx];
+      if (rowIdx !== this._predRow || !this._predCells) {
+        return base;
+      }
+      let hasVisible = false;
+      for (let i = 0; i < this._predCells.length; i += 1) {
+        const p = this._predCells[i];
+        if (p.active && p.epoch <= this._confirmedEpoch) {
+          hasVisible = true;
+          break;
+        }
+      }
+      if (!hasVisible) return base;
+
+      const now = this._nowMs();
+      const copy = base.slice();
+      for (let i = 0; i < this._predCells.length; i += 1) {
+        const p = this._predCells[i];
+        if (!p.active || p.epoch > this._confirmedEpoch) continue;
+        const slowStall = now - p.at >= this._predFlagThresholdMs;
+        let style = p.style;
+        if (slowStall && p.ch !== " " && !style.underline) {
+          style = internStyle({
+            fg: style.fg,
+            bg: style.bg,
+            bold: style.bold,
+            dim: style.dim,
+            italic: style.italic,
+            underline: true,
+            inverse: style.inverse,
+          });
+        }
+        copy[p.col] =
+          p.ch === " " && isDefaultStyle(style)
+            ? DEFAULT_BLANK_CELL
+            : { ch: p.ch, style };
+      }
+      return copy;
     }
 
     _putChar(glyph) {
@@ -897,15 +1354,30 @@
       this._lastRenderAt = this._nowMs();
       const doc = this._doc();
 
-      // Measure scroll position BEFORE mutating DOM so we respect user scrollback.
-      const scrollThreshold = 24;
-      const wasAtBottom =
+      const altChanged = this._wasInAltScreen !== this.inAltScreen;
+      const rowCountChanged = this._rowEls.length !== this.rows;
+      const needsScrollSync =
+        !this._viewportInitialized ||
         this._forceScrollToBottom ||
-        this.el.scrollHeight <= this.el.clientHeight ||
-        this.el.scrollTop + this.el.clientHeight >=
-          this.el.scrollHeight - scrollThreshold;
+        this._scrollbackReset ||
+        this._pendingScrollback.length > 0 ||
+        rowCountChanged ||
+        altChanged;
+
+      // Measure scroll position only when viewport/scrollback geometry may change
+      // so single-line keystroke updates avoid forced synchronous layout reflows.
+      let wasAtBottom = false;
+      if (needsScrollSync) {
+        const scrollThreshold = 24;
+        wasAtBottom =
+          this._forceScrollToBottom ||
+          this.el.scrollHeight <= this.el.clientHeight ||
+          this.el.scrollTop + this.el.clientHeight >=
+            this.el.scrollHeight - scrollThreshold;
+      }
 
       this._ensureDom();
+      this._viewportInitialized = true;
 
       // Sync scrollback container incrementally.
       if (this._scrollbackReset) {
@@ -929,8 +1401,11 @@
           this._scrollbackEl.removeChild(this._scrollbackEl.firstChild);
         }
       }
-      this._scrollbackEl.hidden = this.inAltScreen;
-      this._scrollbackEl.style.display = this.inAltScreen ? "none" : "";
+      if (this._scrollbackHidden !== this.inAltScreen) {
+        this._scrollbackHidden = this.inAltScreen;
+        this._scrollbackEl.hidden = this.inAltScreen;
+        this._scrollbackEl.style.display = this.inAltScreen ? "none" : "";
+      }
 
       // Sync active row div count.
       while (this._rowEls.length < this.rows) {
@@ -948,8 +1423,9 @@
       }
 
       // Mark old and new cursor rows dirty if cursor moved or visibility changed.
-      const curRow = this.cursorVisible ? this.cy : -1;
-      const curCol = this.cursorVisible ? this.cx : -1;
+      const dispCursor = this._displayCursor();
+      const curRow = this.cursorVisible ? dispCursor.row : -1;
+      const curCol = this.cursorVisible ? dispCursor.col : -1;
       if (
         curRow !== this._prevCursorRow ||
         curCol !== this._prevCursorCol ||
@@ -963,8 +1439,12 @@
       for (let r = 0; r < this.rows; r += 1) {
         if (!this._dirtyRows[r]) continue;
         this._dirtyRows[r] = 0;
-        const cursorCol = this.cursorVisible && r === this.cy ? this.cx : -1;
-        this._populateRow(this._rowEls[r], this.grid[r], cursorCol);
+        const cursorCol = this.cursorVisible && r === curRow ? curCol : -1;
+        this._populateRow(
+          this._rowEls[r],
+          this._buildRowWithPredictions(r),
+          cursorCol,
+        );
       }
 
       this._prevCursorRow = curRow;
@@ -975,10 +1455,12 @@
       this._wasInAltScreen = this.inAltScreen;
       this._forceScrollToBottom = false;
 
-      if (this.inAltScreen) {
-        this.el.scrollTop = 0;
-      } else if (wasAtBottom || exitedAlt) {
-        this.el.scrollTop = this.el.scrollHeight;
+      if (needsScrollSync) {
+        if (this.inAltScreen) {
+          this.el.scrollTop = 0;
+        } else if (wasAtBottom || exitedAlt) {
+          this.el.scrollTop = this.el.scrollHeight;
+        }
       }
     }
   }

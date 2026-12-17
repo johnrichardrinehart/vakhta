@@ -545,6 +545,9 @@
   function sendShellInput(data) {
     if (!state.guestWorker || !state.guestShellActive) return;
     state.guestWorker.postMessage({ type: "pty-input", data });
+    if (state.vt && typeof state.vt.predictInput === "function") {
+      state.vt.predictInput(data);
+    }
     if (state.vt && typeof state.vt.scrollToBottom === "function") {
       state.vt.scrollToBottom();
     }
