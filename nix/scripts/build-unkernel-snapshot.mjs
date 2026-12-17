@@ -216,7 +216,7 @@ const pump = (async () => {
 
 while (bannerAt === null) {
   await sleep(150);
-  if (performance.now() - tOmp0 > 180_000) {
+  if (performance.now() - tOmp0 > 360_000) {
     throw new Error(
       `timed out waiting for omp banner; tail=${stripAnsi(probeBuf).slice(-400)}`,
     );
@@ -263,7 +263,7 @@ for (let cycle = 0; cycle < warmupCycles; cycle += 1) {
     const beforeLen = probeBuf.length;
     const tKey = performance.now();
     await probe.write(ch);
-    while (performance.now() - tKey < 8_000 && probeBuf.length === beforeLen) {
+    while (performance.now() - tKey < 20_000 && probeBuf.length === beforeLen) {
       await sleep(10);
     }
     if (probeBuf.length === beforeLen) {
@@ -277,7 +277,7 @@ for (let cycle = 0; cycle < warmupCycles; cycle += 1) {
     const beforeLen = probeBuf.length;
     const tBs = performance.now();
     await probe.write("\x7f");
-    while (performance.now() - tBs < 8_000 && probeBuf.length === beforeLen) {
+    while (performance.now() - tBs < 20_000 && probeBuf.length === beforeLen) {
       await sleep(10);
     }
   }
@@ -397,7 +397,7 @@ for (const ch of postRestoreKeys) {
   const tK = performance.now();
   await p2.write(ch);
   while (
-    performance.now() - tK < 5_000 &&
+    performance.now() - tK < 15_000 &&
     !stripAnsi(out2.slice(off)).includes(ch)
   ) {
     await sleep(10);
@@ -418,7 +418,7 @@ for (const ch of burstPhrase) {
   await sleep(25);
 }
 while (
-  performance.now() - tBurst0 < 8_000 &&
+  performance.now() - tBurst0 < 20_000 &&
   !stripAnsi(out2.slice(burstOff)).includes(burstPhrase.trim())
 ) {
   await sleep(15);
@@ -437,7 +437,7 @@ for (let i = 0; i < totalErase; i += 1) {
   await sleep(20);
 }
 while (
-  performance.now() - tBs0 < 8_000 &&
+  performance.now() - tBs0 < 20_000 &&
   !stripAnsi(out2.slice(bsOff)).includes("to change thinking effort")
 ) {
   await sleep(15);
