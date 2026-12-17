@@ -1523,8 +1523,8 @@ if (cmd === "mcp") {
     }
   });
 
-  it("defers eager llm-shim when VAKHTA_ENV_FILE is missing and reloads routes on SIGUSR1", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-sigusr1-"));
+  it("defers eager llm-shim when VAKHTA_ENV_FILE is missing and reloads routes on SIGCONT", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-sigcont-"));
     try {
       const logPath = join(dir, "calls.jsonl");
       const mockBin = createMockVakhtaBin(dir, logPath);
@@ -1593,12 +1593,12 @@ if (cmd === "mcp") {
         // Missing envFile skipped eager llm-shim spawn cleanly at snapshot build time.
         assert.equal(registeredProviders.size, 0);
 
-        // Stage per-tab credentials after restore and signal SIGUSR1.
+        // Stage per-tab credentials after restore and signal SIGCONT.
         writeFileSync(
           envFile,
           'export VAKHTA_SERVER_URL="https://10.78.0.1:8443"\nexport VAKHTA_AUTO_SESSION="1"\n',
         );
-        process.kill(process.pid, "SIGUSR1");
+        process.kill(process.pid, "SIGCONT");
 
         await waitFor(() => registeredProviders.has("vakhta"), 4000);
         await waitFor(

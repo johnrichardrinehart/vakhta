@@ -2302,15 +2302,36 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     }
   };
 
-  const onSigUsr1 = () => {
-    clearAmbientRetry();
-    void refreshAmbientProvider(currentCtx, {
-      allowRetry: true,
-      retryAttempt: 0,
+  const onSigCont = () => {
+    const baseEnv = cliOptions.env ?? process.env;
+    const explicitEnvFile = cliOptions.envFile ?? baseEnv?.VAKHTA_ENV_FILE;
+    const resolved = resolveVakhtaEnv(baseEnv, {
+      envFile: cliOptions.envFile,
+      homeDir: cliOptions.homeDir,
     });
-  };
-  const onSigUsr2 = () => {
-    if (typeof globalThis.Bun?.gc === "function") {
+    // Use SIGCONT (never SIGUSR1, which triggers Bun's built-in JS inspector on
+    // port 9229 and degrades JSC performance, and never SIGUSR2, which triggers
+    // Node.js diagnostic report dumps). When credentials are staged, reload live
+    // vakhta routes; at snapshot build time (no credentials yet), compact the
+    // JSC heap before capturing memory.
+    if (
+      !explicitEnvFile ||
+      resolved.loadedFromFile ||
+      resolved.env.VAKHTA_SERVER_URL
+    ) {
+      if (!ambientRefreshInFlight) {
+        clearAmbientRetry();
+      }
+      void refreshAmbientProvider(currentCtx, {
+        allowRetry: true,
+        retryAttempt: 0,
+      });
+      return;
+    }
+    if (
+      baseEnv?.VAKHTA_SNAPSHOT_GC === "1" &&
+      typeof globalThis.Bun?.gc === "function"
+    ) {
       try {
         globalThis.Bun.gc(true);
       } catch {
@@ -2323,17 +2344,13 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     typeof process.on === "function" &&
     process.platform !== "win32";
   if (registerSignals) {
-    process.on("SIGUSR1", onSigUsr1);
-    if ((cliOptions.env ?? process.env)?.VAKHTA_SNAPSHOT_GC === "1") {
-      process.on("SIGUSR2", onSigUsr2);
-    }
+    process.on("SIGCONT", onSigCont);
   }
 
   pi.on("session_shutdown", async (_event, ctx) => {
     clearAmbientRetry();
     if (registerSignals && typeof process.off === "function") {
-      process.off("SIGUSR1", onSigUsr1);
-      process.off("SIGUSR2", onSigUsr2);
+      process.off("SIGCONT", onSigCont);
     }
     await detach(ctx, {
       silent: true,

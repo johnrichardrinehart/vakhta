@@ -418,7 +418,7 @@ let
     if [ -r /run/vakhta/env.sh ] && [ -r /run/vakhta-warm/omp.pid ]; then
       omp_pid="$(cat /run/vakhta-warm/omp.pid 2>/dev/null || true)"
       if [ -n "$omp_pid" ] && kill -0 "$omp_pid" 2>/dev/null; then
-        kill -USR1 "$omp_pid" 2>/dev/null || true
+        kill -CONT "$omp_pid" 2>/dev/null || true
       fi
     fi
 
@@ -455,7 +455,7 @@ let
       if [ -r /run/vakhta/env.sh ] && [ -r /run/vakhta-warm/omp.pid ] && [ -f /root/.omp/agent/models.yml ]; then
         omp_pid="$(cat /run/vakhta-warm/omp.pid 2>/dev/null || true)"
         if [ -n "$omp_pid" ] && kill -0 "$omp_pid" 2>/dev/null; then
-          kill -USR1 "$omp_pid" 2>/dev/null || true
+          kill -CONT "$omp_pid" 2>/dev/null || true
         fi
       fi
       exec /opt/vakhta/bin/vakhta _omp-attach --socket /run/vakhta-warm/omp.sock

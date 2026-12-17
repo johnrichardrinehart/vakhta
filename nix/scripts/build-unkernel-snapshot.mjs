@@ -295,8 +295,8 @@ await pump;
 await probe.ended.catch(() => {});
 await sleep(200);
 
-// Trigger JSC heap compaction via vakhta-omp-extension's SIGUSR2 hook.
-await vm.exec("sh", ["-c", `kill -USR2 ${ompPid} 2>/dev/null || true`]);
+// Trigger JSC heap compaction via vakhta-omp-extension's SIGCONT hook.
+await vm.exec("sh", ["-c", `kill -CONT ${ompPid} 2>/dev/null || true`]);
 await sleep(500);
 
 // Verify omp is still alive right before snapshotting.
