@@ -13,9 +13,10 @@
     knock: null,
     knockSse: null,
     knockTimer: null,
-    guestVm: null,
-    guestPty: null,
-    guestNet: null,
+    guestWorker: null,
+    guestWorkerReady: false,
+    guestShellActive: false,
+    guestDecoder: null,
     guestBootGen: 0,
     shellExplicitClose: false,
     vt: null,
@@ -546,8 +547,8 @@
   }
 
   function sendShellInput(data) {
-    if (!state.guestPty) return;
-    state.guestPty.write(data).catch(() => {});
+    if (!state.guestWorker || !state.guestShellActive) return;
+    state.guestWorker.postMessage({ type: "pty-input", data });
   }
 
   function sendShellResize() {
@@ -555,32 +556,119 @@
     const { cols, rows } = estimateTerminalDims();
     const vt = ensureVt();
     if (vt) vt.resize(cols, rows);
-    if (!state.guestPty) return;
-    try {
-      state.guestPty.resize(cols, rows);
-    } catch (_) {}
+    if (!state.guestWorker || !state.guestShellActive) return;
+    state.guestWorker.postMessage({ type: "pty-resize", cols, rows });
   }
 
-  function closeGuestVm(explicit) {
+  function ensureGuestWorker() {
+    if (state.guestWorker) return state.guestWorker;
+    const worker = new Worker("/tabnet/vm-worker.js", { type: "module" });
+    state.guestWorker = worker;
+    state.guestWorkerReady = false;
+    state.guestShellActive = false;
+
+    worker.addEventListener("message", (ev) => {
+      if (state.guestWorker !== worker) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      switch (msg.type) {
+        case "ready":
+          state.guestWorkerReady = true;
+          break;
+        case "net-status":
+          if (msg.bootGen !== state.guestBootGen) return;
+          if (msg.status === "reconnecting") {
+            setConnStatus("pending", "Relay reconnecting…");
+          } else if (msg.status === "open" && state.guestShellActive) {
+            setConnStatus("live");
+          }
+          break;
+        case "shell-started":
+          if (msg.bootGen !== state.guestBootGen) return;
+          state.guestShellActive = true;
+          state.guestDecoder = new TextDecoder("utf-8", { fatal: false });
+          if (state.ticket) {
+            setConnStatus("live");
+          } else {
+            setConnStatus("err", "Local (offline)");
+          }
+          sendShellResize();
+          focusTerminal();
+          break;
+        case "pty-output":
+          if (msg.bootGen !== state.guestBootGen) return;
+          if (msg.bytes && msg.bytes.byteLength > 0) {
+            if (!state.guestDecoder) {
+              state.guestDecoder = new TextDecoder("utf-8", { fatal: false });
+            }
+            appendTerminalAnsi(
+              state.guestDecoder.decode(msg.bytes, { stream: true }),
+            );
+          }
+          break;
+        case "shell-exited":
+          if (msg.bootGen !== state.guestBootGen) return;
+          state.guestShellActive = false;
+          if (state.guestDecoder) {
+            const tail = state.guestDecoder.decode();
+            if (tail) appendTerminalAnsi(tail);
+            state.guestDecoder = null;
+          }
+          disconnectSession(
+            "Shell exited. Press Ctrl+W to close this tab if your browser blocks automatic tab close.",
+          );
+          window.close();
+          break;
+        case "boot-error":
+          if (msg.bootGen !== state.guestBootGen) return;
+          state.guestShellActive = false;
+          setConnStatus("err", "Boot failed");
+          appendTerminalAnsi(
+            `\x1b[31m[vakhta] In-tab Linux boot failed: ${msg.message || "unknown error"}\x1b[0m\r\n`,
+          );
+          break;
+      }
+    });
+
+    worker.addEventListener("error", (ev) => {
+      if (state.guestWorker !== worker) return;
+      state.guestWorker = null;
+      state.guestWorkerReady = false;
+      if (state.guestShellActive) {
+        state.guestShellActive = false;
+        setConnStatus("err", "Boot failed");
+        appendTerminalAnsi(
+          `\x1b[31m[vakhta] In-tab Linux worker error: ${ev.message || "worker failed"}\x1b[0m\r\n`,
+        );
+      }
+    });
+
+    worker.postMessage({
+      type: "prewarm",
+      cpus: navigator.hardwareConcurrency || 4,
+    });
+    return worker;
+  }
+
+  function closeGuestVm(explicit, skipPrewarm = false) {
     state.shellExplicitClose = Boolean(explicit);
     state.guestBootGen += 1;
-    const pty = state.guestPty;
-    state.guestPty = null;
-    if (pty) {
+    state.guestShellActive = false;
+    state.guestDecoder = null;
+    const worker = state.guestWorker;
+    state.guestWorker = null;
+    state.guestWorkerReady = false;
+    if (worker) {
       try {
-        pty.kill("SIGTERM");
+        worker.postMessage({ type: "stop" });
+      } catch (_) {}
+      try {
+        worker.terminate();
       } catch (_) {}
     }
-    const vm = state.guestVm;
-    state.guestVm = null;
-    if (vm) {
-      Promise.resolve(vm.stop()).catch(() => {});
-    }
-    const net = state.guestNet;
-    state.guestNet = null;
-    if (net) {
+    if (explicit && !skipPrewarm) {
       try {
-        net.close();
+        ensureGuestWorker();
       } catch (_) {}
     }
   }
@@ -609,9 +697,12 @@
 
   async function bootInTabLinux(requestId, grantToken, fallbackRelayTicket) {
     if (!requestId || !grantToken) return;
-    closeGuestVm(false);
     state.shellExplicitClose = false;
+    state.guestBootGen += 1;
+    state.guestShellActive = false;
+    state.guestDecoder = null;
     const bootGen = state.guestBootGen;
+    const worker = ensureGuestWorker();
 
     setConnStatus("pending", "Fetching credentials…");
     appendTerminalAnsi(
@@ -656,136 +747,38 @@
         ? `${wsProto}//${location.host}/ws/udp?ticket=${encodeURIComponent(relayTicket)}`
         : null;
 
-    setConnStatus("pending", "Booting Linux…");
-    appendTerminalAnsi(
-      "\x1b[2m[vakhta] Booting in-tab Linux (unkernel)…\x1b[0m\r\n",
-    );
-
-    try {
-      const [
-        { createKernel, openDistroDisk },
-        { createVakhtaRelayNetBackend },
-      ] = await Promise.all([
-        import("/tabnet/unkernel/web.mjs"),
-        import("/tabnet/relay-net.js"),
-      ]);
-      if (bootGen !== state.guestBootGen) return;
-
-      const net = wsUrl
-        ? createVakhtaRelayNetBackend({
-            wsUrl,
-            onStatus: (st) => {
-              if (bootGen !== state.guestBootGen) return;
-              if (st === "reconnecting") {
-                setConnStatus("pending", "Relay reconnecting…");
-              } else if (st === "open" && state.guestPty) {
-                setConnStatus("live");
-              }
-            },
-          })
-        : undefined;
-      state.guestNet = net || null;
-
-      const disk = await openDistroDisk("/tabnet/vakhta-guest.erofs", {
-        prefetch: false,
-        ignoreValidator: true,
-      });
-      if (bootGen !== state.guestBootGen) return;
-
-      const credFiles = {};
-      if (creds) {
-        credFiles["env.sh"] = buildGuestEnvScript(creds, requestId);
-        if (creds.ca_cert_pem) credFiles["ca.pem"] = creds.ca_cert_pem;
-        if (creds.client_cert_pem)
-          credFiles["client.pem"] = creds.client_cert_pem;
-        if (creds.client_key_pem)
-          credFiles["client.key"] = creds.client_key_pem;
-        if (creds.nebula && creds.nebula.config_yaml) {
-          credFiles["nebula.yml"] = creds.nebula.config_yaml;
-        }
-      }
-      if (credsFailureNote) {
-        credFiles["motd.txt"] = credsFailureNote;
-      }
-
-      const vm = await createKernel({
-        memory: 1024,
-        net,
-        disks: [disk],
-        mounts: {
-          "/run/vakhta-creds": credFiles,
-        },
-      });
-      if (bootGen !== state.guestBootGen) {
-        await vm.stop().catch(() => {});
-        return;
-      }
-      state.guestVm = vm;
-
-      const mountRes = await vm.exec("sh", [
-        "-c",
-        "mkdir -p /opt/vakhta && mount -t erofs -o ro /dev/wda /opt/vakhta",
-      ]);
-      if (mountRes.exitCode !== 0) {
-        throw new Error(
-          `mount vakhta-guest.erofs failed (${mountRes.exitCode}): ${mountRes.stderr || mountRes.stdout}`,
-        );
-      }
-      if (bootGen !== state.guestBootGen) return;
-
-      const { cols, rows } = estimateTerminalDims();
-      const pty = await vm.spawn("/opt/vakhta/bin/vakhta-guest-boot", [], {
-        cols,
-        rows,
-        pty: true,
-      });
-      if (bootGen !== state.guestBootGen) {
-        try {
-          pty.kill("SIGTERM");
-        } catch (_) {}
-        return;
-      }
-      state.guestPty = pty;
-      if (creds) {
-        setConnStatus("live");
-      } else {
-        setConnStatus("err", "Local (offline)");
-      }
-      sendShellResize();
-      focusTerminal();
-
-      const decoder = new TextDecoder("utf-8", { fatal: false });
-      const reader = pty.output.getReader();
-      (async () => {
-        try {
-          while (bootGen === state.guestBootGen) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              appendTerminalAnsi(decoder.decode(value, { stream: true }));
-            }
-          }
-          const tail = decoder.decode();
-          if (tail) appendTerminalAnsi(tail);
-        } catch (_) {
-          // Stream closed on teardown.
-        } finally {
-          if (bootGen === state.guestBootGen && state.guestPty === pty) {
-            state.guestPty = null;
-            disconnectSession(
-              "Shell exited. Press Ctrl+W to close this tab if your browser blocks automatic tab close.",
-            );
-            window.close();
-          }
-        }
-      })();
-    } catch (err) {
-      if (bootGen !== state.guestBootGen) return;
-      setConnStatus("err", "Boot failed");
+    setConnStatus("pending", "Starting Linux…");
+    if (!state.guestWorkerReady) {
       appendTerminalAnsi(
-        `\x1b[31m[vakhta] In-tab Linux boot failed: ${err && err.message ? err.message : err}\x1b[0m\r\n`,
+        "\x1b[2m[vakhta] Booting in-tab Linux (unkernel SMP)…\x1b[0m\r\n",
       );
     }
+
+    const credFiles = {};
+    if (creds) {
+      credFiles["env.sh"] = buildGuestEnvScript(creds, requestId);
+      if (creds.ca_cert_pem) credFiles["ca.pem"] = creds.ca_cert_pem;
+      if (creds.client_cert_pem)
+        credFiles["client.pem"] = creds.client_cert_pem;
+      if (creds.client_key_pem) credFiles["client.key"] = creds.client_key_pem;
+      if (creds.nebula && creds.nebula.config_yaml) {
+        credFiles["nebula.yml"] = creds.nebula.config_yaml;
+      }
+    }
+    if (credsFailureNote) {
+      credFiles["motd.txt"] = credsFailureNote;
+    }
+
+    const { cols, rows } = estimateTerminalDims();
+    worker.postMessage({
+      type: "start-shell",
+      bootGen,
+      wsUrl,
+      credFiles,
+      cols,
+      rows,
+      cpus: navigator.hardwareConcurrency || 4,
+    });
   }
 
   function sendKnockDisconnectBeacon() {
@@ -1300,7 +1293,7 @@
 
   window.addEventListener("pagehide", () => {
     closeKnockWaiting();
-    closeGuestVm(true);
+    closeGuestVm(true, true);
     sendKnockDisconnectBeacon();
     if (state.relayHandle) {
       try {
@@ -1315,6 +1308,9 @@
   });
 
   async function boot() {
+    try {
+      ensureGuestWorker();
+    } catch (_) {}
     await initWasm();
 
     // Restore saved browser-local profiles and auto-load last used profile.

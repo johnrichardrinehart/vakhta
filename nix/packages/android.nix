@@ -24,10 +24,15 @@ let
   androidCross = pkgs.pkgsCross.aarch64-android-prebuilt;
   glibcCross = pkgs.pkgsCross.aarch64-multiplatform;
 
-  # Android 15/16's Zygote seccomp-bpf filter traps set_robust_list (#99) with
-  # SIGSYS before LD_PRELOAD constructors can run. Patch ld-linux-aarch64's
-  # __tls_init_tp to treat set_robust_list as -ENOSYS so loader startup finishes
-  # and libvakhta_glibc_seccomp.so handles all subsequent blocked syscalls.
+  # Android 15/16's Zygote seccomp-bpf filter traps set_robust_list (#99),
+  # rseq (#293), and clone3 (#435) with SECCOMP_RET_TRAP (SIGSYS).
+  # - Patch ld-linux-aarch64's __tls_init_tp and pthread_create's start_thread
+  #   to skip set_robust_list (#99) and rseq (#293) directly.
+  # - Patch __clone3_internal to return ENOSYS immediately so pthread_create
+  #   uses clone (#220) without trapping while signals are masked.
+  # - Keep SIGSYS unblocked inside internal_signal_block_all so SECCOMP_RET_TRAP
+  #   always reaches libvakhta_glibc_seccomp.so instead of force-killing the
+  #   process with SIGSYS.
   androidGlibc = glibcCross.glibc.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       substituteInPlace sysdeps/nptl/dl-tls_init_tp.c \
@@ -37,6 +42,29 @@ let
         --replace-fail \
           '                                     sizeof (struct robust_list_head));' \
           '                                     sizeof (struct robust_list_head)); */'
+
+      substituteInPlace nptl/pthread_create.c \
+        --replace-fail \
+          '      INTERNAL_SYSCALL_CALL (set_robust_list, &pd->robust_head,' \
+          '      (void)&pd->robust_head; /* INTERNAL_SYSCALL_CALL (set_robust_list, &pd->robust_head,' \
+        --replace-fail \
+          $'\t\t\t     sizeof (struct robust_list_head));' \
+          $'\t\t\t     sizeof (struct robust_list_head)); */'
+
+      substituteInPlace sysdeps/unix/sysv/linux/clone-internal.c \
+        --replace-fail \
+          '#ifdef HAVE_CLONE3_WRAPPER' \
+          '#if 0 /* Android seccomp blocks clone3 (#435); use clone (#220) directly */'
+
+      substituteInPlace sysdeps/unix/sysv/linux/rseq-internal.h \
+        --replace-fail \
+          '  if (do_rseq)' \
+          '  if (0 && do_rseq)'
+
+      substituteInPlace sysdeps/unix/sysv/linux/internal-signals.h \
+        --replace-fail \
+          '  INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_BLOCK, &sigall_set, oset,' \
+          '  internal_sigset_t set = sigall_set; internal_sigdelset (&set, SIGSYS); INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_BLOCK, &set, oset,'
     '';
   });
 
@@ -156,7 +184,7 @@ let
   gitFullRev = self.rev or self.dirtyRev or "unknown";
   gitDirty = !(self ? rev);
 
-  apkVersionCode = 16;
+  apkVersionCode = 18;
 
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
@@ -206,6 +234,7 @@ let
               cp -L "${guestUserland.vakhta-guest-userland}/share/terminfo/x/xterm-256color" build/assets/terminfo/x/xterm-256color
             fi
             cp -L "${guestUserland.vakhta-guest-userland}/etc/ssl/certs/ca-certificates.crt" build/assets/ca-certificates.crt
+            cp -L "${guestUserland.vakhta-guest-userland}/lib/python3.zip" build/assets/python3.zip
 
             # Stage arm64-v8a native JNI, static musl binaries, and glibc-shimmed omp libs under lib/arm64-v8a
             # so Android 10+ SELinux (targetSdk 36) permits execve() and PROT_EXEC mmap() from nativeLibraryDir.
@@ -217,6 +246,7 @@ let
             cp -L "${vakhta-android-ip}/bin/vakhta_android_ip" "$LIBDIR/libvakhta_ip.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/jq" "$LIBDIR/libvakhta_jq.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/vakhta" "$LIBDIR/libvakhta_cli.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/python3" "$LIBDIR/libvakhta_python3.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/clear" "$LIBDIR/libvakhta_clear.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/tput" "$LIBDIR/libvakhta_tput.so"
             cp -L "${guestUserland.vakhta-guest-userland}/opt/vakhta-omp/bin/omp" "$LIBDIR/libvakhta_omp.so"

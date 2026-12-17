@@ -292,6 +292,9 @@ pub const TABNET_APP_JS: &str = include_str!("../../../tabnet/web/app.js");
 /// Built-in unkernel blind WebSocket-to-UDP NetBackend served at `GET /tabnet/relay-net.js`.
 pub const TABNET_RELAY_NET_JS: &str = include_str!("../../../tabnet/web/relay-net.js");
 
+/// Built-in unkernel SMP Web Worker host served at `GET /tabnet/vm-worker.js`.
+pub const TABNET_VM_WORKER_JS: &str = include_str!("../../../tabnet/web/vm-worker.js");
+
 /// Built-in VT100 screen-grid terminal renderer served at `GET /tabnet/vt100.js`.
 pub const TABNET_VT100_JS: &str = include_str!("../../../tabnet/web/vt100.js");
 
@@ -1450,6 +1453,16 @@ async fn handle_tabnet_asset(
                 content_type,
                 range_header,
                 TABNET_RELAY_NET_JS.as_bytes(),
+            )
+            .await
+        }
+        Some("vm-worker.js") => {
+            write_asset_headers_and_slice(
+                stream,
+                is_head,
+                content_type,
+                range_header,
+                TABNET_VM_WORKER_JS.as_bytes(),
             )
             .await
         }

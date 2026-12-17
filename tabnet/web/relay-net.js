@@ -43,9 +43,10 @@ export function decodeUdpFrame(buf) {
 }
 
 export function createVakhtaRelayNetBackend({
-  wsUrl,
+  wsUrl = null,
   onStatus = () => {},
 } = {}) {
+  let currentWsUrl = wsUrl;
   let ws = null;
   let closed = false;
   let reconnectTimer = null;
@@ -57,7 +58,7 @@ export function createVakhtaRelayNetBackend({
   }
 
   function ensureSocket() {
-    if (closed) return;
+    if (closed || !currentWsUrl) return;
     if (
       ws &&
       (ws.readyState === WebSocket.OPEN ||
@@ -66,7 +67,7 @@ export function createVakhtaRelayNetBackend({
       return;
     }
     onStatus("connecting");
-    const sock = new WebSocket(wsUrl);
+    const sock = new WebSocket(currentWsUrl);
     sock.binaryType = "arraybuffer";
     ws = sock;
 
@@ -119,9 +120,31 @@ export function createVakhtaRelayNetBackend({
     });
   }
 
-  ensureSocket();
+  if (currentWsUrl) {
+    ensureSocket();
+  }
 
   return {
+    setWsUrl(nextUrl) {
+      if (closed) return;
+      if (currentWsUrl === nextUrl && ws) return;
+      currentWsUrl = nextUrl || null;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (ws) {
+        const old = ws;
+        ws = null;
+        try {
+          old.close(1000, "reconfiguring relay");
+        } catch (_) {}
+      }
+      if (currentWsUrl) {
+        ensureSocket();
+      }
+    },
+
     connect(_addr, events) {
       queueMicrotask(() => {
         const err = new Error(

@@ -34,7 +34,11 @@ use vakhta_core::session::{
 use vakhta_core::stepup::{StepUpAction, StepUpVerificationMethod};
 
 #[derive(Debug, Parser)]
-#[command(name = "vakhta", about = "Controller CLI for the vakhta control plane")]
+#[command(
+    name = "vakhta",
+    version,
+    about = "Controller CLI for the vakhta control plane"
+)]
 struct Cli {
     /// Base HTTP or HTTPS URL of the vakhta control plane (falls back to `~/.config/vakhta/config.toml`).
     #[arg(long, global = true, env = "VAKHTA_SERVER_URL")]

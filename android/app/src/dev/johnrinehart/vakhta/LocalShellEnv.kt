@@ -102,6 +102,7 @@ object LocalShellEnv {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val rootDir = File(context.filesDir, "vakhta-linux")
         val binDir = File(rootDir, "bin")
+        val libDir = File(rootDir, "lib")
         val homeDir = File(rootDir, "home")
         val pkiDir = File(rootDir, "run/pki")
         val tmpDir = File(rootDir, "tmp")
@@ -114,6 +115,7 @@ object LocalShellEnv {
 
         listOf(
                 binDir,
+                libDir,
                 homeDir,
                 pkiDir,
                 tmpDir,
@@ -130,6 +132,7 @@ object LocalShellEnv {
         val ipLib = File(nativeDir, "libvakhta_ip.so")
         val jqLib = File(nativeDir, "libvakhta_jq.so")
         val cliLib = File(nativeDir, "libvakhta_cli.so")
+        val pythonLib = File(nativeDir, "libvakhta_python3.so")
         val tputLib = File(nativeDir, "libvakhta_tput.so")
         val clearLib = File(nativeDir, "libvakhta_clear.so")
         val ompLib = File(nativeDir, "libvakhta_omp.so")
@@ -142,6 +145,10 @@ object LocalShellEnv {
         symlinkForce(ipLib.absolutePath, File(binDir, "ip"))
         symlinkForce(jqLib.absolutePath, File(binDir, "jq"))
         symlinkForce(cliLib.absolutePath, File(binDir, "vakhta"))
+        if (pythonLib.exists()) {
+            symlinkForce(pythonLib.absolutePath, File(binDir, "python3"))
+            symlinkForce(pythonLib.absolutePath, File(binDir, "python"))
+        }
         if (tputLib.exists()) symlinkForce(tputLib.absolutePath, File(binDir, "tput"))
         if (clearLib.exists()) symlinkForce(clearLib.absolutePath, File(binDir, "clear"))
 
@@ -177,6 +184,8 @@ object LocalShellEnv {
         )
         val caBundleFile = File(sslDir, "ca-certificates.crt")
         extractAssetFile(context, "ca-certificates.crt", caBundleFile)
+        val pythonZipFile = File(libDir, "python3.zip")
+        extractAssetFile(context, "python3.zip", pythonZipFile)
 
         // Android 10+ SELinux (targetSdk 36) forbids execve() on files inside app_data_file
         // (filesDir), so omp is exposed as an exported bash function invoking ld-linux-aarch64
@@ -186,11 +195,23 @@ object LocalShellEnv {
         val ompAgentDir = File(homeDir, ".omp/agent")
         ompAgentDir.mkdirs()
         val ompConfig = File(ompAgentDir, "config.yml")
+        val desiredConfig =
+            "setupVersion: 99\nmodels:\n  offline: true\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\nenabledModels:\n  - \"vakhta/*\"\n"
         if (!ompConfig.exists()) {
-            ompConfig.writeText(
-                "setupVersion: 99\nstartup:\n  setupWizard: false\n  checkUpdate: false\n  changelogMode: never\neval:\n  py: false\nenabledModels:\n  - \"vakhta/*\"\n",
-                StandardCharsets.UTF_8,
-            )
+            ompConfig.writeText(desiredConfig, StandardCharsets.UTF_8)
+        } else {
+            val existing =
+                try {
+                    ompConfig.readText(StandardCharsets.UTF_8)
+                } catch (_: Throwable) {
+                    ""
+                }
+            if (existing.contains("eval:\n  py: false")) {
+                ompConfig.writeText(
+                    existing.replace("eval:\n  py: false\n", ""),
+                    StandardCharsets.UTF_8,
+                )
+            }
         }
 
         val caFile = File(pkiDir, "ca.pem")
@@ -244,7 +265,6 @@ object LocalShellEnv {
                 omp() {
                   GLIBC_TUNABLES=glibc.pthread.rseq=0 \
                   PI_SKIP_VERSION_CHECK=1 \
-                  PI_PY=0 \
                   "${ldLib.absolutePath}" \
                     --library-path "${ompLibDir.absolutePath}" \
                 """
@@ -275,7 +295,7 @@ object LocalShellEnv {
                 "\n" +
                 noteLine +
                 """
-                printf '\033[2mTry: ip -br addr | ip route | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
+                printf '\033[2mTry: ip -br addr | ip route | python3 --version | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
                 export PS1='vakhta[android]$ '
                 """
                     .trimIndent() +
@@ -288,6 +308,10 @@ object LocalShellEnv {
         envList.add("TMPDIR=${tmpDir.absolutePath}")
         envList.add("TERM=xterm-256color")
         envList.add("TERMINFO=${terminfoDir.absolutePath}")
+        if (pythonZipFile.exists()) {
+            envList.add("PYTHONPATH=${pythonZipFile.absolutePath}")
+            envList.add("PYTHONDONTWRITEBYTECODE=1")
+        }
         envList.add("SSL_CERT_FILE=${caBundleFile.absolutePath}")
         envList.add("CURL_CA_BUNDLE=${caBundleFile.absolutePath}")
         envList.add("VAKHTA_SERVER_URL=$serverUrl")

@@ -258,7 +258,72 @@ let
     done
 
     cp -rL "${vakhtaOmpExtension}/lib/node_modules/vakhta-omp-extension/." "$out/extension/"
+    printf '%s\n' "${ompAarch64.version}" > "$out/VERSION"
   '';
+
+  # Compact static musl aarch64 Python 3 runtime (stripped binary + precompiled .pyc stdlib zip)
+  # with all C extension modules built statically into the binary so both unkernel and
+  # Android support python3 and omp's Python eval kernel out of the box with fast imports.
+  python3GuestBundle =
+    pkgs.runCommand "vakhta-python3-guest-aarch64"
+      {
+        nativeBuildInputs = [
+          pkgs.zip
+        ];
+      }
+      ''
+        mkdir -p "$out/bin" "$out/lib"
+        pyBin="${pkgsMusl.python3}/bin/python3"
+        "${pkgsMusl.stdenv.cc.bintools.bintools_bin}/bin/${pkgsMusl.stdenv.cc.targetPrefix}strip" \
+          -o "$out/bin/python3" "$(readlink -f "$pyBin")"
+        chmod 0755 "$out/bin/python3"
+        pyLibDir="$(echo "${pkgsMusl.python3}"/lib/python3.*)"
+        pyLibName="$(basename "$pyLibDir")"
+        pyVerTag="$(printf '%s' "$pyLibName" | tr -d 'python.')"
+        mkdir -p "$out/lib/$pyLibName/lib-dynload"
+        stage="$TMPDIR/pystdlib"
+        mkdir -p "$stage"
+        cp -rL "$pyLibDir/." "$stage/"
+        chmod -R u+w "$stage"
+        rm -rf "$stage"/config-* "$stage"/test "$stage"/idlelib "$stage"/tkinter \
+          "$stage"/turtledemo "$stage"/ensurepip "$stage"/pydoc_data
+        find "$stage" -type d -name test -prune -exec rm -rf {} +
+        # Promote precompiled __pycache__/*.cpython-*.pyc to <name>.pyc so zipimport
+        # loads bytecode directly without parsing .py source in emulated WASM.
+        find "$stage" -type d -name '__pycache__' | while read -r pcdir; do
+          parent="$(dirname "$pcdir")"
+          for pyc in "$pcdir"/*.cpython-*.pyc; do
+            [ -f "$pyc" ] || continue
+            base="$(basename "$pyc" | sed 's/\.cpython-[0-9]*\.pyc$/.pyc/')"
+            mv -f "$pyc" "$parent/$base"
+          done
+          rm -rf "$pcdir"
+        done
+        # Store uncompressed (-0) so EROFS LZ4HC compresses blocks natively without
+        # double decompression inside unkernel (APK zip still compresses assets).
+        (cd "$stage" && zip -q -0 -r "$out/lib/python''${pyVerTag}.zip" .)
+        ln -s "python''${pyVerTag}.zip" "$out/lib/python3.zip"
+      '';
+
+  # Static musl C in-guest warm standby PTY daemon/client for omp inside unkernel.
+  vakhta-omp-warm = pkgsMusl.stdenv.mkDerivation {
+    pname = "vakhta-omp-warm";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../../tabnet/guest;
+      fileset = ../../tabnet/guest;
+    };
+    buildPhase = ''
+      runHook preBuild
+      $CC -O2 -Wall -Wextra -o vakhta-omp-warm vakhta_omp_warm.c -lutil
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 vakhta-omp-warm "$out/bin/vakhta-omp-warm"
+      runHook postInstall
+    '';
+  };
 
   guestBootScript = pkgs.writeScript "vakhta-guest-boot" ''
     #!/bin/sh
@@ -268,6 +333,9 @@ let
     export HOME="/root"
     export TERM="xterm-256color"
     export TERMINFO="/opt/vakhta/share/terminfo"
+    export PYTHONHOME="/opt/vakhta"
+    export PYTHONPATH="/opt/vakhta/lib/python3.zip"
+    export PYTHONDONTWRITEBYTECODE="1"
     export SSL_CERT_FILE="/opt/vakhta/etc/ssl/certs/ca-certificates.crt"
     export CURL_CA_BUNDLE="/opt/vakhta/etc/ssl/certs/ca-certificates.crt"
     export VAKHTA_AUTO_SESSION="1"
@@ -288,12 +356,12 @@ let
     if [ ! -f /root/.omp/agent/config.yml ]; then
       cat > /root/.omp/agent/config.yml <<'EOF'
     setupVersion: 99
+    models:
+      offline: true
     startup:
       setupWizard: false
       checkUpdate: false
       changelogMode: never
-    eval:
-      py: false
     enabledModels:
       - "vakhta/*"
     EOF
@@ -335,7 +403,13 @@ let
     if [ -r /run/vakhta/motd.txt ]; then
       printf '  Notice:        \033[33m%s\033[0m\n' "$(cat /run/vakhta/motd.txt)"
     fi
-    printf '\033[2mTry: ip -br addr | ip route | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
+    printf '\033[2mTry: ip -br addr | ip route | python3 --version | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
+
+    # Pre-warm interactive omp on an in-guest standby PTY so running `omp` opens immediately.
+    if [ -x /opt/vakhta/bin/vakhta-omp-warm ] && ! pidof vakhta-omp-warm >/dev/null 2>&1; then
+      /opt/vakhta/bin/vakhta-omp-warm serve /run/vakhta/omp-warm.sock 100 30 -- \
+        /opt/vakhta/bin/omp --direct >/run/vakhta/omp-warm.log 2>&1 &
+    fi
 
     export PS1='vakhta[unkernel]$ '
     exec /opt/vakhta/bin/bash --norc
@@ -345,8 +419,19 @@ let
     #!/bin/sh
     set -eu
     ROOT="''${VAKHTA_OMP_ROOT:-/opt/vakhta/opt/vakhta-omp}"
+    if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "-v" ] || [ "$1" = "-V" ]; } && [ -r "$ROOT/VERSION" ]; then
+      cat "$ROOT/VERSION"
+      exit 0
+    fi
+    if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -S /run/vakhta/omp-warm.sock ] && [ -x /opt/vakhta/bin/vakhta-omp-warm ]; then
+      if /opt/vakhta/bin/vakhta-omp-warm attach /run/vakhta/omp-warm.sock; then
+        exit 0
+      fi
+    fi
+    if [ "$#" -ge 1 ] && [ "$1" = "--direct" ]; then
+      shift
+    fi
     export PI_SKIP_VERSION_CHECK=1
-    export PI_PY=0
     export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     exec "$ROOT/lib/ld-linux-aarch64.so.1" \
       --library-path "$ROOT/lib" \
@@ -356,10 +441,11 @@ let
       "$@"
   '';
 
-  # Unified aarch64 userland directory tree: static musl tools + glibc-shimmed omp.
+  # Unified aarch64 userland directory tree: static musl tools + python3 + glibc-shimmed omp.
   vakhta-guest-userland = pkgs.runCommand "vakhta-guest-userland-aarch64" { } ''
     mkdir -p \
       "$out/bin" \
+      "$out/lib" \
       "$out/opt/vakhta-omp" \
       "$out/share/terminfo/x" \
       "$out/etc/ssl/certs"
@@ -373,6 +459,8 @@ let
     cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
     cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
     cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
+    cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
+    cp -L "${vakhta-omp-warm}/bin/vakhta-omp-warm" "$out/bin/vakhta-omp-warm"
     chmod 0755 \
       "$out/bin/bash" \
       "$out/bin/busybox" \
@@ -381,7 +469,11 @@ let
       "$out/bin/nebula" \
       "$out/bin/vakhta" \
       "$out/bin/clear" \
-      "$out/bin/tput"
+      "$out/bin/tput" \
+      "$out/bin/python3" \
+      "$out/bin/vakhta-omp-warm"
+    ln -s python3 "$out/bin/python"
+    cp -a "${python3GuestBundle}/lib/." "$out/lib/"
 
     for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip; do
       if [ ! -e "$out/bin/$applet" ]; then

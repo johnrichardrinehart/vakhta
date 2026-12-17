@@ -172,7 +172,7 @@
             else
               cp "$goroot/misc/wasm/wasm_exec.js" "$out/wasm_exec.js"
             fi
-            cp web/index.html web/app.js web/relay-net.js web/vt100.js web/styles.css "$out/"
+            cp web/index.html web/app.js web/relay-net.js web/vm-worker.js web/vt100.js web/styles.css "$out/"
             ${pkgs.lib.optionalString (system == "x86_64-linux") ''
               mkdir -p "$out/unkernel"
               cp -rL "${guestUserland.unkernel-web}/." "$out/unkernel/"
