@@ -17,6 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,149 @@ const TAG_EXIT: u8 = 4;
 const MAX_REPLAY_BYTES: usize = 128 * 1024;
 /// Maximum single frame payload accepted over the local Unix socket (1 MiB).
 const MAX_FRAME_LEN: usize = 1024 * 1024;
+
+/// Tracks child terminal keyboard/paste modes across PTY output so an attaching
+/// client restores active Kitty keyboard flags, modifyOtherKeys, and bracketed
+/// paste even if startup output scrolled past `MAX_REPLAY_BYTES`.
+#[derive(Debug, Default)]
+struct TerminalModes {
+    kitty_stack: Vec<u8>,
+    modify_other_keys: u8,
+    bracketed_paste: bool,
+    parse_state: ModeParseState,
+    csi_buf: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ModeParseState {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+}
+
+impl TerminalModes {
+    fn current_kitty_flags(&self) -> u8 {
+        self.kitty_stack.last().copied().unwrap_or(0)
+    }
+
+    /// Feed raw PTY output bytes from the child process. Returns any terminal
+    /// probe replies (Kitty `CSI ? u`, DA1 `CSI c`) that should be answered
+    /// when no interactive client is attached yet.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut replies = Vec::new();
+        for &b in bytes {
+            match self.parse_state {
+                ModeParseState::Text => {
+                    if b == 0x1b {
+                        self.parse_state = ModeParseState::Esc;
+                    }
+                }
+                ModeParseState::Esc => {
+                    if b == b'[' {
+                        self.parse_state = ModeParseState::Csi;
+                        self.csi_buf.clear();
+                    } else {
+                        self.parse_state = ModeParseState::Text;
+                    }
+                }
+                ModeParseState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.handle_csi(b, &mut replies);
+                        self.csi_buf.clear();
+                        self.parse_state = ModeParseState::Text;
+                    } else if self.csi_buf.len() < 64 {
+                        self.csi_buf.push(b);
+                    } else {
+                        self.csi_buf.clear();
+                        self.parse_state = ModeParseState::Text;
+                    }
+                }
+            }
+        }
+        replies
+    }
+
+    fn handle_csi(&mut self, cmd: u8, replies: &mut Vec<u8>) {
+        let raw = std::str::from_utf8(&self.csi_buf).unwrap_or("");
+        if let Some(rest) = raw.strip_prefix('?') {
+            if cmd == b'u' && rest.is_empty() {
+                let flags = self.current_kitty_flags();
+                replies.extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+            } else if cmd == b'h' || cmd == b'l' {
+                let enable = cmd == b'h';
+                for part in rest.split(';') {
+                    if part == "2004" {
+                        self.bracketed_paste = enable;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = raw.strip_prefix('>') {
+            if cmd == b'u' {
+                let flags = rest.parse::<u8>().unwrap_or(0) & 0x1f;
+                if self.kitty_stack.len() >= 16 {
+                    self.kitty_stack.remove(0);
+                }
+                self.kitty_stack.push(flags);
+            } else if cmd == b'm' {
+                let mut parts = rest.split(';');
+                if parts.next() == Some("4") {
+                    self.modify_other_keys = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            return;
+        }
+        if let Some(rest) = raw.strip_prefix('<') {
+            if cmd == b'u' {
+                let count = rest.parse::<usize>().unwrap_or(1).max(1);
+                for _ in 0..count {
+                    if self.kitty_stack.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = raw.strip_prefix('=') {
+            if cmd == b'u' {
+                let mut parts = rest.split(';');
+                let flags = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) & 0x1f;
+                let mode = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                if self.kitty_stack.is_empty() {
+                    self.kitty_stack.push(0);
+                }
+                if let Some(top) = self.kitty_stack.last_mut() {
+                    match mode {
+                        1 => *top = flags,
+                        2 => *top |= flags,
+                        3 => *top &= !flags,
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+        if cmd == b'c' && (raw.is_empty() || raw == "0") {
+            replies.extend_from_slice(b"\x1b[?62;22c");
+        }
+    }
+
+    fn restore_sequence(&self) -> Vec<u8> {
+        let mut seq = Vec::new();
+        let kitty = self.current_kitty_flags();
+        if kitty > 0 {
+            seq.extend_from_slice(format!("\x1b[>{kitty}u").as_bytes());
+        } else if self.modify_other_keys > 0 {
+            seq.extend_from_slice(format!("\x1b[>4;{}m", self.modify_other_keys).as_bytes());
+        }
+        if self.bracketed_paste {
+            seq.extend_from_slice(b"\x1b[?2004h");
+        }
+        seq
+    }
+}
 
 struct PtyPair {
     master: OwnedFd,
@@ -225,25 +369,39 @@ pub async fn run_hold(
 
     let master_raw = master_fd.as_raw_fd();
     let replay = Arc::new(Mutex::new(VecDeque::<u8>::with_capacity(64 * 1024)));
+    let modes = Arc::new(Mutex::new(TerminalModes::default()));
+    let client_attached = Arc::new(AtomicBool::new(false));
     let (out_tx, _) = broadcast::channel::<Vec<u8>>(256);
     let (exit_tx, mut exit_rx) = watch::channel::<Option<i32>>(None);
 
     // Blocking reader thread drains the PTY master continuously so the child
     // never stalls on a full PTY buffer while detached (e.g. during build-time warmup).
     let replay_reader = Arc::clone(&replay);
+    let modes_reader = Arc::clone(&modes);
+    let attached_reader = Arc::clone(&client_attached);
     let out_tx_reader = out_tx.clone();
     let master_reader_fd = dup_cloexec_off(master_raw)?;
+    let master_reply_fd = dup_cloexec_off(master_raw)?;
     std::thread::Builder::new()
         .name("omp-pty-reader".to_string())
         .spawn(move || {
-            // SAFETY: `master_reader_fd` is a valid owned duplicate of the PTY master.
+            // SAFETY: `master_reader_fd` and `master_reply_fd` are valid owned duplicates of the PTY master.
             let mut file = unsafe { fs::File::from_raw_fd(master_reader_fd) };
+            let _reply_owner = unsafe { OwnedFd::from_raw_fd(master_reply_fd) };
             let mut buf = [0u8; 8192];
             loop {
                 match file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = buf[..n].to_vec();
+                        let detached_replies = modes_reader
+                            .lock()
+                            .map(|mut guard| guard.feed(&chunk))
+                            .unwrap_or_default();
+                        if !detached_replies.is_empty() && !attached_reader.load(Ordering::Acquire)
+                        {
+                            let _ = write_all_fd(master_reply_fd, &detached_replies);
+                        }
                         if let Ok(mut guard) = replay_reader.lock() {
                             if chunk.len() >= MAX_REPLAY_BYTES {
                                 guard.clear();
@@ -293,15 +451,19 @@ pub async fn run_hold(
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
+                client_attached.store(true, Ordering::Release);
                 handle_client(
                     stream,
                     master_raw,
                     child_pid,
                     &mut current_size,
                     &replay,
+                    &modes,
                     &out_tx,
                     &mut exit_rx,
-                ).await;
+                )
+                .await;
+                client_attached.store(false, Ordering::Release);
                 if let Some(code) = *exit_rx.borrow() {
                     break code;
                 }
@@ -323,11 +485,16 @@ async fn handle_client(
     child_pid: libc::pid_t,
     current_size: &mut (u16, u16),
     replay: &Arc<Mutex<VecDeque<u8>>>,
+    modes: &Arc<Mutex<TerminalModes>>,
     out_tx: &broadcast::Sender<Vec<u8>>,
     exit_rx: &mut watch::Receiver<Option<i32>>,
 ) {
     // Subscribe BEFORE snapshotting the replay buffer so no output is lost in the gap.
     let mut sub = out_tx.subscribe();
+    let mode_restore = modes
+        .lock()
+        .map(|m| m.restore_sequence())
+        .unwrap_or_default();
     let initial_replay: Vec<u8> = replay
         .lock()
         .map(|buf| buf.iter().copied().collect())
@@ -335,11 +502,11 @@ async fn handle_client(
 
     let (mut rd, mut wr) = stream.into_split();
 
-    if !initial_replay.is_empty()
-        && write_frame(&mut wr, TAG_DATA, &initial_replay)
-            .await
-            .is_err()
-    {
+    let mut boot_payload = Vec::with_capacity(mode_restore.len() + initial_replay.len());
+    boot_payload.extend_from_slice(&mode_restore);
+    boot_payload.extend_from_slice(&initial_replay);
+
+    if !boot_payload.is_empty() && write_frame(&mut wr, TAG_DATA, &boot_payload).await.is_err() {
         return;
     }
 
@@ -556,8 +723,8 @@ pub async fn run_attach(socket_path: &Path) -> io::Result<i32> {
     };
     srv_reader_task.abort();
 
-    // Ensure cursor is visible again before returning to bash.
-    let _ = stdout.write_all(b"\x1b[?25h");
+    // Restore default keyboard/paste modes and cursor visibility before returning to bash.
+    let _ = stdout.write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
     let _ = stdout.flush();
     Ok(exit_code)
 }
@@ -710,5 +877,34 @@ mod tests {
         }
         assert!(output.contains("ACK:DONE"));
         assert_eq!(holder.await.expect("holder join"), 0);
+    }
+
+    #[test]
+    fn terminal_modes_answers_probes_and_restores_kitty_and_paste() {
+        let mut modes = TerminalModes::default();
+        // Split Kitty query + DA1 sentinel across chunks.
+        assert!(modes.feed(b"\x1b[?").is_empty());
+        assert_eq!(modes.feed(b"u\x1b[c"), b"\x1b[?0u\x1b[?62;22c");
+
+        // Child enables Kitty flags 5 + bracketed paste.
+        assert!(modes.feed(b"\x1b[>5u\x1b[?2004h").is_empty());
+        assert_eq!(modes.current_kitty_flags(), 5);
+        assert!(modes.bracketed_paste);
+        assert_eq!(modes.restore_sequence(), b"\x1b[>5u\x1b[?2004h");
+
+        // Second Kitty query reports current stack top (5).
+        assert_eq!(modes.feed(b"\x1b[?u"), b"\x1b[?5u");
+
+        // Child pops Kitty and disables bracketed paste.
+        assert!(modes.feed(b"\x1b[<u\x1b[?2004l").is_empty());
+        assert_eq!(modes.current_kitty_flags(), 0);
+        assert!(!modes.bracketed_paste);
+        assert!(modes.restore_sequence().is_empty());
+
+        // modifyOtherKeys fallback restores when Kitty is inactive.
+        assert!(modes.feed(b"\x1b[>4;2m").is_empty());
+        assert_eq!(modes.restore_sequence(), b"\x1b[>4;2m");
+        assert!(modes.feed(b"\x1b[>4;0m").is_empty());
+        assert!(modes.restore_sequence().is_empty());
     }
 }

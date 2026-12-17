@@ -33,6 +33,8 @@
     hudTtl: document.getElementById("hudTtl"),
     hudVersion: document.getElementById("hudVersion"),
     hudConnState: document.getElementById("hudConnState"),
+    attachFileBtn: document.getElementById("attachFileBtn"),
+    attachFileInput: document.getElementById("attachFileInput"),
     permsBtn: document.getElementById("permsBtn"),
     permsPopover: document.getElementById("permsPopover"),
     disconnectBtn: document.getElementById("disconnectBtn"),
@@ -524,7 +526,9 @@
   function ensureVt() {
     if (!state.vt && typeof window.VT100Terminal === "function") {
       const { cols, rows } = estimateTerminalDims();
-      state.vt = new window.VT100Terminal(els.terminalScreen, cols, rows);
+      state.vt = new window.VT100Terminal(els.terminalScreen, cols, rows, {
+        onReply: (reply) => sendShellInput(reply, { predict: false }),
+      });
     }
     return state.vt;
   }
@@ -546,13 +550,21 @@
     els.terminalScreen.scrollTop = els.terminalScreen.scrollHeight;
   }
 
-  function sendShellInput(data) {
+  function sendShellInput(data, options = {}) {
     if (!state.guestWorker || !state.guestShellActive) return;
     state.guestWorker.postMessage({ type: "pty-input", data });
-    if (state.vt && typeof state.vt.predictInput === "function") {
+    if (
+      options.predict !== false &&
+      state.vt &&
+      typeof state.vt.predictInput === "function"
+    ) {
       state.vt.predictInput(data);
     }
-    if (state.vt && typeof state.vt.scrollToBottom === "function") {
+    if (
+      options.predict !== false &&
+      state.vt &&
+      typeof state.vt.scrollToBottom === "function"
+    ) {
       state.vt.scrollToBottom();
     }
   }
@@ -637,6 +649,27 @@
             "Shell exited. Press Ctrl+W to close this tab if your browser blocks automatic tab close.",
           );
           window.close();
+          break;
+        case "files-staged":
+          if (msg.bootGen !== state.guestBootGen) return;
+          if (Array.isArray(msg.paths) && msg.paths.length > 0) {
+            const joined = msg.paths.join(" ");
+            const payload = state.vt?.bracketedPaste
+              ? `\x1b[200~${joined}\x1b[201~`
+              : `${joined} `;
+            sendShellInput(payload, { predict: false });
+          }
+          if (state.guestShellActive && state.ticket) {
+            setConnStatus("live");
+          }
+          focusTerminal();
+          break;
+        case "files-stage-error":
+          if (msg.bootGen !== state.guestBootGen) return;
+          setConnStatus("err", `Attach failed: ${msg.message || "error"}`);
+          setTimeout(() => {
+            if (state.guestShellActive && state.ticket) setConnStatus("live");
+          }, 3500);
           break;
         case "boot-error":
           if (msg.bootGen !== state.guestBootGen) return;
@@ -1070,59 +1103,27 @@
     ) {
       return;
     }
-    if ((ev.ctrlKey || state.ctrlArmed) && ev.key.length === 1) {
-      const code = ev.key.toUpperCase().charCodeAt(0) - 64;
-      if (code >= 1 && code <= 26) {
+    const encodeKey =
+      window.VT100Terminal?.encodeKey || window.encodeTerminalKey;
+    if (typeof encodeKey === "function") {
+      const seq = encodeKey(ev, {
+        ctrlArmed: state.ctrlArmed,
+        altArmed: state.altArmed,
+        kittyKeyboardFlags: state.vt?.kittyKeyboardFlags || 0,
+        modifyOtherKeys: state.vt?.modifyOtherKeys || 0,
+        appCursorKeys: Boolean(state.vt?.appCursorKeys),
+      });
+      if (seq !== null) {
         ev.preventDefault();
-        let out = String.fromCharCode(code);
-        if (ev.altKey || state.altArmed) out = `\x1b${out}`;
-        state.ctrlArmed = false;
-        state.altArmed = false;
-        syncModifierUi();
-        sendShellInput(out);
+        if (state.ctrlArmed || state.altArmed) {
+          state.ctrlArmed = false;
+          state.altArmed = false;
+          syncModifierUi();
+        }
+        sendShellInput(seq);
         resetInputBuffer();
-        return;
       }
-    }
-    const special = {
-      Enter: "\r",
-      Backspace: "\x7f",
-      Tab: "\t",
-      Escape: "\x1b",
-      ArrowUp: "\x1b[A",
-      ArrowDown: "\x1b[B",
-      ArrowRight: "\x1b[C",
-      ArrowLeft: "\x1b[D",
-      Home: "\x1b[H",
-      End: "\x1b[F",
-      PageUp: "\x1b[5~",
-      PageDown: "\x1b[6~",
-      Delete: "\x1b[3~",
-    };
-    if (special[ev.key]) {
-      ev.preventDefault();
-      let seq = special[ev.key];
-      if (state.altArmed) {
-        seq = `\x1b${seq}`;
-        state.altArmed = false;
-        syncModifierUi();
-      }
-      if (state.ctrlArmed) {
-        state.ctrlArmed = false;
-        syncModifierUi();
-      }
-      sendShellInput(seq);
-      resetInputBuffer();
-    } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) {
-      ev.preventDefault();
-      let out = ev.key;
-      if (ev.altKey || state.altArmed) {
-        out = `\x1b${out}`;
-        state.altArmed = false;
-        syncModifierUi();
-      }
-      sendShellInput(out);
-      resetInputBuffer();
+      return;
     }
   }
 
@@ -1234,16 +1235,161 @@
     handleTerminalKeydown(ev);
   });
 
+  const MAX_ATTACH_FILE_BYTES = 50 * 1024 * 1024;
+  const MAX_ATTACH_TOTAL_BYTES = 100 * 1024 * 1024;
+  let attachReqSeq = 0;
+
+  function extFromMime(mime) {
+    const map = {
+      "image/png": ".png",
+      "image/jpeg": ".jpg",
+      "image/gif": ".gif",
+      "image/webp": ".webp",
+      "image/svg+xml": ".svg",
+      "video/mp4": ".mp4",
+      "video/webm": ".webm",
+      "video/quicktime": ".mov",
+      "application/pdf": ".pdf",
+      "text/plain": ".txt",
+    };
+    return map[String(mime || "").toLowerCase()] || "";
+  }
+
+  async function stageAndPasteFiles(fileList) {
+    if (!state.guestWorker || !state.guestShellActive) return;
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    let totalBytes = 0;
+    const payload = [];
+    const transfers = [];
+    for (const file of files) {
+      if (file.size > MAX_ATTACH_FILE_BYTES) {
+        setConnStatus(
+          "err",
+          `File too large (>50 MiB): ${file.name || "file"}`,
+        );
+        setTimeout(() => {
+          if (state.guestShellActive && state.ticket) setConnStatus("live");
+        }, 3500);
+        return;
+      }
+      totalBytes += file.size;
+      if (totalBytes > MAX_ATTACH_TOTAL_BYTES) {
+        setConnStatus("err", "Total attachment size exceeds 100 MiB");
+        setTimeout(() => {
+          if (state.guestShellActive && state.ticket) setConnStatus("live");
+        }, 3500);
+        return;
+      }
+      const ext = extFromMime(file.type);
+      const name =
+        file.name && file.name.trim()
+          ? file.name.trim()
+          : `clipboard${ext || ".bin"}`;
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      payload.push({ name, bytes });
+      transfers.push(buf);
+    }
+    attachReqSeq += 1;
+    setConnStatus(
+      "pending",
+      `Attaching ${payload.length} file${payload.length > 1 ? "s" : ""}…`,
+    );
+    state.guestWorker.postMessage(
+      {
+        type: "stage-files",
+        bootGen: state.guestBootGen,
+        reqId: attachReqSeq,
+        files: payload,
+      },
+      transfers,
+    );
+  }
+
+  if (els.attachFileBtn && els.attachFileInput) {
+    els.attachFileBtn.addEventListener("click", () => {
+      if (!state.guestShellActive) return;
+      els.attachFileInput.value = "";
+      els.attachFileInput.click();
+    });
+    els.attachFileInput.addEventListener("change", () => {
+      const files = els.attachFileInput.files;
+      if (files && files.length > 0) {
+        void stageAndPasteFiles(files);
+      }
+      els.attachFileInput.value = "";
+    });
+  }
+
   document.addEventListener("paste", (ev) => {
     if (els.shellView.hidden) return;
     if (!state.guestShellActive) return;
-    const text = (ev.clipboardData || window.clipboardData).getData("text");
+    const cd = ev.clipboardData || window.clipboardData;
+    const pastedFiles = [];
+    if (cd?.files && cd.files.length > 0) {
+      pastedFiles.push(...Array.from(cd.files));
+    } else if (cd?.items) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      ev.preventDefault();
+      void stageAndPasteFiles(pastedFiles);
+      resetInputBuffer();
+      return;
+    }
+    const text = cd?.getData?.("text");
     if (text) {
       ev.preventDefault();
-      sendShellInput(text);
+      const payload = state.vt?.bracketedPaste
+        ? `\x1b[200~${text.replace(/\x1b\[201~/g, "")}\x1b[201~`
+        : text;
+      sendShellInput(payload, { predict: false });
       resetInputBuffer();
     }
   });
+
+  if (els.shellView) {
+    let dragDepth = 0;
+    const hasFiles = (ev) =>
+      Array.from(ev.dataTransfer?.types || []).includes("Files");
+    els.shellView.addEventListener("dragenter", (ev) => {
+      if (els.shellView.hidden || !state.guestShellActive || !hasFiles(ev)) {
+        return;
+      }
+      ev.preventDefault();
+      dragDepth += 1;
+      els.shellView.classList.add("drop-active");
+    });
+    els.shellView.addEventListener("dragover", (ev) => {
+      if (els.shellView.hidden || !state.guestShellActive || !hasFiles(ev)) {
+        return;
+      }
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    });
+    els.shellView.addEventListener("dragleave", (ev) => {
+      if (!els.shellView.classList.contains("drop-active")) return;
+      ev.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) els.shellView.classList.remove("drop-active");
+    });
+    els.shellView.addEventListener("drop", (ev) => {
+      dragDepth = 0;
+      els.shellView.classList.remove("drop-active");
+      if (els.shellView.hidden || !state.guestShellActive) return;
+      const files = ev.dataTransfer?.files;
+      if (files && files.length > 0) {
+        ev.preventDefault();
+        void stageAndPasteFiles(files);
+      }
+    });
+  }
 
   let touchStartPos = null;
   els.shellView.addEventListener(

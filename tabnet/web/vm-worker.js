@@ -17,6 +17,7 @@ let vm = null;
 let net = null;
 let activePty = null;
 let activeBootGen = 0;
+let attachFileSeq = 0;
 let prewarmPromise = null;
 let pendingPtyInput = "";
 let ptyInputFlushing = false;
@@ -362,6 +363,90 @@ async function ensureVmBooted(requestedCpus) {
   return prewarmPromise;
 }
 
+const ATTACH_DIR = "/tmp/vakhta-attach";
+const ATTACH_WRITE_CHUNK = 64 * 1024;
+
+function sanitizeAttachName(rawName, fallbackExt = "") {
+  const base = String(rawName || "")
+    .replace(/^.*[/\\]/, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 96);
+  if (base && base !== "_" && base !== ".") return base;
+  return `attachment${fallbackExt}`;
+}
+
+async function stageUploadedFiles(msg) {
+  const { bootGen, reqId, files } = msg;
+  if (
+    !vm ||
+    bootGen !== activeBootGen ||
+    !Array.isArray(files) ||
+    files.length === 0
+  ) {
+    return;
+  }
+  const kernel = vm;
+  const stagedPaths = [];
+  try {
+    for (const item of files) {
+      if (bootGen !== activeBootGen) return;
+      const safeName = sanitizeAttachName(item?.name);
+      attachFileSeq += 1;
+      const dest = `${ATTACH_DIR}/${attachFileSeq}-${safeName}`;
+      const bytes =
+        item?.bytes instanceof Uint8Array
+          ? item.bytes
+          : new Uint8Array(item?.bytes || 0);
+      const proc = await kernel.spawn(
+        "sh",
+        [
+          "-c",
+          `umask 077 && mkdir -p ${ATTACH_DIR} && cat > ${shellSingleQuote(dest)}`,
+        ],
+        { pty: false },
+      );
+      proc.stdout?.cancel?.().catch?.(() => {});
+      proc.stderr?.cancel?.().catch?.(() => {});
+      const writer = proc.stdin.getWriter();
+      try {
+        for (let off = 0; off < bytes.byteLength; off += ATTACH_WRITE_CHUNK) {
+          const end = Math.min(bytes.byteLength, off + ATTACH_WRITE_CHUNK);
+          await writer.write(bytes.subarray(off, end));
+        }
+        await writer.close();
+      } catch (err) {
+        try {
+          await writer.abort(err);
+        } catch (_) {}
+        throw err;
+      }
+      const end = await proc.ended;
+      if (!end || end.type !== "exit" || end.code !== 0) {
+        throw new Error(
+          `failed to write ${dest} (${end ? JSON.stringify(end) : "ended"})`,
+        );
+      }
+      stagedPaths.push(dest);
+    }
+    if (bootGen !== activeBootGen) return;
+    self.postMessage({
+      type: "files-staged",
+      bootGen,
+      reqId,
+      paths: stagedPaths,
+    });
+  } catch (err) {
+    if (bootGen !== activeBootGen) return;
+    self.postMessage({
+      type: "files-stage-error",
+      bootGen,
+      reqId,
+      message: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
 async function writeCredFiles(kernel, credFiles) {
   const names = Object.keys(credFiles || {});
   const parts = [
@@ -493,6 +578,9 @@ self.addEventListener("message", (ev) => {
       if (net && typeof net.handleNetworkChange === "function") {
         net.handleNetworkChange(msg.kind);
       }
+      break;
+    case "stage-files":
+      void stageUploadedFiles(msg);
       break;
     case "stop":
       activeBootGen += 1;

@@ -131,10 +131,12 @@
   }
 
   class VT100Terminal {
-    constructor(containerEl, cols = 100, rows = 30) {
+    constructor(containerEl, cols = 100, rows = 30, options = {}) {
       this.el = containerEl;
       this.cols = Math.max(20, cols);
       this.rows = Math.max(6, rows);
+      this._onReply =
+        typeof options?.onReply === "function" ? options.onReply : null;
       this.scrollback = [];
       this.maxScrollback = 800;
       this.grid = this._newGrid(this.cols, this.rows);
@@ -153,6 +155,10 @@
       this.pendingWrap = false;
       this.parseState = "text";
       this.escBuf = "";
+      this.kittyFlagsStack = [0];
+      this.modifyOtherKeys = 0;
+      this.bracketedPaste = false;
+      this.appCursorKeys = false;
       this._rafId = 0;
       this._rafIsTimeout = false;
       this._dirty = false;
@@ -243,6 +249,10 @@
       this.pendingWrap = false;
       this.parseState = "text";
       this.escBuf = "";
+      this.kittyFlagsStack = [0];
+      this.modifyOtherKeys = 0;
+      this.bracketedPaste = false;
+      this.appCursorKeys = false;
       this._markAllRowsDirty();
       this._scheduleRender();
     }
@@ -932,24 +942,41 @@
       this._markRowsRangeDirty(this.scrollTop, this.scrollBottom);
     }
 
+    get kittyKeyboardFlags() {
+      return this.kittyFlagsStack[this.kittyFlagsStack.length - 1] || 0;
+    }
+
+    _emitReply(seq) {
+      if (this._onReply && seq) {
+        try {
+          this._onReply(seq);
+        } catch (_) {}
+      }
+    }
+
     _handleCsi(rawParams, cmd) {
-      const isPrivate = rawParams.startsWith("?");
-      const cleaned = rawParams.replace(/^[?>=<]/, "");
+      const prefixMatch = rawParams.match(/^([?>=<])/);
+      const prefix = prefixMatch ? prefixMatch[1] : "";
+      const cleaned = prefix ? rawParams.slice(1) : rawParams;
       const parts = cleaned === "" ? [] : cleaned.split(";");
       const p = (idx, def = 0) => {
         const v = Number.parseInt(parts[idx] ?? "", 10);
         return Number.isNaN(v) ? def : v;
       };
 
-      if (isPrivate) {
+      if (prefix === "?") {
         if (cmd === "h" || cmd === "l") {
           const enable = cmd === "h";
           for (const part of parts) {
             const mode = Number.parseInt(part, 10);
-            if (mode === 25) {
+            if (mode === 1) {
+              this.appCursorKeys = enable;
+            } else if (mode === 25) {
               this.cursorVisible = enable;
             } else if (mode === 1049 || mode === 1047 || mode === 47) {
               this._setAltScreen(enable, mode === 1049);
+            } else if (mode === 2004) {
+              this.bracketedPaste = enable;
             } else if (mode === 2026) {
               this.syncDepth = enable
                 ? this.syncDepth + 1
@@ -957,7 +984,60 @@
               if (this.syncDepth === 0) this._scheduleRender();
             }
           }
+        } else if (cmd === "u" && cleaned === "") {
+          // Kitty keyboard protocol progressive enhancement query (CSI ? u).
+          this._emitReply(`\x1b[?${this.kittyKeyboardFlags}u`);
         }
+        return;
+      }
+
+      if (prefix === ">") {
+        if (cmd === "u") {
+          // Kitty keyboard protocol push flags (CSI > flags u).
+          const flags = p(0, 0) & 0x1f;
+          if (this.kittyFlagsStack.length >= 16) {
+            this.kittyFlagsStack.shift();
+          }
+          this.kittyFlagsStack.push(flags);
+        } else if (cmd === "m" && p(0, -1) === 4) {
+          // xterm modifyOtherKeys (CSI > 4 ; m).
+          this.modifyOtherKeys = parts.length >= 2 ? p(1, 0) : 0;
+        }
+        return;
+      }
+
+      if (prefix === "<") {
+        if (cmd === "u") {
+          // Kitty keyboard protocol pop entries (CSI < count u).
+          const count = Math.max(1, p(0, 1));
+          for (
+            let k = 0;
+            k < count && this.kittyFlagsStack.length > 1;
+            k += 1
+          ) {
+            this.kittyFlagsStack.pop();
+          }
+        }
+        return;
+      }
+
+      if (prefix === "=") {
+        if (cmd === "u") {
+          // Kitty keyboard protocol set/update flags (CSI = flags ; mode u).
+          const flags = p(0, 0) & 0x1f;
+          const mode = parts.length >= 2 ? p(1, 1) : 1;
+          const idx = this.kittyFlagsStack.length - 1;
+          const cur = this.kittyFlagsStack[idx] || 0;
+          if (mode === 1) this.kittyFlagsStack[idx] = flags;
+          else if (mode === 2) this.kittyFlagsStack[idx] = cur | flags;
+          else if (mode === 3) this.kittyFlagsStack[idx] = cur & ~flags;
+        }
+        return;
+      }
+
+      if (cmd === "c" && (parts.length === 0 || p(0, 0) === 0)) {
+        // Primary Device Attributes (DA1) query.
+        this._emitReply("\x1b[?62;22c");
         return;
       }
 
@@ -1514,11 +1594,107 @@
     }
   }
 
+  function encodeTerminalKey(ev, modes = {}) {
+    if (!ev || typeof ev.key !== "string") return null;
+    const shift = Boolean(ev.shiftKey);
+    const alt = Boolean(ev.altKey || modes.altArmed);
+    const ctrl = Boolean(ev.ctrlKey || modes.ctrlArmed);
+    const meta = Boolean(ev.metaKey);
+    const kittyFlags = Number(modes.kittyKeyboardFlags || 0);
+    const modifyOtherKeys = Number(modes.modifyOtherKeys || 0);
+    const appCursorKeys = Boolean(modes.appCursorKeys);
+    const mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+    if (ev.key === "Enter") {
+      if (mod === 1) return "\r";
+      if (alt && !ctrl && !shift) return "\x1b\r";
+      if (kittyFlags > 0) return `\x1b[13;${mod}u`;
+      if (modifyOtherKeys >= 1) return `\x1b[27;${mod};13~`;
+      return "\r";
+    }
+
+    if (ev.key === "Tab") {
+      if (shift && !ctrl && !alt) return "\x1b[Z";
+      if (mod === 1) return "\t";
+      if (alt && !ctrl && !shift) return "\x1b\t";
+      if (kittyFlags > 0) return `\x1b[9;${mod}u`;
+      if (modifyOtherKeys >= 1) return `\x1b[27;${mod};9~`;
+      return "\t";
+    }
+
+    if (ev.key === "Backspace") {
+      if (mod === 1) return "\x7f";
+      if (alt && !ctrl && !shift) return "\x1b\x7f";
+      if (kittyFlags > 0) return `\x1b[127;${mod}u`;
+      if (modifyOtherKeys >= 1) return `\x1b[27;${mod};127~`;
+      if (ctrl && !alt && !shift) return "\x08";
+      return "\x7f";
+    }
+
+    if (ev.key === "Escape") {
+      if (mod === 1) return "\x1b";
+      if (kittyFlags > 0) return `\x1b[27;${mod}u`;
+      return "\x1b";
+    }
+
+    const cursorFinals = {
+      ArrowUp: "A",
+      ArrowDown: "B",
+      ArrowRight: "C",
+      ArrowLeft: "D",
+      Home: "H",
+      End: "F",
+    };
+    if (cursorFinals[ev.key]) {
+      const fin = cursorFinals[ev.key];
+      if (mod > 1) return `\x1b[1;${mod}${fin}`;
+      if (appCursorKeys && ev.key.startsWith("Arrow")) return `\x1bO${fin}`;
+      return `\x1b[${fin}`;
+    }
+
+    const tildeCodes = {
+      Insert: 2,
+      Delete: 3,
+      PageUp: 5,
+      PageDown: 6,
+    };
+    if (tildeCodes[ev.key]) {
+      const codeNum = tildeCodes[ev.key];
+      return mod > 1 ? `\x1b[${codeNum};${mod}~` : `\x1b[${codeNum}~`;
+    }
+
+    if (ctrl && !meta && ev.key.length === 1) {
+      const upper = ev.key.toUpperCase();
+      const upperCode = upper.charCodeAt(0);
+      if (shift && kittyFlags > 0 && upperCode >= 65 && upperCode <= 90) {
+        const lowerCode = upper.toLowerCase().charCodeAt(0);
+        return `\x1b[${lowerCode};${mod}u`;
+      }
+      if (upperCode >= 64 && upperCode <= 95) {
+        let out = String.fromCharCode(upperCode - 64);
+        if (alt) out = `\x1b${out}`;
+        return out;
+      }
+      if (ev.key === " ") return alt ? "\x1b\x00" : "\x00";
+      if (ev.key === "/") return alt ? "\x1b\x1f" : "\x1f";
+    }
+
+    if (ev.key.length === 1 && !ctrl && !meta) {
+      return alt ? `\x1b${ev.key}` : ev.key;
+    }
+
+    return null;
+  }
+
+  VT100Terminal.encodeKey = encodeTerminalKey;
+
   globalThis.VT100Terminal = VT100Terminal;
+  globalThis.encodeTerminalKey = encodeTerminalKey;
   if (typeof window !== "undefined") {
     window.VT100Terminal = VT100Terminal;
+    window.encodeTerminalKey = encodeTerminalKey;
   }
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { VT100Terminal };
+    module.exports = { VT100Terminal, encodeTerminalKey };
   }
 })();

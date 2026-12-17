@@ -780,6 +780,79 @@ describe("vt100.js", () => {
       /^\$ heXlo\s+\[RIGHT HINT\]/,
     );
   });
+
+  it("handles Kitty keyboard protocol, modifyOtherKeys, bracketed paste, and encodes Shift+Enter/Shift+Tab", () => {
+    const replies = [];
+    const { container } = createTerminalEnv(80, 24);
+    const vt = new VT100Terminal(container, 80, 24, {
+      onReply: (r) => replies.push(r),
+    });
+
+    // Save cursor at (3, 1), move to (10, 2), send Kitty push/modifyOtherKeys:
+    // neither must corrupt cursor position or SGR style.
+    vt.write("\x1b[2;4H\x1b[s\x1b[3;11H");
+    vt.write("\x1b[?u\x1b[c");
+    assert.deepEqual(replies, ["\x1b[?0u", "\x1b[?62;22c"]);
+    vt.write("\x1b[>5u\x1b[?2004h");
+    assert.equal(vt.cx, 10);
+    assert.equal(vt.cy, 2);
+    assert.equal(vt.kittyKeyboardFlags, 5);
+    assert.equal(vt.bracketedPaste, true);
+
+    // Key encoding under Kitty protocol: Shift+Enter, Ctrl+Enter, Alt+Enter, Shift+Tab, modified arrows
+    const encode = VT100Terminal.encodeKey;
+    const kittyModes = {
+      kittyKeyboardFlags: vt.kittyKeyboardFlags,
+      modifyOtherKeys: vt.modifyOtherKeys,
+    };
+    assert.equal(encode({ key: "Enter" }, kittyModes), "\r");
+    assert.equal(
+      encode({ key: "Enter", shiftKey: true }, kittyModes),
+      "\x1b[13;2u",
+    );
+    assert.equal(
+      encode({ key: "Enter", ctrlKey: true }, kittyModes),
+      "\x1b[13;5u",
+    );
+    assert.equal(encode({ key: "Enter", altKey: true }, kittyModes), "\x1b\r");
+    assert.equal(encode({ key: "Tab", shiftKey: true }, kittyModes), "\x1b[Z");
+    assert.equal(
+      encode({ key: "ArrowLeft", ctrlKey: true }, kittyModes),
+      "\x1b[1;5D",
+    );
+    assert.equal(
+      encode({ key: "Backspace", altKey: true }, kittyModes),
+      "\x1b\x7f",
+    );
+
+    // Pop Kitty stack and test modifyOtherKeys fallback without corrupting SGR underline/dim
+    vt.write("\x1b[<u\x1b[>4;2m\x1b[?2004l");
+    assert.equal(vt.kittyKeyboardFlags, 0);
+    assert.equal(vt.modifyOtherKeys, 2);
+    assert.equal(vt.bracketedPaste, false);
+    assert.equal(vt.style.underline, false);
+    assert.equal(vt.style.dim, false);
+
+    const mokModes = {
+      kittyKeyboardFlags: vt.kittyKeyboardFlags,
+      modifyOtherKeys: vt.modifyOtherKeys,
+    };
+    assert.equal(
+      encode({ key: "Enter", shiftKey: true }, mokModes),
+      "\x1b[27;2;13~",
+    );
+    assert.equal(
+      encode({ key: "Enter", ctrlKey: true }, mokModes),
+      "\x1b[27;5;13~",
+    );
+    assert.equal(encode({ key: "Tab", shiftKey: true }, mokModes), "\x1b[Z");
+
+    // Disable modifyOtherKeys -> plain shell Shift+Enter sends \r, Shift+Tab still sends \x1b[Z
+    vt.write("\x1b[>4;0m");
+    assert.equal(vt.modifyOtherKeys, 0);
+    assert.equal(encode({ key: "Enter", shiftKey: true }, {}), "\r");
+    assert.equal(encode({ key: "Tab", shiftKey: true }, {}), "\x1b[Z");
+  });
 });
 
 // ---- relay-net.js tests ----
