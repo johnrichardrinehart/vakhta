@@ -1,0 +1,720 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  createVakhtaRelayNetBackend,
+  decodeUdpFrame,
+  encodeUdpFrame,
+} from "../relay-net.js";
+import vt100Mod from "../vt100.js";
+
+const VT100Terminal = vt100Mod?.VT100Terminal ?? globalThis.VT100Terminal;
+
+// ---- Minimal DOM mock for testing VT100Terminal in pure Node ----
+
+class MockNode {
+  constructor(ownerDocument) {
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+
+  appendChild(child) {
+    if (child.nodeType === 11) {
+      // DocumentFragment: move all children
+      const kids = child.childNodes.slice();
+      child.childNodes.length = 0;
+      for (const k of kids) {
+        this.appendChild(k);
+      }
+      return child;
+    }
+    if (child.parentNode) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) {
+      c.parentNode = null;
+    }
+    this.childNodes.length = 0;
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        this.appendChild(this.ownerDocument.createTextNode(n));
+      } else if (n) {
+        this.appendChild(n);
+      }
+    }
+  }
+}
+
+class MockTextNode extends MockNode {
+  constructor(ownerDocument, text) {
+    super(ownerDocument);
+    this.nodeType = 3;
+    this._text = String(text);
+  }
+
+  get textContent() {
+    return this._text;
+  }
+
+  set textContent(v) {
+    this._text = String(v);
+  }
+}
+
+class MockDocumentFragment extends MockNode {
+  constructor(ownerDocument) {
+    super(ownerDocument);
+    this.nodeType = 11;
+  }
+}
+
+class MockElement extends MockNode {
+  constructor(ownerDocument, tagName) {
+    super(ownerDocument);
+    this.nodeType = 1;
+    this.tagName = tagName.toUpperCase();
+    this.className = "";
+    this.hidden = false;
+    this.style = {};
+    this.scrollTop = 0;
+    this.clientHeight = 300;
+    this._explicitScrollHeight = null;
+  }
+
+  get children() {
+    return this.childNodes.filter((n) => n.nodeType === 1);
+  }
+
+  get scrollHeight() {
+    if (this._explicitScrollHeight !== null) return this._explicitScrollHeight;
+    // Count visible .vt-row descendants (18px each)
+    const countRows = (node) => {
+      if (node.hidden || node.style?.display === "none") return 0;
+      let total = node.className === "vt-row" ? 1 : 0;
+      for (const c of node.childNodes) {
+        if (c.nodeType === 1) total += countRows(c);
+      }
+      return total;
+    };
+    return countRows(this) * 18;
+  }
+
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+
+  set textContent(v) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes.length = 0;
+    const str = String(v);
+    if (str.length > 0) {
+      this.appendChild(this.ownerDocument.createTextNode(str));
+    }
+  }
+}
+
+function createMockDocument() {
+  const doc = {
+    createElement(tag) {
+      return new MockElement(doc, tag);
+    },
+    createTextNode(text) {
+      return new MockTextNode(doc, text);
+    },
+    createDocumentFragment() {
+      return new MockDocumentFragment(doc);
+    },
+  };
+  return doc;
+}
+
+function createTerminalEnv(cols = 40, rows = 10) {
+  const doc = createMockDocument();
+  const container = doc.createElement("div");
+  const pendingRafs = [];
+  let nextRafId = 1;
+  const raf = (cb) => {
+    const id = nextRafId++;
+    pendingRafs.push({ id, cb });
+    return id;
+  };
+  const flushRaf = () => {
+    const batch = pendingRafs.splice(0, pendingRafs.length);
+    for (const item of batch) item.cb();
+  };
+  globalThis.document = doc;
+  globalThis.requestAnimationFrame = raf;
+  const vt = new VT100Terminal(container, cols, rows);
+  return { doc, container, vt, pendingRafs, flushRaf };
+}
+
+function rowText(vt, r) {
+  return vt.grid[r]
+    .map((c) => c.ch)
+    .join("")
+    .trimEnd();
+}
+
+function activeRowDivs(container) {
+  const viewportEl = container.children.find(
+    (c) => c.className === "vt-viewport",
+  );
+  if (viewportEl) return viewportEl.children;
+  return container.children;
+}
+
+function scrollbackRowDivs(container) {
+  const sbEl = container.children.find((c) => c.className === "vt-scrollback");
+  return sbEl ? sbEl.children : [];
+}
+
+// ---- Mock WebSocket for relay-net.js ----
+
+function createMockWebSocketClass() {
+  const instances = [];
+
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.binaryType = "blob";
+      this.readyState = MockWebSocket.CONNECTING;
+      this.sent = [];
+      this.sendHook = null;
+      this.closeCalls = [];
+      this._listeners = new Map();
+      instances.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+
+    emit(type, ev = {}) {
+      for (const fn of this._listeners.get(type) ?? []) {
+        fn(ev);
+      }
+    }
+
+    open() {
+      this.readyState = MockWebSocket.OPEN;
+      this.emit("open", {});
+    }
+
+    receiveBinary(uint8) {
+      const buf = uint8.buffer.slice(
+        uint8.byteOffset,
+        uint8.byteOffset + uint8.byteLength,
+      );
+      this.emit("message", { data: buf });
+    }
+
+    send(data) {
+      if (this.sendHook) this.sendHook(data);
+      this.sent.push(new Uint8Array(data));
+    }
+
+    close(code = 1000, reason = "") {
+      this.closeCalls.push({ code, reason });
+      if (this.readyState === MockWebSocket.CLOSED) return;
+      this.readyState = MockWebSocket.CLOSED;
+      this.emit("close", { code, reason });
+    }
+  }
+
+  return { MockWebSocket, instances };
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---- VT100Terminal tests ----
+
+describe("vt100.js", () => {
+  it("parses SGR 16/256/truecolor styling, attributes, and reset", () => {
+    const { container, vt } = createTerminalEnv(40, 6);
+    vt.write(
+      "\x1b[1;3;4;31;44mA\x1b[0m" +
+        "\x1b[38;5;196;48;5;235mB\x1b[0m" +
+        "\x1b[38;2;12;34;56;48;2;78;90;123;2;7mC\x1b[22;27;39;49mD",
+    );
+    vt.renderNow();
+
+    const cellA = vt.grid[0][0];
+    assert.equal(cellA.ch, "A");
+    assert.equal(cellA.style.bold, true);
+    assert.equal(cellA.style.italic, true);
+    assert.equal(cellA.style.underline, true);
+    assert.equal(cellA.style.fg, "#f38ba8");
+    assert.equal(cellA.style.bg, "#89b4fa");
+
+    const cellB = vt.grid[0][1];
+    assert.equal(cellB.ch, "B");
+    assert.equal(cellB.style.bold, false);
+    assert.equal(cellB.style.fg, "rgb(255,0,0)");
+    assert.equal(cellB.style.bg, "rgb(38,38,38)");
+
+    const cellC = vt.grid[0][2];
+    assert.equal(cellC.ch, "C");
+    assert.equal(cellC.style.fg, "rgb(12,34,56)");
+    assert.equal(cellC.style.bg, "rgb(78,90,123)");
+    assert.equal(cellC.style.dim, true);
+    assert.equal(cellC.style.inverse, true);
+
+    const cellD = vt.grid[0][3];
+    assert.equal(cellD.ch, "D");
+    assert.equal(cellD.style.fg, "");
+    assert.equal(cellD.style.bg, "");
+    assert.equal(cellD.style.dim, false);
+    assert.equal(cellD.style.inverse, false);
+
+    // Interned styles share object identity for identical styles
+    vt.write("E");
+    assert.strictEqual(vt.grid[0][3].style, vt.grid[0][4].style);
+
+    const rows = activeRowDivs(container);
+    const spans = rows[0].children;
+    assert.equal(spans[0].textContent, "A");
+    assert.equal(spans[0].style.fontWeight, "700");
+    assert.equal(spans[0].style.fontStyle, "italic");
+    assert.equal(spans[0].style.textDecoration, "underline");
+    assert.equal(spans[1].textContent, "B");
+    assert.equal(spans[1].style.color, "rgb(255,0,0)");
+    assert.equal(spans[2].textContent, "C");
+    // Inverse swaps fg and bg
+    assert.equal(spans[2].style.color, "rgb(78,90,123)");
+    assert.equal(spans[2].style.backgroundColor, "rgb(12,34,56)");
+  });
+
+  it("saves and restores screen, cursor, and style across alternate screen (?1049h / ?1049l)", () => {
+    const { container, vt } = createTerminalEnv(30, 6);
+    vt.write("main line 1\r\n\x1b[32mgreen");
+    const savedCx = vt.cx;
+    const savedCy = vt.cy;
+    vt.renderNow();
+
+    vt.write("\x1b[?1049hALT SCREEN");
+    assert.equal(vt.inAltScreen, true);
+    assert.equal(rowText(vt, 0), "ALT SCREEN");
+    assert.equal(rowText(vt, 1), "");
+    vt.renderNow();
+    const sbEl = container.children.find(
+      (c) => c.className === "vt-scrollback",
+    );
+    if (sbEl) assert.equal(sbEl.hidden, true);
+
+    vt.write("\x1b[?1049l!");
+    assert.equal(vt.inAltScreen, false);
+    assert.equal(vt.cy, savedCy);
+    assert.equal(vt.cx, savedCx + 1);
+    assert.equal(rowText(vt, 0), "main line 1");
+    assert.equal(rowText(vt, 1), "green!");
+    assert.equal(vt.grid[1][savedCx].style.fg, "#a6e3a1");
+  });
+
+  it("buffers rendering during synchronized output (?2026h / ?2026l)", () => {
+    const { vt, pendingRafs, flushRaf } = createTerminalEnv(30, 6);
+    vt.write("\x1b[?2026hframe-part-1");
+    assert.equal(vt.syncDepth, 1);
+    assert.equal(
+      pendingRafs.length,
+      0,
+      "must not schedule render during ?2026h",
+    );
+
+    vt.write("-part-2");
+    assert.equal(pendingRafs.length, 0);
+
+    vt.write("\x1b[?2026l");
+    assert.equal(vt.syncDepth, 0);
+    assert.equal(pendingRafs.length, 1, "must schedule render on ?2026l");
+    flushRaf();
+    assert.equal(rowText(vt, 0), "frame-part-1-part-2");
+  });
+
+  it("handles clear sequences and CSI J/K/r/L/M/P/@", () => {
+    const { container, vt } = createTerminalEnv(20, 6);
+
+    // Populate scrollback and screen
+    for (let i = 0; i < 8; i += 1) {
+      vt.write(`L${i}\r\n`);
+    }
+    assert.ok(vt.scrollback.length > 0);
+    vt.renderNow();
+
+    // CSI 3 J clears screen and scrollback
+    vt.write("\x1b[3J");
+    assert.equal(vt.scrollback.length, 0);
+    vt.renderNow();
+    assert.equal(scrollbackRowDivs(container).length, 0);
+
+    // CSI H + CSI J clears from cursor down
+    vt.write("\x1b[1;1Hrow0\r\nrow1\r\nrow2");
+    vt.write("\x1b[2;3H\x1b[J");
+    assert.equal(rowText(vt, 0), "row0");
+    assert.equal(rowText(vt, 1), "ro");
+    assert.equal(rowText(vt, 2), "");
+
+    // CSI K (0, 1, 2)
+    vt.write("\x1b[1;1Habcdef\x1b[1;4H\x1b[0K");
+    assert.equal(rowText(vt, 0), "abc");
+    vt.write("\x1b[1;1Habcdef\x1b[1;3H\x1b[1K");
+    assert.equal(
+      vt.grid[0]
+        .slice(0, 6)
+        .map((c) => c.ch)
+        .join(""),
+      "   def",
+    );
+    vt.write("\x1b[1;1Habcdef\x1b[2K");
+    assert.equal(rowText(vt, 0), "");
+
+    // CSI P (delete chars) and CSI @ (insert chars)
+    vt.write("\x1b[1;1Habcdef\x1b[1;3H\x1b[2P");
+    assert.equal(rowText(vt, 0), "abef");
+    vt.write("\x1b[1;3H\x1b[2@XY");
+    assert.equal(rowText(vt, 0), "abXYef");
+
+    // CSI r (scroll region), L (insert line), M (delete line)
+    vt.write("\x1bc"); // RIS full reset
+    assert.equal(vt.cx, 0);
+    assert.equal(vt.cy, 0);
+    vt.write("r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5");
+    vt.write("\x1b[2;5r"); // rows 1..4 (0-indexed)
+    vt.write("\x1b[3;1H\x1b[1L"); // insert blank line at row 2
+    assert.equal(rowText(vt, 0), "r0");
+    assert.equal(rowText(vt, 1), "r1");
+    assert.equal(rowText(vt, 2), "");
+    assert.equal(rowText(vt, 3), "r2");
+    assert.equal(rowText(vt, 4), "r3");
+    assert.equal(rowText(vt, 5), "r5");
+
+    vt.write("\x1b[3;1H\x1b[1M"); // delete line at row 2
+    assert.equal(rowText(vt, 2), "r2");
+    assert.equal(rowText(vt, 3), "r3");
+    assert.equal(rowText(vt, 4), "");
+    assert.equal(rowText(vt, 5), "r5");
+  });
+
+  it("supports resize and enforces the 800-row scrollback cap", () => {
+    const { container, vt } = createTerminalEnv(40, 8);
+    for (let i = 0; i < 850; i += 1) {
+      vt.write(`line-${i}\r\n`);
+    }
+    assert.equal(vt.scrollback.length, 800);
+    vt.renderNow();
+    assert.equal(scrollbackRowDivs(container).length, 800);
+    assert.match(scrollbackRowDivs(container)[0].textContent, /line-43/);
+
+    vt.resize(25, 6);
+    assert.equal(vt.cols, 25);
+    assert.equal(vt.rows, 6);
+    vt.renderNow();
+    assert.equal(activeRowDivs(container).length, 6);
+  });
+
+  it("renders incrementally without replacing untouched row nodes or slamming scrollTop when scrolled up", () => {
+    const { container, vt } = createTerminalEnv(40, 8);
+    vt.write("row0\r\nrow1\r\nrow2\r\nrow3");
+    vt.renderNow();
+
+    const rowsBefore = activeRowDivs(container).slice();
+    assert.equal(rowsBefore.length, 8);
+    const untouchedRow0 = rowsBefore[0];
+    const untouchedRow1 = rowsBefore[1];
+    const row0ChildBefore = untouchedRow0.firstChild;
+
+    // Update only row 2 (move cursor to row 3 col 1 -> 0-indexed row 2)
+    vt.write("\x1b[3;1HUPDATED");
+    vt.renderNow();
+
+    const rowsAfter = activeRowDivs(container);
+    assert.strictEqual(
+      rowsAfter[0],
+      untouchedRow0,
+      "row 0 div identity preserved",
+    );
+    assert.strictEqual(
+      rowsAfter[1],
+      untouchedRow1,
+      "row 1 div identity preserved",
+    );
+    assert.strictEqual(
+      rowsAfter[0].firstChild,
+      row0ChildBefore,
+      "untouched row 0 child text node was not recreated",
+    );
+    assert.match(rowsAfter[2].textContent, /UPDATED/);
+
+    // Fill scrollback so container overflows clientHeight (300px)
+    for (let i = 0; i < 40; i += 1) {
+      vt.write(`scroll-${i}\r\n`);
+    }
+    vt.renderNow();
+    assert.ok(container.scrollHeight > container.clientHeight);
+    assert.equal(
+      container.scrollTop,
+      container.scrollHeight,
+      "auto-scrolls when already at bottom",
+    );
+
+    // User scrolls up away from bottom
+    container.scrollTop = 40;
+    vt.write("new-line-while-scrolled-up\r\n");
+    vt.renderNow();
+    assert.equal(
+      container.scrollTop,
+      40,
+      "must not slam scrollTop when user is scrolled up",
+    );
+
+    // User returns to bottom -> auto-scroll resumes
+    container.scrollTop = container.scrollHeight - container.clientHeight;
+    vt.write("new-line-at-bottom\r\n");
+    vt.renderNow();
+    assert.equal(container.scrollTop, container.scrollHeight);
+  });
+});
+
+// ---- relay-net.js tests ----
+
+describe("relay-net.js", () => {
+  it("encodes and decodes UDP frames and rejects invalid ports, hosts, and lengths", () => {
+    const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    const frame = encodeUdpFrame("10.77.0.10", 4242, payload);
+    assert.deepEqual(
+      Array.from(frame.subarray(0, 6)),
+      [10, 77, 0, 10, 0x10, 0x92],
+    );
+
+    const decoded = decodeUdpFrame(frame);
+    assert.equal(decoded.host, "10.77.0.10");
+    assert.equal(decoded.port, 4242);
+    assert.deepEqual(Array.from(decoded.payload), [0xde, 0xad, 0xbe, 0xef]);
+
+    // Empty payload roundtrip
+    const emptyFrame = encodeUdpFrame("10.77.0.10", 1, new Uint8Array(0));
+    assert.equal(emptyFrame.byteLength, 6);
+    const decodedEmpty = decodeUdpFrame(emptyFrame);
+    assert.equal(decodedEmpty.port, 1);
+    assert.equal(decodedEmpty.payload.byteLength, 0);
+
+    // Max payload boundary (65507 succeeds, 65508 fails)
+    const maxFrame = encodeUdpFrame("10.77.0.10", 65535, new Uint8Array(65507));
+    assert.equal(maxFrame.byteLength, 6 + 65507);
+    assert.equal(decodeUdpFrame(maxFrame).payload.byteLength, 65507);
+
+    assert.throws(() =>
+      encodeUdpFrame("10.77.0.10", 4242, new Uint8Array(65508)),
+    );
+    assert.throws(() => encodeUdpFrame("10.77.0.10", 0, payload));
+    assert.throws(() => encodeUdpFrame("10.77.0.10", 65536, payload));
+    assert.throws(() => encodeUdpFrame("10..0.1", 4242, payload));
+    assert.throws(() => encodeUdpFrame("::1", 4242, payload));
+
+    // decodeUdpFrame rejections
+    assert.equal(decodeUdpFrame(new Uint8Array([1, 2, 3])), null);
+    assert.equal(
+      decodeUdpFrame(new Uint8Array([10, 77, 0, 10, 0, 0, 1])),
+      null,
+    );
+    const oversizedBuf = new Uint8Array(6 + 65508);
+    oversizedBuf.set([10, 77, 0, 10, 0x10, 0x92], 0);
+    assert.equal(decodeUdpFrame(oversizedBuf), null);
+  });
+
+  it("stops reconnecting on terminal close codes 4001 (expired) and 4002 (quota)", async () => {
+    for (const [code, expectedStatus] of [
+      [4001, "expired"],
+      [4002, "quota"],
+    ]) {
+      const { MockWebSocket, instances } = createMockWebSocketClass();
+      const statuses = [];
+      const backend = createVakhtaRelayNetBackend({
+        wsUrl: "wss://relay.test/ws/udp?ticket=t1",
+        onStatus: (s) => statuses.push(s),
+        WebSocketImpl: MockWebSocket,
+        backoffInitialMs: 15,
+        backoffMaxMs: 60,
+        stableOpenMs: 50,
+      });
+
+      assert.equal(instances.length, 1);
+      instances[0].open();
+      instances[0].close(code, expectedStatus);
+
+      assert.equal(statuses.at(-1), expectedStatus);
+      await sleep(60);
+      assert.equal(
+        instances.length,
+        1,
+        `must not reconnect after close code ${code}`,
+      );
+
+      // Sending on a flow also must not reopen the expired/quota socket
+      const flow = backend.udp(
+        { host: "10.77.0.10", port: 4242 },
+        { onMessage() {}, onClose() {} },
+      );
+      flow.send(new Uint8Array([1, 2, 3]));
+      await sleep(30);
+      assert.equal(instances.length, 1);
+      backend.close();
+    }
+  });
+
+  it("uses exponential backoff on transient close, preserves frame if send() throws, and clears stale pendingSend on setWsUrl()", async () => {
+    const { MockWebSocket, instances } = createMockWebSocketClass();
+    const statuses = [];
+    const backend = createVakhtaRelayNetBackend({
+      wsUrl: "wss://relay.test/ws/udp?ticket=t1",
+      onStatus: (s) => statuses.push(s),
+      WebSocketImpl: MockWebSocket,
+      backoffInitialMs: 25,
+      backoffMaxMs: 100,
+      stableOpenMs: 60,
+    });
+
+    const received = [];
+    const flow = backend.udp(
+      { host: "10.77.0.10", port: 4242 },
+      {
+        onMessage: (buf) => received.push(buf),
+        onClose() {},
+      },
+    );
+
+    // Queue a frame while socket is CONNECTING
+    flow.send(new Uint8Array([0xaa, 0xbb]));
+    assert.equal(instances.length, 1);
+
+    // Make first send() throw during open flush -> frame must NOT be lost!
+    let failOnce = true;
+    instances[0].sendHook = () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient send error");
+      }
+    };
+    instances[0].open();
+    assert.equal(instances[0].sent.length, 0);
+
+    // Transient close -> reconnects after ~25ms backoff and flushes preserved frame
+    const t0 = Date.now();
+    instances[0].close(1006, "abnormal");
+    assert.equal(statuses.at(-1), "reconnecting");
+    await sleep(45);
+    assert.equal(instances.length, 2);
+    assert.ok(Date.now() - t0 >= 20);
+
+    instances[1].open();
+    assert.equal(
+      instances[1].sent.length,
+      1,
+      "frame preserved across failed send and re-flushed on reconnect",
+    );
+    assert.deepEqual(
+      Array.from(decodeUdpFrame(instances[1].sent[0]).payload),
+      [0xaa, 0xbb],
+    );
+
+    // RX single-flow delivery works cleanly
+    const rxFrame = encodeUdpFrame(
+      "10.77.0.10",
+      4242,
+      new Uint8Array([1, 2, 3, 4]),
+    );
+    instances[1].receiveBinary(rxFrame);
+    assert.equal(received.length, 1);
+    assert.deepEqual(Array.from(received[0]), [1, 2, 3, 4]);
+
+    // Second immediate transient close (before stableOpenMs) doubles backoff (~50ms)
+    instances[1].close(1006, "drop2");
+    await sleep(30);
+    assert.equal(
+      instances.length,
+      2,
+      "second reconnect should wait longer than initial 25ms backoff",
+    );
+    await sleep(40);
+    assert.equal(instances.length, 3);
+
+    // Queue a frame while socket 3 is connecting, then switch URL via setWsUrl()
+    flow.send(new Uint8Array([0xde, 0xad]));
+    backend.setWsUrl("wss://relay.test/ws/udp?ticket=t2");
+    assert.equal(instances.length, 4);
+    instances[3].open();
+    assert.equal(
+      instances[3].sent.length,
+      0,
+      "setWsUrl must clear stale pendingSend frames from previous URL",
+    );
+
+    // Direct send() throw on OPEN socket queues the frame instead of dropping it
+    instances[3].sendHook = () => {
+      throw new Error("socket write failed");
+    };
+    flow.send(new Uint8Array([0xca, 0xfe]));
+    instances[3].sendHook = null;
+
+    // Wait past stableOpenMs so backoff resets to initial 25ms, then close & verify fast reconnect + queued frame delivery
+    await sleep(70);
+    instances[3].close(1006, "post-stable-drop");
+    await sleep(40);
+    assert.equal(instances.length, 5, "backoff reset after stable open");
+    instances[4].open();
+    assert.equal(instances[4].sent.length, 1);
+    assert.deepEqual(
+      Array.from(decodeUdpFrame(instances[4].sent[0]).payload),
+      [0xca, 0xfe],
+    );
+
+    // Multi-flow RX delivers isolated copies to each flow
+    const received2 = [];
+    const flow2 = backend.udp(
+      { host: "10.77.0.10", port: 4242 },
+      {
+        onMessage: (buf) => received2.push(buf),
+        onClose() {},
+      },
+    );
+    instances[4].receiveBinary(
+      encodeUdpFrame("10.77.0.10", 4242, new Uint8Array([9, 8, 7])),
+    );
+    assert.equal(received.length, 2);
+    assert.equal(received2.length, 1);
+    assert.notStrictEqual(
+      received[1].buffer,
+      received2[0].buffer,
+      "multi-flow RX must isolate copies",
+    );
+    flow2.close();
+
+    backend.close();
+  });
+});

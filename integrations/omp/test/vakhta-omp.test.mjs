@@ -4,12 +4,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import {
   parseAttachDefaultToolsToml,
@@ -130,6 +132,26 @@ if (cmd === "steer") {
 
 if (cmd === "pin" || cmd === "unpin" || cmd === "rm") {
   console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+if (cmd === "tag") {
+  const sessionId = args[1];
+  const tags = new Set(["initial"]);
+  for (let i = 2; i < args.length; i += 1) {
+    if (args[i] === "--add" && args[i + 1]) tags.add(args[++i]);
+    else if (args[i] === "--remove" && args[i + 1]) tags.delete(args[++i]);
+    else if (args[i] === "--set" && args[i + 1] !== undefined) {
+      tags.clear();
+      for (const t of args[++i].split(",").map((x) => x.trim()).filter(Boolean)) {
+        tags.add(t);
+      }
+    }
+  }
+  console.log(JSON.stringify({
+    session: { session_id: sessionId, tags: Array.from(tags) },
+    applied_tag_shares: tags.has("shared") ? [{ tag: "shared" }] : [],
+  }));
   process.exit(0);
 }
 
@@ -397,6 +419,21 @@ function createHarness() {
   };
 }
 
+describe("package.json manifest", () => {
+  it("lists every non-test .mjs file in integrations/omp/ in package.json files", () => {
+    const ompDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const pkg = JSON.parse(readFileSync(join(ompDir, "package.json"), "utf8"));
+    const listed = new Set(pkg.files ?? []);
+    const mjsFiles = readdirSync(ompDir)
+      .filter((name) => name.endsWith(".mjs") && !name.endsWith(".test.mjs"))
+      .sort();
+    assert.ok(mjsFiles.length > 0, "expected at least one .mjs file");
+    for (const file of mjsFiles) {
+      assert.ok(listed.has(file), `package.json files must include ${file}`);
+    }
+  });
+});
+
 describe("env.mjs", () => {
   it("parses export lines and loads local vakhta env file when VAKHTA_SERVER_URL is unset", () => {
     const parsed = parseEnvShellFile(
@@ -619,7 +656,7 @@ describe("vakhta omp extension lifecycle", () => {
         harness.statuses.get(STATUS_KEY)?.includes("sess-alpha"),
       );
 
-      // 9. LLM tool works for runners & tail.
+      // 9. LLM tool works for runners, tail, and tag; /vakhta tag slash command works too.
       const tool = harness.tools.get("vakhta");
       const runnersOut = await tool.execute("call-1", { action: "runners" });
       assert.match(runnersOut.content[0].text, /uz801-0/);
@@ -628,6 +665,46 @@ describe("vakhta omp extension lifecycle", () => {
         session_id: "sess-alpha",
       });
       assert.match(tailOut.content[0].text, /Cluster healthy/);
+
+      const tagToolOut = await tool.execute("call-3", {
+        action: "tag",
+        session_id: "sess-alpha",
+        add_tags: ["shared", "prod"],
+        remove_tags: ["initial"],
+      });
+      assert.match(
+        tagToolOut.content[0].text,
+        /Tags for sess-alpha: \[shared, prod\]/,
+      );
+      assert.match(tagToolOut.content[0].text, /1 default share\(s\) active/);
+      assert.deepEqual(tagToolOut.details, {
+        sessionId: "sess-alpha",
+        tags: ["shared", "prod"],
+        appliedTagShares: 1,
+      });
+
+      const tagSetToolOut = await tool.execute("call-4", {
+        action: "tag",
+        session_id: "sess-alpha",
+        set_tags: ["ops", "fleet"],
+      });
+      assert.match(
+        tagSetToolOut.content[0].text,
+        /Tags for sess-alpha: \[ops, fleet\]/,
+      );
+
+      await vakhtaCmd.handler(
+        "tag sess-alpha --add shared --remove initial",
+        harness.ctx,
+      );
+      assert.ok(
+        harness.notifications.some(
+          (n) =>
+            n.type === "info" &&
+            n.message.includes("Tags for sess-alpha: [shared]") &&
+            n.message.includes("1 default share(s) active"),
+        ),
+      );
 
       // 10. Shutdown cleanly stops any active attach stream.
       await harness.emit("session_shutdown", {});

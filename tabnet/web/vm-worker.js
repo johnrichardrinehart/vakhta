@@ -3,8 +3,10 @@
 // guest Linux shell starts immediately upon authorization.
 
 import {
+  bundledKernelUrl,
   createKernel,
   decodeSnapshot,
+  loadKernelModule,
   openDistroDisk,
   MAX_CPUS,
 } from "/tabnet/unkernel/web.mjs";
@@ -119,9 +121,13 @@ async function tryRestoreSnapshot(netBackend) {
   return restoredVm;
 }
 
+function shellSingleQuote(text) {
+  return `'${text.replace(/'/g, "'\\''")}'`;
+}
+
 async function ensureVmBooted(requestedCpus) {
   if (prewarmPromise) return prewarmPromise;
-  prewarmPromise = (async () => {
+  const bootPromise = (async () => {
     const cpuCount = Math.max(
       1,
       Math.min(
@@ -139,7 +145,6 @@ async function ensureVmBooted(requestedCpus) {
         });
       },
     });
-
     let restored = false;
     try {
       vm = await tryRestoreSnapshot(net);
@@ -149,11 +154,15 @@ async function ensureVmBooted(requestedCpus) {
         "[vakhta] snapshot restore unavailable; falling back to cold boot:",
         err && err.message ? err.message : err,
       );
-      const disk = await openDistroDisk("/tabnet/vakhta-guest.erofs", {
-        prefetch: false,
-        ignoreValidator: true,
-      });
+      const [disk, kernelModule] = await Promise.all([
+        openDistroDisk("/tabnet/vakhta-guest.erofs", {
+          prefetch: false,
+          ignoreValidator: true,
+        }),
+        loadKernelModule(bundledKernelUrl, { smp: cpuCount > 1 }),
+      ]);
       vm = await createKernel({
+        kernel: kernelModule,
         memoryMiB: 1024,
         cpus: cpuCount,
         jit: true,
@@ -175,20 +184,44 @@ async function ensureVmBooted(requestedCpus) {
     self.postMessage({ type: "ready", cpus: actualCpus, restored });
     return vm;
   })();
+  const tracked = bootPromise.catch((err) => {
+    if (prewarmPromise === tracked) {
+      prewarmPromise = null;
+    }
+    if (vm) {
+      Promise.resolve(vm.stop()).catch(() => {});
+      vm = null;
+    }
+    if (net) {
+      try {
+        net.close();
+      } catch (_) {}
+      net = null;
+    }
+    throw err;
+  });
+  prewarmPromise = tracked;
   return prewarmPromise;
 }
 
 async function writeCredFiles(kernel, credFiles) {
   const names = Object.keys(credFiles || {});
   const parts = [
-    "rm -rf /run/vakhta-creds/* && mkdir -p /run/vakhta-creds && chmod 0700 /run/vakhta-creds",
+    "umask 077 && mkdir -p /run/vakhta-creds && chmod 0700 /run/vakhta-creds && rm -rf /run/vakhta-creds/*",
   ];
   for (const name of names) {
     if (!/^[A-Za-z0-9._-]+$/.test(name)) continue;
-    const b64 = toBase64(String(credFiles[name]));
-    parts.push(
-      `printf '%s' '${b64}' | /opt/vakhta/bin/base64 -d > '/run/vakhta-creds/${name}' && chmod 0600 '/run/vakhta-creds/${name}'`,
-    );
+    const raw = String(credFiles[name]);
+    if (raw.includes("\0")) {
+      const b64 = toBase64(raw);
+      parts.push(
+        `printf '%s' '${b64}' | /opt/vakhta/bin/base64 -d > '/run/vakhta-creds/${name}'`,
+      );
+    } else {
+      parts.push(
+        `printf '%s' ${shellSingleQuote(raw)} > '/run/vakhta-creds/${name}'`,
+      );
+    }
   }
   const res = await kernel.exec("sh", ["-c", parts.join(" && ")]);
   if (res.exitCode !== 0) {

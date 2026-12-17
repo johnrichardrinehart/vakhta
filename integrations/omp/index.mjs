@@ -155,6 +155,7 @@ function buildToolParameters(pi) {
           Type.Literal("steer"),
           Type.Literal("pin"),
           Type.Literal("unpin"),
+          Type.Literal("tag"),
           Type.Literal("rm"),
         ],
         { description: "Vakhta operation to run" },
@@ -180,6 +181,22 @@ function buildToolParameters(pi) {
       facet: Type.Optional(
         Type.String({ description: "Classification facet for new" }),
       ),
+      add_tags: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "Tags to add for tag action",
+        }),
+      ),
+      remove_tags: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "Tags to remove for tag action",
+        }),
+      ),
+      set_tags: Type.Optional(
+        Type.Array(Type.String(), {
+          description:
+            "Replace session tags with this exact list for tag action",
+        }),
+      ),
       limit: Type.Optional(
         Type.Integer({
           minimum: 1,
@@ -203,6 +220,7 @@ function buildToolParameters(pi) {
           "steer",
           "pin",
           "unpin",
+          "tag",
           "rm",
         ],
       },
@@ -213,6 +231,9 @@ function buildToolParameters(pi) {
       force: { type: "boolean" },
       group: { type: "string" },
       facet: { type: "string" },
+      add_tags: { type: "array", items: { type: "string" } },
+      remove_tags: { type: "array", items: { type: "string" } },
+      set_tags: { type: "array", items: { type: "string" } },
       limit: { type: "integer" },
     },
     required: ["action"],
@@ -1764,6 +1785,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           "steer",
           "pin",
           "unpin",
+          "tag",
           "rm",
           "watch-url",
         ].includes(sub)
@@ -1796,7 +1818,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     name: "vakhta",
     label: "Vakhta",
     description:
-      "Inspect and control remote vakhta agent sessions. Actions: sessions, runners, status, tail (recent session deltas), new, steer, pin, unpin, rm.",
+      "Inspect and control remote vakhta agent sessions. Actions: sessions, runners, status, tail (recent session deltas), new, steer, pin, unpin, tag, rm.",
     promptSnippet:
       "List, inspect, create, and steer remote vakhta agent sessions",
     parameters: buildToolParameters(pi),
@@ -1919,60 +1941,42 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           };
         }
         case "tag": {
-          let targetId = attachedState?.sessionId ?? null;
-          const add = [];
-          const remove = [];
-          let setTags = null;
-          const positional = [];
-          for (let i = 0; i < rest.length; i += 1) {
-            const tok = rest[i];
-            if (tok === "--add" && rest[i + 1]) add.push(rest[++i]);
-            else if (tok === "--remove" && rest[i + 1]) remove.push(rest[++i]);
-            else if (tok === "--set" && rest[i + 1]) {
-              setTags = rest[++i]
-                .split(",")
-                .map((t) => t.trim())
-                .filter(Boolean);
-            } else {
-              positional.push(tok);
-            }
-          }
-          if (positional.length > 0) {
-            if (
-              positional[0].startsWith("sess-") ||
-              cachedSessions.some(
-                (e) => e?.session?.session_id === positional[0],
-              )
-            ) {
-              targetId = positional.shift();
-            }
-            for (const tok of positional) {
-              if (tok.startsWith("-")) remove.push(tok.slice(1));
-              else add.push(tok.startsWith("+") ? tok.slice(1) : tok);
-            }
-          }
-          if (!targetId) {
-            throw new Error(
-              "Usage: /vakhta tag [session-id] [--add <tag>...] [--remove <tag>...] [--set <a,b>]",
-            );
-          }
+          const targetId = params.session_id || attachedState?.sessionId;
+          if (!targetId) throw new Error("vakhta tag requires session_id");
+          const add = Array.isArray(params.add_tags)
+            ? params.add_tags.map((t) => String(t).trim()).filter(Boolean)
+            : [];
+          const remove = Array.isArray(params.remove_tags)
+            ? params.remove_tags.map((t) => String(t).trim()).filter(Boolean)
+            : [];
+          const set = Array.isArray(params.set_tags)
+            ? params.set_tags.map((t) => String(t).trim()).filter(Boolean)
+            : null;
           const updated = await updateSessionTags(
             targetId,
-            { add, remove, set: setTags },
-            cliOptions,
+            { add, remove, set },
+            opts,
           );
+          const resolvedId = updated?.session?.session_id || targetId;
           const tags = Array.isArray(updated?.session?.tags)
             ? updated.session.tags
             : [];
           const applied = Array.isArray(updated?.applied_tag_shares)
             ? updated.applied_tag_shares.length
             : 0;
-          notify(
-            ctx,
-            `Tags for ${targetId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
-            "info",
-          );
-          return;
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Tags for ${resolvedId}: [${tags.join(", ")}] (${applied} default share(s) active)`,
+              },
+            ],
+            details: {
+              sessionId: resolvedId,
+              tags,
+              appliedTagShares: applied,
+            },
+          };
         }
 
         case "rm": {

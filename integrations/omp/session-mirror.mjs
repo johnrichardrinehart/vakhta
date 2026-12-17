@@ -11,7 +11,7 @@ const ZERO_USAGE = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-function sanitizeSessionFileName(sessionId) {
+export function sanitizeSessionFileName(sessionId) {
   return String(sessionId || "session").replace(/[^A-Za-z0-9._-]/g, "_");
 }
 

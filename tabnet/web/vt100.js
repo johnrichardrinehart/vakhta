@@ -24,6 +24,24 @@
     "#ffffff",
   ];
 
+  const DEFAULT_STYLE = Object.freeze({
+    fg: "",
+    bg: "",
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+    inverse: false,
+  });
+
+  const DEFAULT_BLANK_CELL = Object.freeze({
+    ch: " ",
+    style: DEFAULT_STYLE,
+  });
+
+  const MAX_STYLE_CACHE = 2048;
+  const STYLE_CACHE = new Map();
+
   function color256(n) {
     if (n < 0 || n > 255) return "";
     if (n < 16) return ANSI16[n];
@@ -67,13 +85,48 @@
     return `${s.fg}|${s.bg}|${s.bold ? 1 : 0}${s.dim ? 1 : 0}${s.italic ? 1 : 0}${s.underline ? 1 : 0}${s.inverse ? 1 : 0}`;
   }
 
+  function isDefaultStyle(s) {
+    return (
+      !s ||
+      s === DEFAULT_STYLE ||
+      (!s.fg &&
+        !s.bg &&
+        !s.bold &&
+        !s.dim &&
+        !s.italic &&
+        !s.underline &&
+        !s.inverse)
+    );
+  }
+
+  function internStyle(s) {
+    if (isDefaultStyle(s)) return DEFAULT_STYLE;
+    const key = styleKey(s);
+    const cached = STYLE_CACHE.get(key);
+    if (cached) return cached;
+    if (STYLE_CACHE.size >= MAX_STYLE_CACHE) STYLE_CACHE.clear();
+    const frozen = Object.freeze({
+      fg: s.fg,
+      bg: s.bg,
+      bold: s.bold,
+      dim: s.dim,
+      italic: s.italic,
+      underline: s.underline,
+      inverse: s.inverse,
+    });
+    STYLE_CACHE.set(key, frozen);
+    return frozen;
+  }
+
   function blankCell(style) {
-    return { ch: " ", style: style ? cloneStyle(style) : defaultStyle() };
+    if (isDefaultStyle(style)) return DEFAULT_BLANK_CELL;
+    return { ch: " ", style: internStyle(style) };
   }
 
   function makeRow(cols, style) {
     const row = new Array(cols);
-    for (let i = 0; i < cols; i += 1) row[i] = blankCell(style);
+    const cell = blankCell(style);
+    for (let i = 0; i < cols; i += 1) row[i] = cell;
     return row;
   }
 
@@ -90,10 +143,11 @@
       this.inAltScreen = false;
       this.cx = 0;
       this.cy = 0;
-      this.saved = { cx: 0, cy: 0, style: defaultStyle() };
+      this.saved = { cx: 0, cy: 0, style: DEFAULT_STYLE };
       this.scrollTop = 0;
       this.scrollBottom = this.rows - 1;
       this.style = defaultStyle();
+      this._internedStyle = DEFAULT_STYLE;
       this.cursorVisible = true;
       this.syncDepth = 0;
       this.pendingWrap = false;
@@ -101,25 +155,23 @@
       this.escBuf = "";
       this._rafId = 0;
       this._dirty = false;
+      // Incremental DOM state
+      this._scrollbackEl = null;
+      this._viewportEl = null;
+      this._rowEls = [];
       this._dirtyRows = new Uint8Array(this.rows);
       this._dirtyRows.fill(1);
-      this._fullDirty = true;
       this._pendingScrollback = [];
-      this._lastCursorRow = -1;
-      this._scrollbackEl = document.createElement("div");
-      this._scrollbackEl.className = "vt-scrollback";
-      this._viewportEl = document.createElement("div");
-      this._viewportEl.className = "vt-viewport";
-      this._rowEls = [];
-      this.el.replaceChildren(this._scrollbackEl, this._viewportEl);
+      this._scrollbackReset = false;
+      this._forceScrollToBottom = true;
+      this._wasInAltScreen = false;
+      this._prevCursorRow = -1;
+      this._prevCursorCol = -1;
+      this._prevCursorVisible = true;
     }
 
-    _markRowDirty(r) {
-      if (r >= 0 && r < this.rows) this._dirtyRows[r] = 1;
-    }
-
-    _markAllDirty() {
-      this._dirtyRows.fill(1);
+    _doc() {
+      return this.el?.ownerDocument || globalThis.document;
     }
 
     _newGrid(cols, rows) {
@@ -128,8 +180,36 @@
       return g;
     }
 
+    _markRowDirty(r) {
+      if (r >= 0 && r < this._dirtyRows.length) {
+        this._dirtyRows[r] = 1;
+      }
+    }
+
+    _markRowsRangeDirty(from, to) {
+      const start = Math.max(0, from);
+      const end = Math.min(this._dirtyRows.length - 1, to);
+      for (let r = start; r <= end; r += 1) {
+        this._dirtyRows[r] = 1;
+      }
+    }
+
+    _markAllRowsDirty() {
+      this._dirtyRows.fill(1);
+    }
+
+    scrollToBottom() {
+      this._forceScrollToBottom = true;
+      if (this.el && !this.inAltScreen) {
+        this.el.scrollTop = this.el.scrollHeight;
+      }
+    }
+
     reset() {
       this.scrollback = [];
+      this._pendingScrollback.length = 0;
+      this._scrollbackReset = true;
+      this._forceScrollToBottom = true;
       this.inAltScreen = false;
       this.altGrid = null;
       this.altState = null;
@@ -139,14 +219,13 @@
       this.scrollTop = 0;
       this.scrollBottom = this.rows - 1;
       this.style = defaultStyle();
+      this._internedStyle = DEFAULT_STYLE;
       this.cursorVisible = true;
       this.syncDepth = 0;
       this.pendingWrap = false;
       this.parseState = "text";
       this.escBuf = "";
-      this._fullDirty = true;
-      this._pendingScrollback = [];
-      this._markAllDirty();
+      this._markAllRowsDirty();
       this._scheduleRender();
     }
 
@@ -176,7 +255,6 @@
       this.pendingWrap = false;
       this._dirtyRows = new Uint8Array(nr);
       this._dirtyRows.fill(1);
-      this._fullDirty = true;
       this._scheduleRender();
     }
 
@@ -234,13 +312,14 @@
             this.saved = {
               cx: this.cx,
               cy: this.cy,
-              style: cloneStyle(this.style),
+              style: this._internedStyle,
             };
             this.parseState = "text";
           } else if (ch === "8") {
             this.cx = Math.min(this.cols - 1, this.saved.cx);
             this.cy = Math.min(this.rows - 1, this.saved.cy);
             this.style = cloneStyle(this.saved.style);
+            this._internedStyle = internStyle(this.style);
             this.pendingWrap = false;
             this.parseState = "text";
           } else if (ch === "M") {
@@ -289,7 +368,7 @@
       }
       this.grid[this.cy][this.cx] = {
         ch: glyph,
-        style: cloneStyle(this.style),
+        style: this._internedStyle,
       };
       this._markRowDirty(this.cy);
       if (this.cx >= this.cols - 1) {
@@ -323,16 +402,17 @@
         const removed = this.grid.splice(this.scrollTop, 1)[0];
         if (!this.inAltScreen && this.scrollTop === 0 && removed) {
           this.scrollback.push(removed);
-          this._pendingScrollback.push(removed);
           if (this.scrollback.length > this.maxScrollback) {
             this.scrollback.shift();
+          }
+          this._pendingScrollback.push(removed);
+          if (this._pendingScrollback.length > this.maxScrollback) {
+            this._pendingScrollback.shift();
           }
         }
         this.grid.splice(this.scrollBottom, 0, makeRow(this.cols));
       }
-      for (let r = this.scrollTop; r <= this.scrollBottom; r += 1) {
-        this._markRowDirty(r);
-      }
+      this._markRowsRangeDirty(this.scrollTop, this.scrollBottom);
     }
 
     _scrollDown(n) {
@@ -341,9 +421,7 @@
         this.grid.splice(this.scrollBottom, 1);
         this.grid.splice(this.scrollTop, 0, makeRow(this.cols));
       }
-      for (let r = this.scrollTop; r <= this.scrollBottom; r += 1) {
-        this._markRowDirty(r);
-      }
+      this._markRowsRangeDirty(this.scrollTop, this.scrollBottom);
     }
 
     _handleCsi(rawParams, cmd) {
@@ -410,43 +488,40 @@
           break;
         case "J": {
           const mode = p(0, 0);
+          const cell = blankCell(this._internedStyle);
           if (mode === 0) {
             for (let c = this.cx; c < this.cols; c += 1)
-              this.grid[this.cy][c] = blankCell(this.style);
-            this._markRowDirty(this.cy);
-            for (let r = this.cy + 1; r < this.rows; r += 1) {
-              this.grid[r] = makeRow(this.cols, this.style);
-              this._markRowDirty(r);
-            }
+              this.grid[this.cy][c] = cell;
+            for (let r = this.cy + 1; r < this.rows; r += 1)
+              this.grid[r] = makeRow(this.cols, this._internedStyle);
+            this._markRowsRangeDirty(this.cy, this.rows - 1);
           } else if (mode === 1) {
-            for (let r = 0; r < this.cy; r += 1) {
-              this.grid[r] = makeRow(this.cols, this.style);
-              this._markRowDirty(r);
-            }
-            for (let c = 0; c <= this.cx; c += 1)
-              this.grid[this.cy][c] = blankCell(this.style);
-            this._markRowDirty(this.cy);
+            for (let r = 0; r < this.cy; r += 1)
+              this.grid[r] = makeRow(this.cols, this._internedStyle);
+            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = cell;
+            this._markRowsRangeDirty(0, this.cy);
           } else if (mode === 2 || mode === 3) {
             this.grid = this._newGrid(this.cols, this.rows);
-            this._markAllDirty();
+            this._markAllRowsDirty();
             if (mode === 3 && !this.inAltScreen) {
               this.scrollback = [];
-              this._pendingScrollback = [];
-              this._fullDirty = true;
+              this._pendingScrollback.length = 0;
+              this._scrollbackReset = true;
+              this._forceScrollToBottom = true;
             }
           }
           break;
         }
         case "K": {
           const mode = p(0, 0);
+          const cell = blankCell(this._internedStyle);
           if (mode === 0) {
             for (let c = this.cx; c < this.cols; c += 1)
-              this.grid[this.cy][c] = blankCell(this.style);
+              this.grid[this.cy][c] = cell;
           } else if (mode === 1) {
-            for (let c = 0; c <= this.cx; c += 1)
-              this.grid[this.cy][c] = blankCell(this.style);
+            for (let c = 0; c <= this.cx; c += 1) this.grid[this.cy][c] = cell;
           } else if (mode === 2) {
-            this.grid[this.cy] = makeRow(this.cols, this.style);
+            this.grid[this.cy] = makeRow(this.cols, this._internedStyle);
           }
           this._markRowDirty(this.cy);
           break;
@@ -456,10 +531,13 @@
           if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
             for (let k = 0; k < n; k += 1) {
               this.grid.splice(this.scrollBottom, 1);
-              this.grid.splice(this.cy, 0, makeRow(this.cols, this.style));
+              this.grid.splice(
+                this.cy,
+                0,
+                makeRow(this.cols, this._internedStyle),
+              );
             }
-            for (let r = this.cy; r <= this.scrollBottom; r += 1)
-              this._markRowDirty(r);
+            this._markRowsRangeDirty(this.cy, this.scrollBottom);
           }
           break;
         }
@@ -471,35 +549,36 @@
               this.grid.splice(
                 this.scrollBottom,
                 0,
-                makeRow(this.cols, this.style),
+                makeRow(this.cols, this._internedStyle),
               );
             }
-            for (let r = this.cy; r <= this.scrollBottom; r += 1)
-              this._markRowDirty(r);
+            this._markRowsRangeDirty(this.cy, this.scrollBottom);
           }
           break;
         }
         case "P": {
           const n = Math.max(1, p(0, 1));
           const row = this.grid[this.cy];
+          const cell = blankCell(this._internedStyle);
           row.splice(this.cx, n);
-          while (row.length < this.cols) row.push(blankCell(this.style));
+          while (row.length < this.cols) row.push(cell);
           this._markRowDirty(this.cy);
           break;
         }
         case "@": {
           const n = Math.max(1, p(0, 1));
           const row = this.grid[this.cy];
-          for (let k = 0; k < n; k += 1)
-            row.splice(this.cx, 0, blankCell(this.style));
+          const cell = blankCell(this._internedStyle);
+          for (let k = 0; k < n; k += 1) row.splice(this.cx, 0, cell);
           row.length = this.cols;
           this._markRowDirty(this.cy);
           break;
         }
         case "X": {
           const n = Math.max(1, p(0, 1));
+          const cell = blankCell(this._internedStyle);
           for (let c = this.cx; c < Math.min(this.cols, this.cx + n); c += 1) {
-            this.grid[this.cy][c] = blankCell(this.style);
+            this.grid[this.cy][c] = cell;
           }
           this._markRowDirty(this.cy);
           break;
@@ -531,13 +610,14 @@
           this.saved = {
             cx: this.cx,
             cy: this.cy,
-            style: cloneStyle(this.style),
+            style: this._internedStyle,
           };
           break;
         case "u":
           this.cx = Math.min(this.cols - 1, this.saved.cx);
           this.cy = Math.min(this.rows - 1, this.saved.cy);
           this.style = cloneStyle(this.saved.style);
+          this._internedStyle = internStyle(this.style);
           break;
         case "m":
           this._handleSgr(
@@ -559,7 +639,7 @@
           cy: this.cy,
           scrollTop: this.scrollTop,
           scrollBottom: this.scrollBottom,
-          style: cloneStyle(this.style),
+          style: this._internedStyle,
         };
         this.grid = this._newGrid(this.cols, this.rows);
         this.cx = 0;
@@ -567,8 +647,7 @@
         this.scrollTop = 0;
         this.scrollBottom = this.rows - 1;
         this.inAltScreen = true;
-        this._fullDirty = true;
-        this._markAllDirty();
+        this._markAllRowsDirty();
       } else if (!enable && this.inAltScreen) {
         this.grid = this.altGrid || this._newGrid(this.cols, this.rows);
         this.altGrid = null;
@@ -580,11 +659,11 @@
           this.scrollTop = 0;
           this.scrollBottom = this.rows - 1;
           this.style = cloneStyle(this.altState.style);
+          this._internedStyle = internStyle(this.style);
           this.altState = null;
         }
         this.inAltScreen = false;
-        this._fullDirty = true;
-        this._markAllDirty();
+        this._markAllRowsDirty();
       }
     }
 
@@ -637,12 +716,17 @@
           }
         }
       }
+      this._internedStyle = internStyle(this.style);
     }
 
     _scheduleRender() {
       this._dirty = true;
       if (this._rafId) return;
-      this._rafId = window.requestAnimationFrame(() => {
+      const raf =
+        typeof globalThis.requestAnimationFrame === "function"
+          ? globalThis.requestAnimationFrame.bind(globalThis)
+          : (cb) => setTimeout(cb, 0);
+      this._rafId = raf(() => {
         this._rafId = 0;
         if (this._dirty) {
           this._dirty = false;
@@ -651,9 +735,8 @@
       });
     }
 
-    _renderRow(row, cursorCol) {
-      const div = document.createElement("div");
-      div.className = "vt-row";
+    _populateRow(div, row, cursorCol) {
+      const doc = this._doc();
       let lastNonBlank = row.length - 1;
       if (cursorCol < 0) {
         while (lastNonBlank >= 0) {
@@ -688,26 +771,18 @@
         return div;
       }
 
+      const frag = doc.createDocumentFragment();
       let runText = "";
-      let runKey = null;
       let runStyle = null;
       let runCursor = false;
 
       const flush = () => {
         if (!runText) return;
-        const isPlain =
-          !runCursor &&
-          !runStyle.fg &&
-          !runStyle.bg &&
-          !runStyle.bold &&
-          !runStyle.dim &&
-          !runStyle.italic &&
-          !runStyle.underline &&
-          !runStyle.inverse;
+        const isPlain = !runCursor && runStyle === DEFAULT_STYLE;
         if (isPlain) {
-          div.appendChild(document.createTextNode(runText));
+          frag.appendChild(doc.createTextNode(runText));
         } else {
-          const span = document.createElement("span");
+          const span = doc.createElement("span");
           let fg = runStyle.fg;
           let bg = runStyle.bg;
           if (runStyle.inverse || runCursor) {
@@ -722,96 +797,162 @@
           if (runStyle.italic) span.style.fontStyle = "italic";
           if (runStyle.underline) span.style.textDecoration = "underline";
           span.textContent = runText;
-          div.appendChild(span);
+          frag.appendChild(span);
         }
         runText = "";
       };
 
       for (let c = 0; c <= lastNonBlank; c += 1) {
-        const cell = row[c] || blankCell();
+        const cell = row[c] || DEFAULT_BLANK_CELL;
         const isCursor = c === cursorCol;
-        const key = `${styleKey(cell.style)}|${isCursor ? 1 : 0}`;
-        if (key !== runKey) {
+        if (cell.style !== runStyle || isCursor !== runCursor) {
           flush();
-          runKey = key;
           runStyle = cell.style;
           runCursor = isCursor;
         }
         runText += cell.ch;
       }
       flush();
+      div.replaceChildren(frag);
       return div;
     }
 
+    _ensureDom() {
+      if (
+        this._scrollbackEl &&
+        this._scrollbackEl.parentNode === this.el &&
+        this._viewportEl &&
+        this._viewportEl.parentNode === this.el
+      ) {
+        return;
+      }
+      const doc = this._doc();
+      this._scrollbackEl = doc.createElement("div");
+      this._scrollbackEl.className = "vt-scrollback";
+      this._viewportEl = doc.createElement("div");
+      this._viewportEl.className = "vt-viewport";
+      this.el.replaceChildren(this._scrollbackEl, this._viewportEl);
+
+      this._pendingScrollback.length = 0;
+      this._scrollbackReset = false;
+      if (this.scrollback.length > 0) {
+        const sbFrag = doc.createDocumentFragment();
+        for (let i = 0; i < this.scrollback.length; i += 1) {
+          const div = doc.createElement("div");
+          div.className = "vt-row";
+          this._populateRow(div, this.scrollback[i], -1);
+          sbFrag.appendChild(div);
+        }
+        this._scrollbackEl.appendChild(sbFrag);
+      }
+
+      this._rowEls = [];
+      for (let r = 0; r < this.rows; r += 1) {
+        const div = doc.createElement("div");
+        div.className = "vt-row";
+        this._rowEls.push(div);
+        this._viewportEl.appendChild(div);
+      }
+      this._markAllRowsDirty();
+      this._prevCursorRow = -1;
+      this._prevCursorCol = -1;
+    }
+
     renderNow() {
-      // Ensure previous and current cursor rows always repaint when cursor moves or toggles.
-      if (this._lastCursorRow >= 0 && this._lastCursorRow < this.rows) {
-        this._dirtyRows[this._lastCursorRow] = 1;
-      }
-      const nextCursorRow = this.cursorVisible ? this.cy : -1;
-      if (nextCursorRow >= 0 && nextCursorRow < this.rows) {
-        this._dirtyRows[nextCursorRow] = 1;
-      }
-      this._lastCursorRow = nextCursorRow;
+      if (!this.el) return;
+      const doc = this._doc();
 
-      this._scrollbackEl.style.display = this.inAltScreen ? "none" : "block";
+      // Measure scroll position BEFORE mutating DOM so we respect user scrollback.
+      const scrollThreshold = 24;
+      const wasAtBottom =
+        this._forceScrollToBottom ||
+        this.el.scrollHeight <= this.el.clientHeight ||
+        this.el.scrollTop + this.el.clientHeight >=
+          this.el.scrollHeight - scrollThreshold;
 
-      if (this._fullDirty) {
-        this._fullDirty = false;
-        this._pendingScrollback = [];
-        if (!this.inAltScreen) {
-          const sbFrag = document.createDocumentFragment();
-          for (let i = 0; i < this.scrollback.length; i += 1) {
-            sbFrag.appendChild(this._renderRow(this.scrollback[i], -1));
-          }
-          this._scrollbackEl.replaceChildren(sbFrag);
-        } else {
+      this._ensureDom();
+
+      // Sync scrollback container incrementally.
+      if (this._scrollbackReset) {
+        this._scrollbackEl.replaceChildren();
+        this._scrollbackReset = false;
+      }
+      if (this._pendingScrollback.length > 0) {
+        if (this._pendingScrollback.length >= this.maxScrollback) {
           this._scrollbackEl.replaceChildren();
         }
-        const vpFrag = document.createDocumentFragment();
-        this._rowEls = new Array(this.rows);
-        for (let r = 0; r < this.rows; r += 1) {
-          const cursorCol = r === nextCursorRow ? this.cx : -1;
-          const el = this._renderRow(this.grid[r], cursorCol);
-          this._rowEls[r] = el;
-          vpFrag.appendChild(el);
-          this._dirtyRows[r] = 0;
+        const sbFrag = doc.createDocumentFragment();
+        for (let i = 0; i < this._pendingScrollback.length; i += 1) {
+          const div = doc.createElement("div");
+          div.className = "vt-row";
+          this._populateRow(div, this._pendingScrollback[i], -1);
+          sbFrag.appendChild(div);
         }
-        this._viewportEl.replaceChildren(vpFrag);
-      } else {
-        if (!this.inAltScreen && this._pendingScrollback.length > 0) {
-          const sbFrag = document.createDocumentFragment();
-          for (let i = 0; i < this._pendingScrollback.length; i += 1) {
-            sbFrag.appendChild(this._renderRow(this._pendingScrollback[i], -1));
-          }
-          this._pendingScrollback = [];
-          this._scrollbackEl.appendChild(sbFrag);
-          while (this._scrollbackEl.childNodes.length > this.maxScrollback) {
-            this._scrollbackEl.removeChild(this._scrollbackEl.firstChild);
-          }
+        this._pendingScrollback.length = 0;
+        this._scrollbackEl.appendChild(sbFrag);
+        while (this._scrollbackEl.childNodes.length > this.maxScrollback) {
+          this._scrollbackEl.removeChild(this._scrollbackEl.firstChild);
         }
-        for (let r = 0; r < this.rows; r += 1) {
-          if (!this._dirtyRows[r]) continue;
-          this._dirtyRows[r] = 0;
-          const cursorCol = r === nextCursorRow ? this.cx : -1;
-          const nextEl = this._renderRow(this.grid[r], cursorCol);
-          const prevEl = this._rowEls[r];
-          if (prevEl && prevEl.parentNode === this._viewportEl) {
-            this._viewportEl.replaceChild(nextEl, prevEl);
-          } else {
-            this._viewportEl.appendChild(nextEl);
-          }
-          this._rowEls[r] = nextEl;
+      }
+      this._scrollbackEl.hidden = this.inAltScreen;
+      this._scrollbackEl.style.display = this.inAltScreen ? "none" : "";
+
+      // Sync active row div count.
+      while (this._rowEls.length < this.rows) {
+        const div = doc.createElement("div");
+        div.className = "vt-row";
+        this._rowEls.push(div);
+        this._viewportEl.appendChild(div);
+        this._markRowDirty(this._rowEls.length - 1);
+      }
+      while (this._rowEls.length > this.rows) {
+        const removed = this._rowEls.pop();
+        if (removed && removed.parentNode === this._viewportEl) {
+          this._viewportEl.removeChild(removed);
         }
       }
 
-      if (!this.inAltScreen) {
-        this.el.scrollTop = this.el.scrollHeight;
-      } else {
+      // Mark old and new cursor rows dirty if cursor moved or visibility changed.
+      const curRow = this.cursorVisible ? this.cy : -1;
+      const curCol = this.cursorVisible ? this.cx : -1;
+      if (
+        curRow !== this._prevCursorRow ||
+        curCol !== this._prevCursorCol ||
+        this.cursorVisible !== this._prevCursorVisible
+      ) {
+        this._markRowDirty(this._prevCursorRow);
+        this._markRowDirty(curRow);
+      }
+
+      // Re-render only dirty active rows in place.
+      for (let r = 0; r < this.rows; r += 1) {
+        if (!this._dirtyRows[r]) continue;
+        this._dirtyRows[r] = 0;
+        const cursorCol = this.cursorVisible && r === this.cy ? this.cx : -1;
+        this._populateRow(this._rowEls[r], this.grid[r], cursorCol);
+      }
+
+      this._prevCursorRow = curRow;
+      this._prevCursorCol = curCol;
+      this._prevCursorVisible = this.cursorVisible;
+
+      const exitedAlt = this._wasInAltScreen && !this.inAltScreen;
+      this._wasInAltScreen = this.inAltScreen;
+      this._forceScrollToBottom = false;
+
+      if (this.inAltScreen) {
         this.el.scrollTop = 0;
+      } else if (wasAtBottom || exitedAlt) {
+        this.el.scrollTop = this.el.scrollHeight;
       }
     }
   }
 
-  window.VT100Terminal = VT100Terminal;
+  globalThis.VT100Terminal = VT100Terminal;
+  if (typeof window !== "undefined") {
+    window.VT100Terminal = VT100Terminal;
+  }
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { VT100Terminal };
+  }
 })();

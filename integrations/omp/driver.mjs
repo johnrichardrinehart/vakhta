@@ -8,7 +8,10 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { casGetToFile, casPutFile } from "./client.mjs";
-import { writeNativeSessionMirror } from "./session-mirror.mjs";
+import {
+  sanitizeSessionFileName,
+  writeNativeSessionMirror,
+} from "./session-mirror.mjs";
 
 const BLOB_SHA256_RE = /blob:sha256:([0-9a-fA-F]{64})/g;
 
@@ -106,10 +109,6 @@ export async function uploadBlobsToCas(
     }
   }
   return { uploaded, failed };
-}
-
-function sanitizeSessionFileName(sessionId) {
-  return String(sessionId || "session").replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
 function findSessionHeaderIndex(lines) {

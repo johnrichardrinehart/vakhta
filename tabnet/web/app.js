@@ -7,8 +7,6 @@
   const state = {
     ticket: null,
     ticketInfo: null,
-    wasmApi: null,
-    relayHandle: null,
     ttlTimer: null,
     knock: null,
     knockSse: null,
@@ -18,13 +16,15 @@
     guestShellActive: false,
     guestDecoder: null,
     guestBootGen: 0,
-    shellExplicitClose: false,
     vt: null,
     isComposing: false,
     lastComposedValue: "",
     ctrlArmed: false,
     altArmed: false,
-    suppressBeforeInputUntil: 0,
+    lastSentCols: 0,
+    lastSentRows: 0,
+    resizeTimer: null,
+    glyphMetrics: null,
   };
 
   const els = {
@@ -240,75 +240,6 @@
     flashProfileStatus(`Deleted profile "${name}"`);
   });
 
-  // ---- WASM Blind Relay ----
-
-  async function initWasm() {
-    if (typeof Go === "undefined") return null;
-    try {
-      const go = new Go();
-      const readyPromise = new Promise((resolve) => {
-        window.__vakhtaTabnetReady = (api) => resolve(api);
-      });
-      const resp = await fetch("/tabnet/tabnet.wasm");
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      let result;
-      if (WebAssembly.instantiateStreaming) {
-        try {
-          result = await WebAssembly.instantiateStreaming(
-            resp.clone(),
-            go.importObject,
-          );
-        } catch (_) {
-          const bytes = await resp.arrayBuffer();
-          result = await WebAssembly.instantiate(bytes, go.importObject);
-        }
-      } else {
-        const bytes = await resp.arrayBuffer();
-        result = await WebAssembly.instantiate(bytes, go.importObject);
-      }
-      go.run(result.instance);
-      const api = await Promise.race([
-        readyPromise,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("WASM init timeout")), 5000),
-        ),
-      ]);
-      state.wasmApi = api;
-      return api;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function connectBlindRelay() {
-    if (!state.ticket) return;
-    if (state.relayHandle) {
-      try {
-        state.relayHandle.close();
-      } catch (_) {}
-      state.relayHandle = null;
-    }
-    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${wsProto}//${location.host}/ws/udp?ticket=${encodeURIComponent(state.ticket)}`;
-    const maxBytes =
-      (state.ticketInfo && state.ticketInfo.max_bytes) || 16 * 1024 * 1024;
-
-    if (
-      state.wasmApi &&
-      typeof state.wasmApi.connectBlindRelay === "function"
-    ) {
-      state.relayHandle = state.wasmApi.connectBlindRelay(wsUrl, maxBytes, {
-        onStatus: () => {},
-        onMetrics: () => {},
-        onFrame: () => {},
-      });
-    } else {
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = "arraybuffer";
-      state.relayHandle = { close: () => ws.close(1000, "tab closed") };
-    }
-  }
-
   function startTtlCountdown(expiresAtMs) {
     if (state.ttlTimer) clearInterval(state.ttlTimer);
     if (!expiresAtMs) {
@@ -481,7 +412,7 @@
       sendShellInput(applyArmedModifiersToText(normalized));
     }
 
-    if (forceReset || !state.isComposing || /[\r\n ]$/.test(current)) {
+    if (forceReset || !state.isComposing) {
       resetInputBuffer();
     } else {
       state.lastComposedValue = current;
@@ -498,28 +429,88 @@
     }
   }
 
-  function syncViewportHeight() {
+  function scheduleShellResize(delayMs = 60) {
+    if (state.resizeTimer) clearTimeout(state.resizeTimer);
+    state.resizeTimer = setTimeout(() => {
+      state.resizeTimer = null;
+      sendShellResize();
+    }, delayMs);
+  }
+
+  function syncViewportHeight(immediate = false) {
     if (window.visualViewport) {
       document.documentElement.style.setProperty(
         "--app-height",
         `${Math.floor(window.visualViewport.height)}px`,
       );
     }
-    sendShellResize();
-    if (!els.shellView.hidden) {
-      els.terminalScreen.scrollTop = els.terminalScreen.scrollHeight;
+    if (immediate) {
+      if (state.resizeTimer) {
+        clearTimeout(state.resizeTimer);
+        state.resizeTimer = null;
+      }
+      sendShellResize();
+    } else {
+      scheduleShellResize(60);
     }
+  }
+
+  function measureGlyphMetrics() {
+    if (state.glyphMetrics) return state.glyphMetrics;
+    const fallback = { width: 7.6, height: 18 };
+    if (!els.terminalScreen || els.shellView.hidden) return fallback;
+    try {
+      const probe = document.createElement("span");
+      probe.textContent = "MMMMMMMMMM";
+      probe.style.position = "absolute";
+      probe.style.visibility = "hidden";
+      probe.style.pointerEvents = "none";
+      probe.style.whiteSpace = "pre";
+      probe.style.padding = "0";
+      probe.style.margin = "0";
+      probe.style.border = "0";
+      probe.style.lineHeight = "1.42";
+      els.terminalScreen.appendChild(probe);
+      const rect = probe.getBoundingClientRect();
+      probe.remove();
+      const width = rect.width / 10;
+      const height = rect.height;
+      if (
+        Number.isFinite(width) &&
+        width >= 4 &&
+        width <= 30 &&
+        Number.isFinite(height) &&
+        height >= 8 &&
+        height <= 48
+      ) {
+        state.glyphMetrics = { width, height };
+        return state.glyphMetrics;
+      }
+    } catch (_) {}
+    return fallback;
   }
 
   function estimateTerminalDims() {
     const rect = els.terminalScreen.getBoundingClientRect();
+    const glyph = measureGlyphMetrics();
+    let padX = 20;
+    let padY = 16;
+    try {
+      const cs = getComputedStyle(els.terminalScreen);
+      const px =
+        (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const py =
+        (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      if (px > 0) padX = px;
+      if (py > 0) padY = py;
+    } catch (_) {}
     const cols = Math.max(
       40,
-      Math.min(240, Math.floor((rect.width - 20) / 7.6) || 100),
+      Math.min(240, Math.floor((rect.width - padX) / glyph.width) || 100),
     );
     const rows = Math.max(
       12,
-      Math.min(90, Math.floor((rect.height - 16) / 18) || 30),
+      Math.min(90, Math.floor((rect.height - padY) / glyph.height) || 30),
     );
     return { cols, rows };
   }
@@ -548,15 +539,23 @@
 
   function sendShellInput(data) {
     if (!state.guestWorker || !state.guestShellActive) return;
+    if (state.vt && typeof state.vt.scrollToBottom === "function") {
+      state.vt.scrollToBottom();
+    }
     state.guestWorker.postMessage({ type: "pty-input", data });
   }
 
-  function sendShellResize() {
+  function sendShellResize(force = false) {
     if (els.shellView.hidden) return;
     const { cols, rows } = estimateTerminalDims();
     const vt = ensureVt();
     if (vt) vt.resize(cols, rows);
     if (!state.guestWorker || !state.guestShellActive) return;
+    if (!force && cols === state.lastSentCols && rows === state.lastSentRows) {
+      return;
+    }
+    state.lastSentCols = cols;
+    state.lastSentRows = rows;
     state.guestWorker.postMessage({ type: "pty-resize", cols, rows });
   }
 
@@ -579,6 +578,10 @@
           if (msg.bootGen !== state.guestBootGen) return;
           if (msg.status === "reconnecting") {
             setConnStatus("pending", "Relay reconnecting…");
+          } else if (msg.status === "expired") {
+            setConnStatus("err", "Relay ticket expired");
+          } else if (msg.status === "quota") {
+            setConnStatus("err", "Relay quota exceeded");
           } else if (msg.status === "open" && state.guestShellActive) {
             setConnStatus("live");
           }
@@ -586,13 +589,15 @@
         case "shell-started":
           if (msg.bootGen !== state.guestBootGen) return;
           state.guestShellActive = true;
+          state.lastSentCols = 0;
+          state.lastSentRows = 0;
           state.guestDecoder = new TextDecoder("utf-8", { fatal: false });
           if (state.ticket) {
             setConnStatus("live");
           } else {
             setConnStatus("err", "Local (offline)");
           }
-          sendShellResize();
+          sendShellResize(true);
           focusTerminal();
           break;
         case "pty-output":
@@ -650,11 +655,12 @@
     return worker;
   }
 
-  function closeGuestVm(explicit, skipPrewarm = false) {
-    state.shellExplicitClose = Boolean(explicit);
+  function closeGuestVm(shouldPrewarm = false) {
     state.guestBootGen += 1;
     state.guestShellActive = false;
     state.guestDecoder = null;
+    state.lastSentCols = 0;
+    state.lastSentRows = 0;
     const worker = state.guestWorker;
     state.guestWorker = null;
     state.guestWorkerReady = false;
@@ -666,7 +672,7 @@
         worker.terminate();
       } catch (_) {}
     }
-    if (explicit && !skipPrewarm) {
+    if (shouldPrewarm) {
       try {
         ensureGuestWorker();
       } catch (_) {}
@@ -697,7 +703,6 @@
 
   async function bootInTabLinux(requestId, grantToken, fallbackRelayTicket) {
     if (!requestId || !grantToken) return;
-    state.shellExplicitClose = false;
     state.guestBootGen += 1;
     state.guestShellActive = false;
     state.guestDecoder = null;
@@ -817,7 +822,6 @@
         ? reqView.granted_session_ids
         : null,
       expiresAtMs: reqView.grant_expires_at_ms || 0,
-      graceSecs: reqView.reconnect_grace_secs || 30,
     };
 
     if (reqView.partial_grant_warning) {
@@ -852,7 +856,7 @@
     renderPermissionsPopover();
     startTtlCountdown(expiresAtMs);
     bootInTabLinux(reqView.request_id, grantToken, relayTicket);
-    syncViewportHeight();
+    syncViewportHeight(true);
     focusTerminal();
   }
 
@@ -860,20 +864,13 @@
     closeKnockWaiting();
     closeGuestVm(true);
     sendKnockDisconnectBeacon();
-    if (state.relayHandle) {
-      try {
-        state.relayHandle.close();
-      } catch (_) {}
-      state.relayHandle = null;
-    }
-    if (state.wasmApi && typeof state.wasmApi.closeAll === "function") {
-      try {
-        state.wasmApi.closeAll();
-      } catch (_) {}
-    }
     if (state.ttlTimer) {
       clearInterval(state.ttlTimer);
       state.ttlTimer = null;
+    }
+    if (state.resizeTimer) {
+      clearTimeout(state.resizeTimer);
+      state.resizeTimer = null;
     }
 
     state.ticket = null;
@@ -968,7 +965,6 @@
         claimSecret,
         grantToken: null,
         expiresAtMs: reqView.expires_at_ms,
-        graceSecs: reqView.reconnect_grace_secs || 30,
       };
 
       els.knockCard.hidden = true;
@@ -1064,7 +1060,6 @@
       const code = ev.key.toUpperCase().charCodeAt(0) - 64;
       if (code >= 1 && code <= 26) {
         ev.preventDefault();
-        state.suppressBeforeInputUntil = Date.now() + 40;
         let out = String.fromCharCode(code);
         if (ev.altKey || state.altArmed) out = `\x1b${out}`;
         state.ctrlArmed = false;
@@ -1092,7 +1087,6 @@
     };
     if (special[ev.key]) {
       ev.preventDefault();
-      state.suppressBeforeInputUntil = Date.now() + 40;
       let seq = special[ev.key];
       if (state.altArmed) {
         seq = `\x1b${seq}`;
@@ -1107,7 +1101,6 @@
       resetInputBuffer();
     } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
-      state.suppressBeforeInputUntil = Date.now() + 40;
       let out = ev.key;
       if (ev.altKey || state.altArmed) {
         out = `\x1b${out}`;
@@ -1127,11 +1120,6 @@
       state.lastComposedValue = els.terminalInput.value;
     });
 
-    els.terminalInput.addEventListener("compositionupdate", () => {
-      if (els.shellView.hidden) return;
-      flushTerminalInputDiff(false);
-    });
-
     els.terminalInput.addEventListener("compositionend", () => {
       state.isComposing = false;
       flushTerminalInputDiff(true);
@@ -1139,7 +1127,6 @@
 
     els.terminalInput.addEventListener("beforeinput", (ev) => {
       if (els.shellView.hidden) return;
-      if (Date.now() < state.suppressBeforeInputUntil) return;
       if (!state.guestShellActive) return;
       if (
         ev.inputType === "deleteContentBackward" &&
@@ -1159,10 +1146,6 @@
 
     els.terminalInput.addEventListener("input", () => {
       if (els.shellView.hidden) return;
-      if (Date.now() < state.suppressBeforeInputUntil) {
-        resetInputBuffer();
-        return;
-      }
       flushTerminalInputDiff(false);
     });
   }
@@ -1244,7 +1227,7 @@
     if (text) {
       ev.preventDefault();
       sendShellInput(text);
-      if (els.terminalInput) els.terminalInput.value = "";
+      resetInputBuffer();
     }
   });
 
@@ -1293,25 +1276,21 @@
 
   window.addEventListener("pagehide", () => {
     closeKnockWaiting();
-    closeGuestVm(true, true);
+    closeGuestVm(false);
     sendKnockDisconnectBeacon();
-    if (state.relayHandle) {
-      try {
-        state.relayHandle.close();
-      } catch (_) {}
-    }
-    if (state.wasmApi && typeof state.wasmApi.closeAll === "function") {
-      try {
-        state.wasmApi.closeAll();
-      } catch (_) {}
-    }
   });
+
+  if (document.fonts?.ready) {
+    document.fonts.ready.then(() => {
+      state.glyphMetrics = null;
+      sendShellResize();
+    });
+  }
 
   async function boot() {
     try {
       ensureGuestWorker();
     } catch (_) {}
-    await initWasm();
 
     // Restore saved browser-local profiles and auto-load last used profile.
     let lastProfile = "";
