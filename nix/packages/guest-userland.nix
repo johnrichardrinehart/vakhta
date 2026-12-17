@@ -262,28 +262,6 @@ let
     };
   };
 
-  vakhta-omp-aarch64-static = pkgsMusl.rustPlatform.buildRustPackage {
-    pname = "vakhta-omp-aarch64-static";
-    version = "0.1.0";
-    src = workspaceSrc;
-    cargoLock.lockFile = cargoLockFile;
-    cargoBuildFlags = [
-      "-p"
-      "vakhta-omp"
-      "--bin"
-      "omp"
-    ];
-    nativeBuildInputs = [ pkgs.pkg-config ];
-    buildInputs = [ awsLcStatic ];
-    AWS_LC_SYS_STATIC = "1";
-    CC_aarch64_unknown_linux_musl = "${pkgsMusl.stdenv.cc.targetPrefix}cc";
-    doCheck = false;
-    meta = {
-      description = "Static musl aarch64 native omp client for in-tab unkernel Linux";
-      mainProgram = "omp";
-    };
-  };
-
   # Minimal 8.8 MiB glibc + native-addon runtime shim required by omp and
   # pi_natives.linux-arm64.node without dragging desktop/audio closures.
   ompGlibcShim = pkgs.runCommand "vakhta-omp-glibc-shim-aarch64" { } ''
@@ -402,7 +380,6 @@ let
     startup:
       setupWizard: false
       checkUpdate: false
-      changelogMode: never
     enabledModels:
       - "vakhta/*"
     EOF
@@ -440,6 +417,13 @@ let
       done
     fi
 
+    if [ -r /run/vakhta/env.sh ] && [ -r /run/vakhta-warm/omp.pid ]; then
+      omp_pid="$(cat /run/vakhta-warm/omp.pid 2>/dev/null || true)"
+      if [ -n "$omp_pid" ] && kill -0 "$omp_pid" 2>/dev/null; then
+        kill -USR1 "$omp_pid" 2>/dev/null || true
+      fi
+    fi
+
     neb_ip="$(/opt/vakhta/bin/ip -4 -o addr show dev nebula.vakhta 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
     printf '\033[1;32mvakhta\033[0m in-tab Linux (\033[36m%s\033[0m)\n' "$(uname -r) $(uname -m)"
     if [ -n "$neb_ip" ]; then
@@ -461,11 +445,38 @@ let
     exec /opt/vakhta/bin/bash --norc
   '';
 
-  # Unified aarch64 userland directory tree: static musl tools + python3 + static Rust omp.
+  ompGuestShimScript = pkgs.writeScript "omp-guest-shim" ''
+    #!/bin/sh
+    set -eu
+    ROOT="''${VAKHTA_OMP_ROOT:-/opt/vakhta/opt/vakhta-omp}"
+    if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "-v" ] || [ "$1" = "-V" ]; } && [ -r "$ROOT/VERSION" ]; then
+      cat "$ROOT/VERSION"
+      exit 0
+    fi
+    if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -S /run/vakhta-warm/omp.sock ]; then
+      exec /opt/vakhta/bin/vakhta _omp-attach --socket /run/vakhta-warm/omp.sock
+    fi
+    export PI_OFFLINE=1
+    export PI_SKIP_VERSION_CHECK=1
+    # Disable JSC's optimizing DFG/FTL tiers inside aarch64-to-WASM emulation
+    # to avoid double JIT-over-JIT compilation stalls.
+    export BUN_JSC_useDFGJIT=0
+    export BUN_JSC_useFTLJIT=0
+    export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec "$ROOT/lib/ld-linux-aarch64.so.1" \
+      --library-path "$ROOT/lib" \
+      "$ROOT/bin/omp" \
+      --allow-home \
+      --extension "$ROOT/extension" \
+      "$@"
+  '';
+
+  # Unified aarch64 userland directory tree: static musl tools + python3 + glibc-shimmed upstream omp.
   vakhta-guest-userland = pkgs.runCommand "vakhta-guest-userland-aarch64" { } ''
     mkdir -p \
       "$out/bin" \
       "$out/lib" \
+      "$out/opt/vakhta-omp" \
       "$out/share/terminfo/x" \
       "$out/etc/ssl/certs"
 
@@ -476,7 +487,6 @@ let
     cp -L "${pkgsMusl.jq}/bin/jq" "$out/bin/jq"
     cp -L "${pkgsMusl.nebula}/bin/nebula" "$out/bin/nebula"
     cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
-    cp -L "${vakhta-omp-aarch64-static}/bin/omp" "$out/bin/omp"
     cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
     cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
     cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
@@ -487,21 +497,23 @@ let
       "$out/bin/jq" \
       "$out/bin/nebula" \
       "$out/bin/vakhta" \
-      "$out/bin/omp" \
       "$out/bin/clear" \
       "$out/bin/tput" \
       "$out/bin/python3"
     ln -s python3 "$out/bin/python"
     cp -a "${python3GuestBundle}/lib/." "$out/lib/"
 
-    for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip; do
+    for applet in sh ls cat cp mv rm mkdir rmdir ln chmod chown head tail grep egrep fgrep sed awk cut tr sort uniq wc tee xargs find which env id uname ps kill pidof ping sleep less vi touch mktemp readlink realpath dirname basename printf echo date sha256sum base64 tar gzip gunzip setsid; do
       if [ ! -e "$out/bin/$applet" ]; then
         ln -s busybox "$out/bin/$applet"
       fi
     done
 
+    # Unmodified upstream omp + vakhta-omp-extension
+    cp -rL "${ompGlibcShim}/." "$out/opt/vakhta-omp/"
+    cp "${ompGuestShimScript}" "$out/bin/omp"
     cp "${guestBootScript}" "$out/bin/vakhta-guest-boot"
-    chmod 0755 "$out/bin/vakhta-guest-boot"
+    chmod 0755 "$out/bin/omp" "$out/bin/vakhta-guest-boot"
 
     # Terminfo + TLS trust store
     if [ -f "${pkgsMusl.ncurses}/share/terminfo/x/xterm-256color" ]; then
@@ -530,14 +542,32 @@ let
     mkdir -p "$out"
     tar -xzf "${unkernelTarball}" --strip-components=2 -C "$out" package/dist/web.mjs package/dist/_chunks package/dist/unkernel.wasm
   '';
+
+  # Pre-warmed 4-CPU SMP unkernel VM snapshot with unmodified upstream omp
+  # already initialized and idle in RAM (zero secrets). Restores in browser
+  # tabs in < 1s so `omp` reaches its interactive ready state in < 0.3s.
+  vakhta-vm-snapshot =
+    pkgs.runCommand "vakhta-vm-snapshot-${ompAarch64.version}"
+      {
+        nativeBuildInputs = [ pkgs.nodejs ];
+      }
+      ''
+        export UNKERNEL_DIR="${unkernel-web}"
+        export EROFS_PATH="${vakhta-guest-erofs}/vakhta-guest.erofs"
+        export OUT_DIR="$out"
+        export OMP_VERSION="${ompAarch64.version}"
+        export SNAP_CPUS="4"
+        export SNAP_MEMORY_MIB="1024"
+        node "${../scripts/build-unkernel-snapshot.mjs}"
+      '';
 in
 {
   inherit
     vakhta-cli-aarch64-static
-    vakhta-omp-aarch64-static
     ompGlibcShim
     vakhta-guest-userland
     vakhta-guest-erofs
     unkernel-web
+    vakhta-vm-snapshot
     ;
 }

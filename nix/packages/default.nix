@@ -177,6 +177,8 @@
               mkdir -p "$out/unkernel"
               cp -rL "${guestUserland.unkernel-web}/." "$out/unkernel/"
               ln -s "${guestUserland.vakhta-guest-erofs}/vakhta-guest.erofs" "$out/vakhta-guest.erofs"
+              ln -s "${guestUserland.vakhta-vm-snapshot}/vakhta-vm.snap.gz" "$out/vakhta-vm.snap.gz"
+              ln -s "${guestUserland.vakhta-vm-snapshot}/vakhta-vm.snap.meta.json" "$out/vakhta-vm.snap.meta.json"
             ''}
             runHook postInstall
           '';
@@ -259,11 +261,11 @@
           ;
         inherit (guestUserland)
           vakhta-cli-aarch64-static
-          vakhta-omp-aarch64-static
           ompGlibcShim
           vakhta-guest-userland
           vakhta-guest-erofs
           unkernel-web
+          vakhta-vm-snapshot
           ;
 
         vakhta-vm = import ../vm {

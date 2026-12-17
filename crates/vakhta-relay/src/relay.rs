@@ -1376,10 +1376,20 @@ async fn handle_tabnet_asset(
             if let Ok(meta) = file.metadata().await {
                 if meta.is_file() {
                     let total_len = meta.len();
-                    let extra_headers = "Accept-Ranges: bytes\r\n\
+                    let cache_header = if rel_path == Path::new("vakhta-vm.snap.meta.json") {
+                        "Cache-Control: no-store\r\n"
+                    } else if req.target.contains("?v=") {
+                        "Cache-Control: public, max-age=31536000, immutable\r\n"
+                    } else {
+                        ""
+                    };
+                    let extra_headers = format!(
+                        "Accept-Ranges: bytes\r\n\
+                        {cache_header}\
                         Cross-Origin-Opener-Policy: same-origin\r\n\
                         Cross-Origin-Embedder-Policy: require-corp\r\n\
-                        Cross-Origin-Resource-Policy: same-origin\r\n";
+                        Cross-Origin-Resource-Policy: same-origin\r\n"
+                    );
 
                     if let Some(rh) = range_header {
                         match parse_single_byte_range(rh, total_len) {

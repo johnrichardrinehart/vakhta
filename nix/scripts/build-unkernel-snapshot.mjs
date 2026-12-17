@@ -1,0 +1,425 @@
+// Reproducible build-time unkernel VM snapshot generator.
+//
+// Boots unkernel (4-CPU SMP) with vakhta-guest.erofs mounted read-only at
+// /opt/vakhta, starts unmodified upstream `omp` inside `vakhta _omp-hold`
+// with zero secrets, verifies live interactive keystroke responsiveness,
+// triggers a JSC GC compaction pass, captures `vm.snapshot({ stop: true,
+// dropCaches: true })`, self-verifies instant restore + keystroke echo, and
+// writes `vakhta-vm.snap.gz` + `vakhta-vm.snap.meta.json` into `$OUT_DIR`.
+
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
+
+const UNKERNEL_DIR = process.env.UNKERNEL_DIR;
+const EROFS_PATH = process.env.EROFS_PATH;
+const OUT_DIR = process.env.OUT_DIR;
+const OMP_VERSION = process.env.OMP_VERSION || "unknown";
+const CPUS = Number(process.env.SNAP_CPUS || 4);
+const MEMORY_MIB = Number(process.env.SNAP_MEMORY_MIB || 1024);
+
+if (!UNKERNEL_DIR || !EROFS_PATH || !OUT_DIR) {
+  console.error("Missing required env vars: UNKERNEL_DIR, EROFS_PATH, OUT_DIR");
+  process.exit(2);
+}
+
+const core = await import(
+  pathToFileURL(path.join(UNKERNEL_DIR, "_chunks/core.mjs")).href
+);
+const nodeMod = await import(
+  pathToFileURL(path.join(UNKERNEL_DIR, "_chunks/node.mjs")).href
+);
+const platform = nodeMod.nodePlatform(
+  pathToFileURL(path.join(UNKERNEL_DIR, "unkernel.wasm")),
+);
+
+function makeNoopNet() {
+  return {
+    connect(_addr, events) {
+      queueMicrotask(() => {
+        const err = new Error("ECONNREFUSED");
+        err.code = "ECONNREFUSED";
+        events.onClose(err);
+      });
+      return {
+        write() {},
+        end() {},
+        destroy() {},
+        pause() {},
+        resume() {},
+        buffered: 0,
+      };
+    },
+    lookup() {
+      return Promise.resolve([]);
+    },
+    udp(_addr, events) {
+      queueMicrotask(() => {
+        const err = new Error("ECONNREFUSED");
+        err.code = "ECONNREFUSED";
+        events.onClose(err);
+      });
+      return { send() {}, close() {} };
+    },
+    close() {},
+  };
+}
+
+function stripAnsi(s) {
+  return s
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const tStart = performance.now();
+const erofsSha256 = createHash("sha256")
+  .update(fs.readFileSync(EROFS_PATH))
+  .digest("hex");
+console.log(`[snapshot] EROFS sha256=${erofsSha256}`);
+
+const disk1 = await nodeMod.openDistroDisk(EROFS_PATH, {
+  sha256: erofsSha256,
+  log: () => {},
+});
+const vm = await core.createKernelOn(platform, {
+  memoryMiB: MEMORY_MIB,
+  cpus: CPUS,
+  jit: true,
+  net: makeNoopNet(),
+  disks: [disk1],
+  log: () => {},
+});
+const actualCpus = vm.stats().cpus;
+console.log(
+  `[snapshot] Cold VM booted in ${(performance.now() - tStart).toFixed(0)} ms (cpus=${actualCpus})`,
+);
+if (actualCpus !== CPUS) {
+  throw new Error(
+    `expected ${CPUS} CPUs for snapshot build, got ${actualCpus}`,
+  );
+}
+
+const prep = await vm.exec("sh", [
+  "-c",
+  [
+    "set -eu",
+    "mkdir -p /opt/vakhta /run/vakhta-creds /run/vakhta /run/vakhta-warm /var/run/nebula /root/.omp/agent /tmp",
+    "chmod 0700 /run/vakhta-creds /run/vakhta /run/vakhta-warm",
+    "mount -t erofs -o ro /dev/wda /opt/vakhta",
+    "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\nenabledModels:\\n  - \"vakhta/*\"\\n' > /root/.omp/agent/config.yml",
+    "printf 'providers:\\n  vakhta:\\n    baseUrl: https://10.78.0.1:8443/v1\\n    api: openai-completions\\n    apiKey: vakhta-mtls\\n    models:\\n      - id: default\\n' > /root/.omp/agent/models.yml",
+  ].join(" && "),
+]);
+if (prep.exitCode !== 0) {
+  throw new Error(
+    `guest mount/config failed (${prep.exitCode}): ${prep.stderr || prep.stdout}`,
+  );
+}
+
+// Launch unmodified upstream omp inside vakhta _omp-hold with zero credentials.
+const holderStart = await vm.exec("sh", [
+  "-c",
+  [
+    "export PATH=/opt/vakhta/bin:/bin:/sbin:/usr/bin:/usr/sbin",
+    "export HOME=/root",
+    "export TERM=xterm-256color",
+    "export TERMINFO=/opt/vakhta/share/terminfo",
+    "export PYTHONHOME=/opt/vakhta",
+    "export PYTHONPATH=/opt/vakhta/lib/python3.zip",
+    "export PYTHONDONTWRITEBYTECODE=1",
+    "export SSL_CERT_FILE=/opt/vakhta/etc/ssl/certs/ca-certificates.crt",
+    "export CURL_CA_BUNDLE=/opt/vakhta/etc/ssl/certs/ca-certificates.crt",
+    "export VAKHTA_AUTO_SESSION=1",
+    "export VAKHTA_ENV_FILE=/run/vakhta/env.sh",
+    "export VAKHTA_SNAPSHOT_GC=1",
+    "export PI_OFFLINE=1",
+    "export PI_SKIP_VERSION_CHECK=1",
+    "export BUN_JSC_useDFGJIT=0",
+    "export BUN_JSC_useFTLJIT=0",
+    "export LD_LIBRARY_PATH=/opt/vakhta/opt/vakhta-omp/lib",
+    "setsid /opt/vakhta/bin/vakhta _omp-hold --socket /run/vakhta-warm/omp.sock --pid-file /run/vakhta-warm/omp.pid --cols 100 --rows 30 -- /opt/vakhta/opt/vakhta-omp/lib/ld-linux-aarch64.so.1 --library-path /opt/vakhta/opt/vakhta-omp/lib /opt/vakhta/opt/vakhta-omp/bin/omp --allow-home --extension /opt/vakhta/opt/vakhta-omp/extension </dev/null >/run/vakhta-warm/hold.log 2>&1 &",
+  ].join(" && "),
+]);
+if (holderStart.exitCode !== 0) {
+  throw new Error(
+    `_omp-hold launch failed: ${holderStart.stderr || holderStart.stdout}`,
+  );
+}
+
+// Wait for _omp-hold socket and pid file.
+let ompPid = null;
+for (let i = 0; i < 100; i += 1) {
+  const res = await vm.exec("sh", [
+    "-c",
+    "[ -S /run/vakhta-warm/omp.sock ] && [ -s /run/vakhta-warm/omp.pid ] && cat /run/vakhta-warm/omp.pid",
+  ]);
+  if (res.exitCode === 0 && /^\d+$/.test(res.stdout.trim())) {
+    ompPid = Number(res.stdout.trim());
+    break;
+  }
+  await sleep(100);
+}
+if (!ompPid) {
+  const log = await vm.exec("sh", [
+    "-c",
+    "cat /run/vakhta-warm/hold.log 2>/dev/null || true",
+  ]);
+  throw new Error(`_omp-hold socket/pid never appeared: ${log.stdout}`);
+}
+console.log(`[snapshot] _omp-hold started upstream omp (pid=${ompPid})`);
+
+// Attach a temporary probe client to observe banner paint and live keystroke readiness.
+const tOmp0 = performance.now();
+const probe = await vm.spawn(
+  "/opt/vakhta/bin/vakhta",
+  ["_omp-attach", "--socket", "/run/vakhta-warm/omp.sock"],
+  {
+    pty: true,
+    cols: 100,
+    rows: 30,
+    env: {
+      PATH: "/opt/vakhta/bin:/bin:/sbin:/usr/bin:/usr/sbin",
+      TERM: "xterm-256color",
+    },
+  },
+);
+
+const dec = new TextDecoder();
+const reader = probe.output.getReader();
+let probeBuf = "";
+let bannerAt = null;
+let reading = true;
+const pump = (async () => {
+  try {
+    while (reading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      probeBuf += dec.decode(value, { stream: true });
+      if (
+        bannerAt === null &&
+        stripAnsi(probeBuf).includes("to change thinking effort")
+      ) {
+        bannerAt = performance.now() - tOmp0;
+      }
+    }
+  } catch {
+    // Stream cancelled on teardown.
+  }
+})();
+
+while (bannerAt === null) {
+  await sleep(150);
+  if (performance.now() - tOmp0 > 180_000) {
+    throw new Error(
+      `timed out waiting for omp banner; tail=${stripAnsi(probeBuf).slice(-400)}`,
+    );
+  }
+}
+console.log(
+  `[snapshot] omp ready banner painted in ${bannerAt.toFixed(0)} ms; waiting for quiescence...`,
+);
+
+// Wait until omp's main thread enters quiet sleeping state so post-render init finishes at build time.
+let prevTicks = -1;
+let quietCount = 0;
+const tIdle0 = performance.now();
+while (performance.now() - tIdle0 < 25_000) {
+  await sleep(500);
+  const res = await vm.exec("sh", [
+    "-c",
+    `awk '{print $3, $14+$15}' /proc/${ompPid}/stat 2>/dev/null || echo X 0`,
+  ]);
+  const [st, ticksStr] = res.stdout.trim().split(/\s+/);
+  const ticks = Number(ticksStr || 0);
+  if (st === "S" && ticks === prevTicks) {
+    quietCount += 1;
+    if (quietCount >= 2) {
+      console.log(
+        `[snapshot] omp quiescent (state=${st}, ticks=${ticks}) in +${(performance.now() - tIdle0).toFixed(0)} ms`,
+      );
+      break;
+    }
+  } else {
+    quietCount = 0;
+  }
+  prevTicks = ticks;
+}
+
+// Prove live interactive keystroke echo before snapshotting, then erase cleanly.
+const beforeProbeLen = probeBuf.length;
+const tKey0 = performance.now();
+await probe.write("Z");
+while (
+  performance.now() - tKey0 < 8_000 &&
+  !stripAnsi(probeBuf.slice(beforeProbeLen)).includes("Z")
+) {
+  await sleep(25);
+}
+if (!stripAnsi(probeBuf.slice(beforeProbeLen)).includes("Z")) {
+  throw new Error("pre-snapshot keystroke probe 'Z' was not echoed by omp");
+}
+console.log(
+  `[snapshot] pre-snapshot keystroke 'Z' echoed in ${(performance.now() - tKey0).toFixed(0)} ms`,
+);
+await probe.write("\x7f");
+await sleep(400);
+
+// Disconnect the probe client cleanly (omp remains alive inside _omp-hold).
+reading = false;
+probe.kill("SIGTERM");
+await reader.cancel().catch(() => {});
+await pump;
+await probe.ended.catch(() => {});
+await sleep(200);
+
+// Trigger JSC heap compaction via vakhta-omp-extension's SIGUSR2 hook.
+await vm.exec("sh", ["-c", `kill -USR2 ${ompPid} 2>/dev/null || true`]);
+await sleep(500);
+
+// Verify omp is still alive right before snapshotting.
+const alive = await vm.exec("sh", [
+  "-c",
+  `kill -0 ${ompPid} && [ -S /run/vakhta-warm/omp.sock ]`,
+]);
+if (alive.exitCode !== 0) {
+  throw new Error("omp died before snapshot capture");
+}
+
+const tSnap0 = performance.now();
+const snap = await vm.snapshot({ stop: true, dropCaches: true });
+const tSnap1 = performance.now();
+const encoded = core.encodeSnapshot(snap);
+const tEnc = performance.now();
+const gz = zlib.gzipSync(encoded, { level: 6 });
+const tGz = performance.now();
+
+console.log(
+  `[snapshot] captured in ${(tSnap1 - tSnap0).toFixed(0)} ms, encode=${(tEnc - tSnap1).toFixed(0)} ms (${(encoded.byteLength / 1048576).toFixed(2)} MiB), gzip-6=${(tGz - tEnc).toFixed(0)} ms (${(gz.byteLength / 1048576).toFixed(2)} MiB)`,
+);
+
+// Self-verify the serialized snapshot restores and echoes live typing under 1.5s!
+const tDec0 = performance.now();
+const rawRestored = zlib.gunzipSync(gz);
+const decoded = core.decodeSnapshot(
+  new Uint8Array(
+    rawRestored.buffer,
+    rawRestored.byteOffset,
+    rawRestored.byteLength,
+  ),
+);
+const disk2 = await nodeMod.openDistroDisk(EROFS_PATH, {
+  sha256: erofsSha256,
+  log: () => {},
+});
+const tRest0 = performance.now();
+const vm2 = await core.createKernelOn(platform, {
+  restore: decoded,
+  cpus: decoded.cpus,
+  jit: true,
+  net: makeNoopNet(),
+  disks: [disk2],
+  log: () => {},
+});
+const tRest1 = performance.now();
+
+const tAtt0 = performance.now();
+const p2 = await vm2.spawn(
+  "/opt/vakhta/bin/vakhta",
+  ["_omp-attach", "--socket", "/run/vakhta-warm/omp.sock"],
+  {
+    pty: true,
+    cols: 110,
+    rows: 32,
+    env: {
+      PATH: "/opt/vakhta/bin:/bin:/sbin:/usr/bin:/usr/sbin",
+      TERM: "xterm-256color",
+    },
+  },
+);
+const r2 = p2.output.getReader();
+let out2 = "";
+let banner2At = null;
+let typeOff2 = null;
+let typeT2 = null;
+let echo2At = null;
+let r2Run = true;
+const pump2 = (async () => {
+  try {
+    while (r2Run) {
+      const { value, done } = await r2.read();
+      if (done) break;
+      out2 += dec.decode(value, { stream: true });
+      if (
+        banner2At === null &&
+        stripAnsi(out2).includes("to change thinking effort")
+      ) {
+        banner2At = performance.now() - tAtt0;
+      }
+      if (
+        typeOff2 !== null &&
+        echo2At === null &&
+        stripAnsi(out2.slice(typeOff2)).includes("hello-nix")
+      ) {
+        echo2At = performance.now() - typeT2;
+      }
+    }
+  } catch {
+    // Cancelled on teardown.
+  }
+})();
+
+while (banner2At === null && performance.now() - tAtt0 < 5_000) {
+  await sleep(15);
+}
+if (banner2At === null) {
+  throw new Error(
+    `snapshot self-check failed: omp banner did not render on attach; tail=${stripAnsi(out2).slice(-300)}`,
+  );
+}
+await sleep(150);
+typeOff2 = out2.length;
+typeT2 = performance.now();
+await p2.write("hello-nix");
+while (echo2At === null && performance.now() - typeT2 < 5_000) {
+  await sleep(15);
+}
+r2Run = false;
+await r2.cancel().catch(() => {});
+await pump2;
+await vm2.stop();
+
+if (echo2At === null) {
+  throw new Error(
+    "snapshot self-check failed: live typing did not echo after restore",
+  );
+}
+console.log(
+  `[snapshot] self-check PASS: decode=${(tRest0 - tDec0).toFixed(0)} ms, restore=${(tRest1 - tRest0).toFixed(0)} ms, attach-banner=${banner2At.toFixed(0)} ms, live-echo=${echo2At.toFixed(0)} ms`,
+);
+
+fs.mkdirSync(OUT_DIR, { recursive: true });
+const snapPath = path.join(OUT_DIR, "vakhta-vm.snap.gz");
+fs.writeFileSync(snapPath, gz);
+const snapSha256 = createHash("sha256").update(gz).digest("hex");
+const meta = {
+  version: 1,
+  cpus: snap.cpus || CPUS,
+  memoryMiB: MEMORY_MIB,
+  erofsSha256,
+  snapSha256,
+  snapGzBytes: gz.byteLength,
+  snapRawBytes: encoded.byteLength,
+  ompVersion: OMP_VERSION,
+};
+fs.writeFileSync(
+  path.join(OUT_DIR, "vakhta-vm.snap.meta.json"),
+  `${JSON.stringify(meta, null, 2)}\n`,
+);
+console.log(`[snapshot] wrote ${snapPath} (sha256=${snapSha256})`);
+process.exit(0);

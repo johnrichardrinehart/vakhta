@@ -1994,7 +1994,10 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     if (testOptions.autoManageSessions !== undefined) {
       return Boolean(testOptions.autoManageSessions);
     }
-    const envObj = cliOptions.env ?? process.env;
+    const { env: envObj } = resolveVakhtaEnv(cliOptions.env ?? process.env, {
+      envFile: cliOptions.envFile,
+      homeDir: cliOptions.homeDir,
+    });
     return Boolean(
       envObj?.VAKHTA_TAB_GRANT_ID || envObj?.VAKHTA_AUTO_SESSION === "1",
     );
@@ -2152,7 +2155,117 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     void detach(ctx, { silent: true, skipSessionRestore: true });
   });
 
+  let ambientRefreshInFlight = null;
+
+  const refreshAmbientProvider = async (ctx = currentCtx) => {
+    if (typeof pi.registerProvider !== "function") return false;
+    if (ambientRefreshInFlight) return ambientRefreshInFlight;
+
+    ambientRefreshInFlight = (async () => {
+      const baseEnv = cliOptions.env ?? process.env;
+      const explicitEnvFile = cliOptions.envFile ?? baseEnv?.VAKHTA_ENV_FILE;
+      const resolved = resolveVakhtaEnv(baseEnv, {
+        envFile: cliOptions.envFile,
+        homeDir: cliOptions.homeDir,
+      });
+      // When an explicit env file (for example `/run/vakhta/env.sh` in a
+      // build-time VM snapshot) has not been staged yet and no explicit server
+      // URL is configured, skip spawning the shim until credentials arrive.
+      if (
+        explicitEnvFile &&
+        !resolved.loadedFromFile &&
+        !resolved.env.VAKHTA_SERVER_URL
+      ) {
+        return false;
+      }
+
+      try {
+        const shim = await spawnLlmShim("llm-gateway", {
+          ...cliOptions,
+          timeoutMs: testOptions.eagerShimTimeoutMs ?? 15_000,
+        });
+        const routes = Array.isArray(shim.info?.routes) ? shim.info.routes : [];
+        const unifiedCfg = buildUnifiedVakhtaProviderConfig(
+          routes,
+          shim.info?.local_token,
+        );
+        if (!unifiedCfg) {
+          shim.stop();
+          return false;
+        }
+        const prevShim = ambientShimHandle;
+        ambientShimHandle = shim;
+        ambientProviderConfig = unifiedCfg;
+        pi.registerProvider("vakhta", unifiedCfg);
+        if (prevShim && prevShim !== shim) {
+          try {
+            prevShim.stop();
+          } catch {
+            // Ignore prior shim teardown errors.
+          }
+        }
+        const activeCtx = ctx ?? currentCtx;
+        if (
+          activeCtx?.modelRegistry &&
+          typeof pi.setModel === "function" &&
+          (!activeCtx.model || activeCtx.model.id === "default")
+        ) {
+          const preferred = selectPreferredOmpModel(
+            activeCtx.modelRegistry,
+            ["vakhta"],
+            undefined,
+          );
+          if (preferred) {
+            try {
+              await pi.setModel(preferred);
+            } catch {
+              // Best-effort switch off placeholder model after route reload.
+            }
+          }
+        }
+        syncUI(activeCtx);
+        return true;
+      } catch {
+        // Control plane may be offline or unconfigured at startup; stay silent.
+        return false;
+      }
+    })();
+
+    try {
+      return await ambientRefreshInFlight;
+    } finally {
+      ambientRefreshInFlight = null;
+    }
+  };
+
+  const onSigUsr1 = () => {
+    void refreshAmbientProvider(currentCtx);
+  };
+  const onSigUsr2 = () => {
+    if (typeof globalThis.Bun?.gc === "function") {
+      try {
+        globalThis.Bun.gc(true);
+      } catch {
+        // Ignore GC errors.
+      }
+    }
+  };
+  const registerSignals =
+    testOptions.registerSignals !== false &&
+    typeof process.on === "function" &&
+    process.platform !== "win32";
+  if (registerSignals) {
+    process.on("SIGUSR1", onSigUsr1);
+    if ((cliOptions.env ?? process.env)?.VAKHTA_SNAPSHOT_GC === "1") {
+      process.on("SIGUSR2", onSigUsr2);
+    }
+  }
+
   pi.on("session_shutdown", async (_event, ctx) => {
+    if (registerSignals && typeof process.off === "function") {
+      process.off("SIGUSR1", onSigUsr1);
+      process.off("SIGUSR2", onSigUsr2);
+    }
     await detach(ctx, {
       silent: true,
       skipSessionRestore: true,
@@ -2176,25 +2289,6 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     typeof pi.registerProvider === "function" &&
     testOptions.eagerProvider !== false
   ) {
-    try {
-      const shim = await spawnLlmShim("llm-gateway", {
-        ...cliOptions,
-        timeoutMs: testOptions.eagerShimTimeoutMs ?? 15_000,
-      });
-      const routes = Array.isArray(shim.info?.routes) ? shim.info.routes : [];
-      const unifiedCfg = buildUnifiedVakhtaProviderConfig(
-        routes,
-        shim.info?.local_token,
-      );
-      if (unifiedCfg) {
-        ambientShimHandle = shim;
-        ambientProviderConfig = unifiedCfg;
-        pi.registerProvider("vakhta", unifiedCfg);
-      } else {
-        shim.stop();
-      }
-    } catch {
-      // Control plane may be offline or unconfigured at startup; stay silent.
-    }
+    await refreshAmbientProvider(currentCtx);
   }
 }

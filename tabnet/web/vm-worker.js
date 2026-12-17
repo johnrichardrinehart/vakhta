@@ -4,10 +4,13 @@
 
 import {
   createKernel,
+  decodeSnapshot,
   openDistroDisk,
   MAX_CPUS,
 } from "/tabnet/unkernel/web.mjs";
 import { createVakhtaRelayNetBackend } from "/tabnet/relay-net.js";
+
+const SNAP_CACHE_NAME = "vakhta-vm-snap-v1";
 
 let vm = null;
 let net = null;
@@ -22,6 +25,79 @@ function toBase64(text) {
     bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   }
   return btoa(bin);
+}
+
+async function fetchAndDecompressSnapshot(snapUrl) {
+  let resp = null;
+  let cache = null;
+  if (typeof caches !== "undefined") {
+    try {
+      cache = await caches.open(SNAP_CACHE_NAME);
+      resp = await cache.match(snapUrl);
+    } catch (_) {
+      cache = null;
+      resp = null;
+    }
+  }
+  if (!resp) {
+    resp = await fetch(snapUrl);
+    if (!resp.ok) {
+      throw new Error(`fetch ${snapUrl} failed: HTTP ${resp.status}`);
+    }
+    if (cache) {
+      try {
+        const keys = await cache.keys();
+        await cache.put(snapUrl, resp.clone());
+        for (const oldReq of keys) {
+          if (
+            new URL(oldReq.url).pathname + new URL(oldReq.url).search !==
+            snapUrl
+          ) {
+            await cache.delete(oldReq);
+          }
+        }
+      } catch (_) {
+        // Cache Storage quota or private browsing errors are non-fatal.
+      }
+    }
+  }
+  if (typeof DecompressionStream !== "function" || !resp.body) {
+    throw new Error("DecompressionStream('gzip') unavailable");
+  }
+  const decompressed = resp.body.pipeThrough(new DecompressionStream("gzip"));
+  const buf = await new Response(decompressed).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function tryRestoreSnapshot(netBackend) {
+  const metaResp = await fetch("/tabnet/vakhta-vm.snap.meta.json", {
+    cache: "no-store",
+  });
+  if (!metaResp.ok) {
+    throw new Error(`snapshot metadata HTTP ${metaResp.status}`);
+  }
+  const meta = await metaResp.json();
+  if (!meta || !meta.erofsSha256 || !meta.snapSha256) {
+    throw new Error("snapshot metadata incomplete");
+  }
+  const snapUrl = `/tabnet/vakhta-vm.snap.gz?v=${encodeURIComponent(meta.snapSha256)}`;
+  const [rawSnapBytes, disk] = await Promise.all([
+    fetchAndDecompressSnapshot(snapUrl),
+    openDistroDisk("/tabnet/vakhta-guest.erofs", {
+      sha256: meta.erofsSha256,
+      prefetch: false,
+      ignoreValidator: true,
+    }),
+  ]);
+  const snap = decodeSnapshot(rawSnapBytes);
+  const restoredVm = await createKernel({
+    restore: snap,
+    cpus: snap.cpus || meta.cpus || 4,
+    jit: true,
+    net: netBackend,
+    disks: [disk],
+  });
+  return restoredVm;
 }
 
 async function ensureVmBooted(requestedCpus) {
@@ -44,28 +120,40 @@ async function ensureVmBooted(requestedCpus) {
         });
       },
     });
-    const disk = await openDistroDisk("/tabnet/vakhta-guest.erofs", {
-      prefetch: false,
-      ignoreValidator: true,
-    });
-    vm = await createKernel({
-      memoryMiB: 1024,
-      cpus: cpuCount,
-      jit: true,
-      net,
-      disks: [disk],
-    });
-    const mountRes = await vm.exec("sh", [
-      "-c",
-      "mkdir -p /opt/vakhta /run/vakhta-creds && chmod 0700 /run/vakhta-creds && mount -t erofs -o ro /dev/wda /opt/vakhta",
-    ]);
-    if (mountRes.exitCode !== 0) {
-      throw new Error(
-        `mount vakhta-guest.erofs failed (${mountRes.exitCode}): ${mountRes.stderr || mountRes.stdout}`,
+
+    let restored = false;
+    try {
+      vm = await tryRestoreSnapshot(net);
+      restored = true;
+    } catch (err) {
+      console.warn(
+        "[vakhta] snapshot restore unavailable; falling back to cold boot:",
+        err && err.message ? err.message : err,
       );
+      const disk = await openDistroDisk("/tabnet/vakhta-guest.erofs", {
+        prefetch: false,
+        ignoreValidator: true,
+      });
+      vm = await createKernel({
+        memoryMiB: 1024,
+        cpus: cpuCount,
+        jit: true,
+        net,
+        disks: [disk],
+      });
+      const mountRes = await vm.exec("sh", [
+        "-c",
+        "mkdir -p /opt/vakhta /run/vakhta-creds && chmod 0700 /run/vakhta-creds && mount -t erofs -o ro /dev/wda /opt/vakhta",
+      ]);
+      if (mountRes.exitCode !== 0) {
+        throw new Error(
+          `mount vakhta-guest.erofs failed (${mountRes.exitCode}): ${mountRes.stderr || mountRes.stdout}`,
+        );
+      }
     }
+
     const actualCpus = vm.stats ? vm.stats().cpus : cpuCount;
-    self.postMessage({ type: "ready", cpus: actualCpus });
+    self.postMessage({ type: "ready", cpus: actualCpus, restored });
     return vm;
   })();
   return prewarmPromise;

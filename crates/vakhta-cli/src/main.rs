@@ -1,4 +1,5 @@
 mod llm_cli;
+mod omp_pty;
 mod raw_tty;
 mod tpm_auth;
 
@@ -381,6 +382,34 @@ enum Commands {
     Mcp {
         /// Session identifier whose remote runner serves MCP tools.
         id: String,
+    },
+
+    /// Internal helper: host a pre-warmed `omp` process on a local PTY Unix socket.
+    #[command(name = "_omp-hold", hide = true)]
+    OmpHold {
+        /// Unix socket path to listen on.
+        #[arg(long, default_value = "/run/vakhta-warm/omp.sock")]
+        socket: PathBuf,
+        /// Optional PID file recording the spawned `omp` child PID.
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
+        /// Initial PTY column count.
+        #[arg(long, default_value_t = 100)]
+        cols: u16,
+        /// Initial PTY row count.
+        #[arg(long, default_value_t = 30)]
+        rows: u16,
+        /// Command and arguments to spawn on the PTY.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Internal helper: attach the current terminal to a pre-warmed `_omp-hold` Unix socket.
+    #[command(name = "_omp-attach", hide = true)]
+    OmpAttach {
+        /// Unix socket path created by `_omp-hold`.
+        #[arg(long, default_value = "/run/vakhta-warm/omp.sock")]
+        socket: PathBuf,
     },
 }
 
@@ -2935,9 +2964,26 @@ async fn run_auth_command(cli: &Cli, action: &AuthCommands) -> Result<(), CliErr
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
-    // Handle local-first `auth` commands before opening an authenticated control-plane client.
+    // Handle local-first commands before opening an authenticated control-plane client.
     if let Commands::Auth { action } = &cli.command {
         return run_auth_command(&cli, action).await;
+    }
+    if let Commands::OmpHold {
+        socket,
+        pid_file,
+        cols,
+        rows,
+        command,
+    } = &cli.command
+    {
+        let code = omp_pty::run_hold(socket, pid_file.as_deref(), *cols, *rows, command)
+            .await
+            .map_err(CliError::Io)?;
+        std::process::exit(code);
+    }
+    if let Commands::OmpAttach { socket } = &cli.command {
+        let code = omp_pty::run_attach(socket).await.map_err(CliError::Io)?;
+        std::process::exit(code);
     }
 
     let client = client_from_cli(&cli).await?;
@@ -3421,7 +3467,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .await?;
         }
-        Commands::Auth { .. } => unreachable!("handled before client setup"),
+        Commands::Auth { .. } | Commands::OmpHold { .. } | Commands::OmpAttach { .. } => {
+            unreachable!("handled before client setup")
+        }
         Commands::Devices { action } => match action {
             DeviceCommands::List { json: as_json } => {
                 let val = send_json_request_with_headers(

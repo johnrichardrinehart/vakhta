@@ -1520,4 +1520,79 @@ if (cmd === "mcp") {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("defers eager llm-shim when VAKHTA_ENV_FILE is missing and reloads routes on SIGUSR1", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-omp-sigusr1-"));
+    try {
+      const logPath = join(dir, "calls.jsonl");
+      const mockBin = createMockVakhtaBin(dir, logPath);
+      const envFile = join(dir, "env.sh");
+      const registeredProviders = new Map();
+      const setModels = [];
+
+      const harness = createHarness();
+      harness.pi.registerProvider = (name, cfg) => {
+        registeredProviders.set(name, cfg);
+      };
+      harness.pi.setModel = async (model) => {
+        setModels.push(model);
+        harness.ctx.model = model;
+        return true;
+      };
+      harness.ctx.model = { provider: "vakhta", id: "default" };
+      harness.ctx.modelRegistry = {
+        getAll() {
+          const all = [];
+          for (const [provider, cfg] of registeredProviders.entries()) {
+            for (const m of cfg.models || []) {
+              all.push({
+                provider,
+                id: m.id,
+                api: m.api || cfg.api,
+                baseUrl: m.baseUrl || cfg.baseUrl,
+              });
+            }
+          }
+          return all;
+        },
+      };
+
+      await vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        homeDir: dir,
+        envFile,
+        env: { HOME: dir, VAKHTA_ENV_FILE: envFile },
+        eagerProvider: true,
+        eagerShimTimeoutMs: 4000,
+      });
+
+      try {
+        await harness.emit("session_start", {});
+        // Missing envFile skipped eager llm-shim spawn cleanly at snapshot build time.
+        assert.equal(registeredProviders.size, 0);
+
+        // Stage per-tab credentials after restore and signal SIGUSR1.
+        writeFileSync(
+          envFile,
+          'export VAKHTA_SERVER_URL="https://10.78.0.1:8443"\nexport VAKHTA_AUTO_SESSION="1"\n',
+        );
+        process.kill(process.pid, "SIGUSR1");
+
+        await waitFor(() => registeredProviders.has("vakhta"), 4000);
+        await waitFor(
+          () => setModels.some((m) => m.id === "claude-opus-5-5"),
+          4000,
+        );
+        assert.ok(
+          setModels.some(
+            (m) => m.provider === "vakhta" && m.id === "claude-opus-5-5",
+          ),
+        );
+      } finally {
+        await harness.emit("session_shutdown", {});
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
