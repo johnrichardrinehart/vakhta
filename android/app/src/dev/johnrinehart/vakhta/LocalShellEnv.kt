@@ -232,6 +232,13 @@ object LocalShellEnv {
                 )
             }
         }
+        val ompModels = File(ompAgentDir, "models.yml")
+        if (!ompModels.exists()) {
+            ompModels.writeText(
+                "providers:\n  vakhta:\n    baseUrl: https://10.78.0.1:8443/v1\n    api: openai-completions\n    apiKey: vakhta-mtls\n    models:\n      - id: default\n",
+                StandardCharsets.UTF_8,
+            )
+        }
 
         val caFile = File(pkiDir, "ca.pem")
         val certFile = File(pkiDir, "client.pem")
@@ -283,6 +290,7 @@ object LocalShellEnv {
                 """
                 omp() {
                   GLIBC_TUNABLES=glibc.pthread.rseq=0 \
+                  PI_OFFLINE=1 \
                   PI_SKIP_VERSION_CHECK=1 \
                   "${ldLib.absolutePath}" \
                     --library-path "${ompLibDir.absolutePath}" \

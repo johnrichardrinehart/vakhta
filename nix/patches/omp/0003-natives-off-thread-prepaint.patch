@@ -1,0 +1,481 @@
+diff --git a/crates/natives/src/lib.rs b/crates/natives/src/lib.rs
+index fc245ea..484dc1b 100644
+--- a/crates/natives/src/lib.rs
++++ b/crates/natives/src/lib.rs
+@@ -75,6 +75,7 @@ pub mod web;
+ pub use omp_ast::language;
+ 
+ pub mod power;
++pub mod prepaint;
+ 
+ pub mod iso;
+ pub mod prof;
+diff --git a/crates/natives/src/prepaint.rs b/crates/natives/src/prepaint.rs
+new file mode 100644
+index 0000000..e7604a9
+--- /dev/null
++++ b/crates/natives/src/prepaint.rs
+@@ -0,0 +1,463 @@
++//! Off-main-thread speculative startup composer for instant interactive prompt.
++//!
++//! Starts as soon as `pi_natives` loads (before the JS CLI/session graph
++//! evaluates) and runs a lightweight raw-mode `poll(2)` input loop on a
++//! dedicated OS thread so keystrokes echo immediately even while the JS main
++//! thread is CPU-bound evaluating modules.
++
++use napi_derive::napi;
++
++#[napi(object)]
++pub struct NativePrepaintResult {
++	pub text: String,
++	pub submitted: bool,
++}
++
++#[cfg(unix)]
++mod unix {
++	use std::{
++		io::{self, Write},
++		os::fd::RawFd,
++		thread::{self, JoinHandle},
++	};
++
++	use parking_lot::Mutex;
++
++	use super::NativePrepaintResult;
++
++	struct ActivePrepaint {
++		orig_termios: libc::termios,
++		wake_write_fd: RawFd,
++		handle: Option<JoinHandle<NativePrepaintResult>>,
++	}
++
++	static ACTIVE: Mutex<Option<ActivePrepaint>> = Mutex::new(None);
++
++	fn write_all_fd(fd: RawFd, mut data: &[u8]) {
++		while !data.is_empty() {
++			let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
++			if n < 0 {
++				let err = io::Error::last_os_error();
++				if err.kind() == io::ErrorKind::Interrupted {
++					continue;
++				}
++				break;
++			}
++			if n == 0 {
++				break;
++			}
++			#[allow(clippy::cast_sign_loss)]
++			let written = n as usize;
++			data = &data[written..];
++		}
++	}
++
++	fn shorten_cwd(cwd: &str) -> String {
++		if let Ok(home) = std::env::var("HOME")
++			&& !home.is_empty()
++		{
++			if cwd == home {
++				return "~".to_owned();
++			}
++			if let Some(rest) = cwd.strip_prefix(&home)
++				&& rest.starts_with('/')
++			{
++				return format!("~{rest}");
++			}
++		}
++		cwd.to_owned()
++	}
++
++	fn render_prompt(buf: &[char], cursor: usize, submitted: bool) {
++		let mut out = Vec::with_capacity(buf.len() * 2 + 64);
++		let _ = write!(out, "\r\x1b[2K\x1b[1;35m❯\x1b[0m ");
++		for &ch in buf {
++			let mut tmp = [0u8; 4];
++			out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
++		}
++		if submitted {
++			let _ = write!(out, " \x1b[2m(queued…)\x1b[0m");
++		} else {
++			let tail = buf.len().saturating_sub(cursor);
++			if tail > 0 {
++				let _ = write!(out, "\x1b[{tail}D");
++			}
++		}
++		write_all_fd(libc::STDOUT_FILENO, &out);
++	}
++
++	fn restore_and_clear(orig: &libc::termios) {
++		unsafe {
++			libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
++		}
++		// Erase prompt line and header line above it.
++		write_all_fd(libc::STDOUT_FILENO, b"\r\x1b[2K\x1b[1A\r\x1b[2K");
++	}
++
++	enum EscState {
++		Normal,
++		Esc,
++		Csi(Vec<u8>),
++		Osc,
++	}
++
++	fn run_loop(wake_read_fd: RawFd, orig_termios: libc::termios) -> NativePrepaintResult {
++		let mut chars: Vec<char> = Vec::new();
++		let mut cursor: usize = 0;
++		let mut submitted = false;
++		let mut esc = EscState::Normal;
++		let mut utf8_pending: Vec<u8> = Vec::new();
++		let mut raw_buf = [0u8; 256];
++
++		loop {
++			let mut pfds = [
++				libc::pollfd {
++					fd: libc::STDIN_FILENO,
++					events: libc::POLLIN,
++					revents: 0,
++				},
++				libc::pollfd {
++					fd: wake_read_fd,
++					events: libc::POLLIN,
++					revents: 0,
++				},
++			];
++			let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
++			if rc < 0 {
++				let err = io::Error::last_os_error();
++				if err.kind() == io::ErrorKind::Interrupted {
++					continue;
++				}
++				break;
++			}
++			if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
++				break;
++			}
++			if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
++				&& (pfds[0].revents & libc::POLLIN) == 0
++			{
++				break;
++			}
++			if (pfds[0].revents & libc::POLLIN) == 0 {
++				continue;
++			}
++
++			let n = unsafe {
++				libc::read(
++					libc::STDIN_FILENO,
++					raw_buf.as_mut_ptr().cast(),
++					raw_buf.len(),
++				)
++			};
++			if n <= 0 {
++				break;
++			}
++			#[allow(clippy::cast_sign_loss)]
++			let slice = &raw_buf[..n as usize];
++			let mut dirty = false;
++
++			for &b in slice {
++				match &mut esc {
++					EscState::Osc => {
++						if b == 0x07 || b == b'\\' {
++							esc = EscState::Normal;
++						}
++						continue;
++					}
++					EscState::Esc => {
++						if b == b'[' {
++							esc = EscState::Csi(Vec::with_capacity(16));
++						} else if b == b']' {
++							esc = EscState::Osc;
++						} else {
++							esc = EscState::Normal;
++						}
++						continue;
++					}
++					EscState::Csi(seq) => {
++						if (0x40..=0x7e).contains(&b) {
++							let params = std::mem::take(seq);
++							esc = EscState::Normal;
++							if !submitted {
++								match b {
++									b'D' if params.is_empty() && cursor > 0 => {
++										cursor -= 1;
++										dirty = true;
++									}
++									b'C' if params.is_empty() && cursor < chars.len() => {
++										cursor += 1;
++										dirty = true;
++									}
++									b'H' if params.is_empty() => {
++										cursor = 0;
++										dirty = true;
++									}
++									b'F' if params.is_empty() => {
++										cursor = chars.len();
++										dirty = true;
++									}
++									b'~' if params == b"3" && cursor < chars.len() => {
++										chars.remove(cursor);
++										dirty = true;
++									}
++									_ => {}
++								}
++							}
++						} else if seq.len() < 32 {
++							seq.push(b);
++						} else {
++							esc = EscState::Normal;
++						}
++						continue;
++					}
++					EscState::Normal => {}
++				}
++
++				if !utf8_pending.is_empty() {
++					if (b & 0b1100_0000) == 0b1000_0000 {
++						utf8_pending.push(b);
++						if let Ok(s) = std::str::from_utf8(&utf8_pending) {
++							if !submitted {
++								for ch in s.chars() {
++									chars.insert(cursor, ch);
++									cursor += 1;
++									dirty = true;
++								}
++							}
++							utf8_pending.clear();
++						} else if utf8_pending.len() >= 4 {
++							utf8_pending.clear();
++						}
++						continue;
++					}
++					utf8_pending.clear();
++				}
++
++				match b {
++					0x1b => {
++						esc = EscState::Esc;
++					}
++					0x03 => {
++						// Ctrl+C: clear draft if present, otherwise exit 130 immediately.
++						if !chars.is_empty() && !submitted {
++							chars.clear();
++							cursor = 0;
++							dirty = true;
++						} else {
++							restore_and_clear(&orig_termios);
++							unsafe {
++								libc::_exit(130);
++							}
++						}
++					}
++					0x04 => {
++						// Ctrl+D on empty draft exits cleanly.
++						if chars.is_empty() && !submitted {
++							restore_and_clear(&orig_termios);
++							unsafe {
++								libc::_exit(0);
++							}
++						} else if !submitted && cursor < chars.len() {
++							chars.remove(cursor);
++							dirty = true;
++						}
++					}
++					b'\r' | b'\n' => {
++						if !submitted && !chars.is_empty() {
++							submitted = true;
++							dirty = true;
++						}
++					}
++					0x7f | 0x08 => {
++						if !submitted && cursor > 0 {
++							cursor -= 1;
++							chars.remove(cursor);
++							dirty = true;
++						}
++					}
++					0x01 => {
++						if !submitted && cursor != 0 {
++							cursor = 0;
++							dirty = true;
++						}
++					}
++					0x05 => {
++						if !submitted && cursor != chars.len() {
++							cursor = chars.len();
++							dirty = true;
++						}
++					}
++					0x15 => {
++						if !submitted && cursor > 0 {
++							chars.drain(0..cursor);
++							cursor = 0;
++							dirty = true;
++						}
++					}
++					0x0b => {
++						if !submitted && cursor < chars.len() {
++							chars.truncate(cursor);
++							dirty = true;
++						}
++					}
++					0x17 => {
++						if !submitted && cursor > 0 {
++							let mut start = cursor;
++							while start > 0 && chars[start - 1].is_whitespace() {
++								start -= 1;
++							}
++							while start > 0 && !chars[start - 1].is_whitespace() {
++								start -= 1;
++							}
++							chars.drain(start..cursor);
++							cursor = start;
++							dirty = true;
++						}
++					}
++					0x20..=0x7e => {
++						if !submitted {
++							chars.insert(cursor, char::from(b));
++							cursor += 1;
++							dirty = true;
++						}
++					}
++					0xc0..=0xf7 => {
++						utf8_pending.push(b);
++					}
++					_ => {}
++				}
++			}
++
++			if dirty {
++				render_prompt(&chars, cursor, submitted);
++			}
++		}
++
++		unsafe {
++			libc::close(wake_read_fd);
++		}
++		NativePrepaintResult {
++			text: chars.into_iter().collect(),
++			submitted,
++		}
++	}
++
++	pub fn start(version: &str, cwd: &str) -> bool {
++		let mut guard = ACTIVE.lock();
++		if guard.is_some() {
++			return false;
++		}
++		unsafe {
++			if libc::isatty(libc::STDIN_FILENO) != 1 || libc::isatty(libc::STDOUT_FILENO) != 1 {
++				return false;
++			}
++		}
++
++		let mut orig: libc::termios = unsafe { std::mem::zeroed() };
++		if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
++			return false;
++		}
++
++		let mut raw = orig;
++		raw.c_iflag &= !(libc::ICRNL | libc::IXON | libc::BRKINT | libc::INPCK | libc::ISTRIP);
++		raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
++		raw.c_cc[libc::VMIN] = 1;
++		raw.c_cc[libc::VTIME] = 0;
++
++		let mut pipe_fds = [0 as RawFd; 2];
++		if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
++			return false;
++		}
++		for fd in pipe_fds {
++			unsafe {
++				let flags = libc::fcntl(fd, libc::F_GETFL);
++				if flags >= 0 {
++					libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++				}
++				let fd_flags = libc::fcntl(fd, libc::F_GETFD);
++				if fd_flags >= 0 {
++					libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
++				}
++			}
++		}
++
++		if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
++			unsafe {
++				libc::close(pipe_fds[0]);
++				libc::close(pipe_fds[1]);
++			}
++			return false;
++		}
++
++		let short_cwd = shorten_cwd(cwd);
++		let banner = format!(
++			"\r\x1b[2K\x1b[1;36momp\x1b[0m \x1b[2mv{version} · {short_cwd} · starting session…\x1b[0m\r\n\r\x1b[2K\x1b[1;35m❯\x1b[0m "
++		);
++		write_all_fd(libc::STDOUT_FILENO, banner.as_bytes());
++
++		let wake_read = pipe_fds[0];
++		let wake_write = pipe_fds[1];
++		let Ok(handle) = thread::Builder::new()
++			.name("omp-prepaint".to_owned())
++			.spawn(move || run_loop(wake_read, orig))
++		else {
++			restore_and_clear(&orig);
++			unsafe {
++				libc::close(wake_read);
++				libc::close(wake_write);
++			}
++			return false;
++		};
++
++		*guard = Some(ActivePrepaint {
++			orig_termios: orig,
++			wake_write_fd: wake_write,
++			handle: Some(handle),
++		});
++		true
++	}
++
++	pub fn stop() -> Option<NativePrepaintResult> {
++		let mut active = ACTIVE.lock().take()?;
++		let byte = [1u8];
++		unsafe {
++			let _ = libc::write(active.wake_write_fd, byte.as_ptr().cast(), 1);
++			libc::close(active.wake_write_fd);
++		}
++		let result = active
++			.handle
++			.take()
++			.and_then(|h| h.join().ok())
++			.unwrap_or(NativePrepaintResult {
++				text: String::new(),
++				submitted: false,
++			});
++		restore_and_clear(&active.orig_termios);
++		Some(result)
++	}
++}
++
++#[cfg(not(unix))]
++mod unix {
++	use super::NativePrepaintResult;
++
++	pub const fn start(_version: &str, _cwd: &str) -> bool {
++		false
++	}
++
++	pub const fn stop() -> Option<NativePrepaintResult> {
++		None
++	}
++}
++
++/// Start an off-main-thread native speculative prompt immediately after `pi_natives` loads.
++#[napi(js_name = "startNativePrepaint")]
++pub fn start_native_prepaint(version: String, cwd: String) -> bool {
++	unix::start(&version, &cwd)
++}
++
++/// Stop the native speculative prompt, restore terminal state, and return any typed draft.
++#[napi(js_name = "stopNativePrepaint")]
++pub fn stop_native_prepaint() -> Option<NativePrepaintResult> {
++	unix::stop()
++}

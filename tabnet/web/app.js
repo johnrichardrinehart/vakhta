@@ -1037,7 +1037,7 @@
 
   function handleTerminalKeydown(ev) {
     if (els.shellView.hidden) return;
-    if (!state.guestPty) return;
+    if (!state.guestShellActive) return;
     if (ev.key === "Escape" && !els.permsPopover.hidden) {
       els.permsPopover.hidden = true;
       focusTerminal();
@@ -1140,7 +1140,7 @@
     els.terminalInput.addEventListener("beforeinput", (ev) => {
       if (els.shellView.hidden) return;
       if (Date.now() < state.suppressBeforeInputUntil) return;
-      if (!state.guestPty) return;
+      if (!state.guestShellActive) return;
       if (
         ev.inputType === "deleteContentBackward" &&
         els.terminalInput.value === ""
@@ -1239,7 +1239,7 @@
 
   document.addEventListener("paste", (ev) => {
     if (els.shellView.hidden) return;
-    if (!state.guestPty) return;
+    if (!state.guestShellActive) return;
     const text = (ev.clipboardData || window.clipboardData).getData("text");
     if (text) {
       ev.preventDefault();

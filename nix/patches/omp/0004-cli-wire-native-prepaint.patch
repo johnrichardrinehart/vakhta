@@ -1,0 +1,173 @@
+diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
+index 1d546c6..01c514a 100755
+--- a/packages/coding-agent/src/cli.ts
++++ b/packages/coding-agent/src/cli.ts
+@@ -36,7 +36,7 @@ import {
+ 	isWorkerHostSelector,
+ 	SHELL_PROCESS_SELECTOR,
+ } from "@oh-my-pi/pi-utils/worker-host";
+-import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
++import { installSqliteLockShim, startNativePrepaint, stopNativePrepaint } from "@oh-my-pi/pi-natives/sqlite-locks";
+ import { commands, resolveCliArgv } from "./cli-commands";
+ import type * as LaunchArgs from "./cli/args";
+ import { isNativeShell, runNativeShell } from "./cli/native-shell";
+@@ -105,16 +105,19 @@ function getWorkerParentPort(): MessagePort | null {
+  * never, and the default `on` for prepaint-safe flags whose config overlays leave the cached frame
+  * valid. Returns whether it started.
+  */
+-async function beginPrepaint(argv: readonly string[]): Promise<boolean> {
++async function beginPrepaint(argv: readonly string[]): Promise<"native" | "js" | false> {
+ 	const { mode, safe, overlays } = scanPrepaintArgv(argv);
+ 	if (mode === "off" || (mode === "on" && !safe)) return false;
++	if ((mode === "force" || overlays.length === 0) && startNativePrepaint(VERSION, process.cwd())) {
++		return "native";
++	}
+ 	// Intentional exception to the static-import convention: this latency boundary
+ 	// keeps the TUI graph out of worker, subcommand, help, and version launches.
+ 	// Loading it statically would erase the measured cold-start improvement.
+ 	const composer = await import("./modes/startup-composer");
+ 	if (mode === "on" && !(await composer.overlaysKeepPrepaint(overlays))) return false;
+ 	composer.beginStartupComposer({ version: VERSION });
+-	return true;
++	return "js";
+ }
+ 
+ /** Complete the OS-visible process-name setup after speculative first paint. */
+@@ -623,13 +626,15 @@ export async function runCli(argv: string[]): Promise<void> {
+ 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
+ 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
+ 	let stopStartupComposer: (() => void) | undefined;
+-	if (
+-		!process.env.PI_TIMING &&
+-		process.stdin.isTTY === true &&
+-		process.stdout.isTTY === true &&
+-		(await beginPrepaint(resolvedArgv))
+-	) {
+-		stopStartupComposer = stopPendingStartupComposer;
++	if (!process.env.PI_TIMING && process.stdin.isTTY === true && process.stdout.isTTY === true) {
++		const prepaintKind = await beginPrepaint(resolvedArgv);
++		if (prepaintKind === "native") {
++			stopStartupComposer = () => {
++				stopNativePrepaint();
++			};
++		} else if (prepaintKind === "js") {
++			stopStartupComposer = stopPendingStartupComposer;
++		}
+ 	}
+ 
+ 	// The speculative composer owns stdin before either loader yields, so input
+diff --git a/packages/coding-agent/src/cli/prepaint.ts b/packages/coding-agent/src/cli/prepaint.ts
+index f62a958..a1019b6 100644
+--- a/packages/coding-agent/src/cli/prepaint.ts
++++ b/packages/coding-agent/src/cli/prepaint.ts
+@@ -23,6 +23,7 @@ export function parsePrepaintMode(value: string): PrepaintMode | undefined {
+  * valid; anything else (subcommands, `-p`, model/session selectors) skips it.
+  */
+ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
++	"--allow-home": true,
+ 	"--no-session": true,
+ 	"--no-extensions": true,
+ 	"--no-skills": true,
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 05c2577..c5c6824 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -106,6 +106,7 @@ import {
+ 	stopPendingStartupComposer,
+ 	takeStartupComposerLease,
+ } from "./modes/startup-frame";
++import { stopNativePrepaint } from "@oh-my-pi/pi-natives/sqlite-locks";
+ import type { SubmittedUserInput } from "./modes/types";
+ import { createWarpEventBridgeExtension } from "./modes/warp-events";
+ import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
+@@ -705,6 +706,7 @@ async function runInteractiveMode(
+ 	startupGoal?: string,
+ 	startupRestore?: () => Promise<RestoreOutcome>,
+ 	modelFallbackMessage?: string,
++	nativeDraftText?: string,
+ ): Promise<void> {
+ 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
+ 	const modelBeforeSetup = session.model;
+@@ -799,6 +801,9 @@ async function runInteractiveMode(
+ 
+ 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
+ 		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
++		if (nativeDraftText && nativeDraftText.length > 0) {
++			mode.composer.setText(nativeDraftText);
++		}
+ 
+ 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
+ 		await logger.time("InteractiveMode.renderInitialMessages", () =>
+@@ -2661,6 +2666,12 @@ export async function runRootCommand(
+ 				logger.printTimings("interactive handoff, before TUI");
+ 				if (logger.shouldExitAfterTimings()) process.exit(0);
+ 			}
++			const nativeDraft = stopNativePrepaint();
++			const effectiveInitialMessage =
++				nativeDraft?.submitted && nativeDraft.text.trim().length > 0 && !initialMessage && initialArgs.messages.length === 0
++					? nativeDraft.text
++					: initialMessage;
++			const nativeDraftText = nativeDraft && !nativeDraft.submitted && nativeDraft.text.length > 0 ? nativeDraft.text : undefined;
+ 			const startupLease = takeStartupComposerLease();
+ 			try {
+ 				stopStartupWatchdog();
+@@ -2680,7 +2691,7 @@ export async function runRootCommand(
+ 					showStartupSplash,
+ 					eventBus,
+ 					subagentEventBus,
+-					initialMessage,
++					effectiveInitialMessage,
+ 					initialImages,
+ 					initialCommandStart,
+ 					parsedArgs.join,
+@@ -2694,11 +2705,13 @@ export async function runRootCommand(
+ 							}
+ 						: undefined,
+ 					modelFallbackMessage,
++					nativeDraftText,
+ 				);
+ 			} finally {
+ 				startupLease?.dispose();
+ 			}
+ 		} else {
++			stopNativePrepaint();
+ 			stopStartupWatchdog();
+ 			// PI_TIMING prints the tree after the run; otherwise stop recording so subagents do not grow it.
+ 			if (!$env.PI_TIMING) logger.endTiming();
+diff --git a/packages/natives/native/sqlite-locks.d.ts b/packages/natives/native/sqlite-locks.d.ts
+index 5ff2895..adc0514 100644
+--- a/packages/natives/native/sqlite-locks.d.ts
++++ b/packages/natives/native/sqlite-locks.d.ts
+@@ -10,3 +10,14 @@ export declare function installSqliteLockShim(): boolean;
+ 
+ /** How `path` is held by this process (open elsewhere and locked), or `null`. */
+ export declare function heldFileKind(path: string): HeldFileKind | null;
++
++export interface NativePrepaintResult {
++	text: string;
++	submitted: boolean;
++}
++
++/** Start the native off-main-thread speculative prompt; `false` when unavailable or non-TTY. */
++export declare function startNativePrepaint(version: string, cwd: string): boolean;
++
++/** Stop the native speculative prompt, restore termios, and return any typed draft. */
++export declare function stopNativePrepaint(): NativePrepaintResult | null;
+diff --git a/packages/natives/native/sqlite-locks.js b/packages/natives/native/sqlite-locks.js
+index 7b0decb..28d4f5e 100644
+--- a/packages/natives/native/sqlite-locks.js
++++ b/packages/natives/native/sqlite-locks.js
+@@ -24,3 +24,13 @@ export function installSqliteLockShim() {
+ export function heldFileKind(path) {
+ 	return native("heldFileKind")?.(path) ?? null;
+ }
++
++/** Start the native off-main-thread speculative prompt; `false` when unavailable or non-TTY. */
++export function startNativePrepaint(version, cwd) {
++	return native("startNativePrepaint")?.(version, cwd) ?? false;
++}
++
++/** Stop the native speculative prompt, restore termios, and return any typed draft. */
++export function stopNativePrepaint() {
++	return native("stopNativePrepaint")?.() ?? null;
++}

@@ -41,24 +41,22 @@ let
     '';
   };
 
-  # Cross-compile omp (Rust omp-natives cdylib + Bun standalone binary) from
-  # source on the build platform (x86_64-linux) for aarch64-unknown-linux-gnu.
-  # Works with any consumer nixpkgs revision and needs no aarch64-linux builder.
-  ompAarch64 = pkgsCrossGlibc.stdenv.mkDerivation {
-    pname = "omp-aarch64-cross";
+  # Cross-compile omp's Rust native addon (pi_natives.linux-arm64.node)
+  # independently of the JS bundle so JS/CLI iterations rebuild in seconds and
+  # Rust compilation stays completely decoupled from bun2nix.
+  ompNativesAarch64 = pkgsCrossGlibc.stdenv.mkDerivation {
+    pname = "omp-natives-aarch64-cross";
     inherit (ompNative)
       version
       src
       cargoDeps
-      postUnpack
       postPatch
       ;
-    bunDeps = bun2nixLib.fetchBunDeps {
-      bunNix = "${inputs.llm-agents}/packages/omp/bun.nix";
-    };
+    patches = (ompNative.patches or [ ]) ++ [
+      ../patches/omp/0003-natives-off-thread-prepaint.patch
+    ];
 
     nativeBuildInputs = [
-      bun2nixLib.hook
       pkgs.bun
       llmAgentsBuild.unpinCargoMsrvHook
       pkgsCrossGlibc.buildPackages.rustc
@@ -87,8 +85,7 @@ let
     env = {
       RUSTC_BOOTSTRAP = 1;
       CARGO_UNSTABLE_TRIM_PATHS = "true";
-      CARGO_PROFILE_RELEASE_LTO = "thin";
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = 16;
+      CARGO_INCREMENTAL = 0;
       RUSTONIG_SYSTEM_LIBONIG = "1";
       ZSTD_SYS_USE_PKG_CONFIG = "1";
       PKG_CONFIG_ALLOW_CROSS = "1";
@@ -120,6 +117,63 @@ let
     };
 
     dontUseCmakeConfigure = true;
+    dontStrip = true;
+    dontFixup = true;
+    doInstallCheck = false;
+
+    buildPhase = ''
+      runHook preBuild
+
+      export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}"
+
+      echo "Cross-compiling Rust native addon (aarch64-unknown-linux-gnu)..."
+      cargo build --profile local -p omp-natives \
+        --target aarch64-unknown-linux-gnu \
+        --target-dir target
+
+      mkdir -p packages/natives/native
+      cp target/aarch64-unknown-linux-gnu/local/libpi_natives.so \
+        packages/natives/native/pi_natives.linux-arm64.node
+
+      # The loader rejects an addon without the post-link release stamp.
+      bun scripts/stamp-native-version.ts \
+        packages/natives/native/pi_natives.linux-arm64.node --no-sign
+
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/lib/omp"
+      cp packages/natives/native/pi_natives.linux-arm64.node "$out/lib/omp/"
+      runHook postInstall
+    '';
+  };
+
+  # Cross-compile omp's standalone Bun binary on x86_64-linux for
+  # aarch64-unknown-linux-gnu and pair it with ompNativesAarch64.
+  ompAarch64 = pkgs.stdenv.mkDerivation {
+    pname = "omp-aarch64-cross";
+    inherit (ompNative)
+      version
+      src
+      postUnpack
+      postPatch
+      ;
+    patches = (ompNative.patches or [ ]) ++ [
+      ../patches/omp/0001-startup-lazy-legacy-pi-overrides.patch
+      ../patches/omp/0002-startup-fast-path-scoped-models.patch
+      ../patches/omp/0004-cli-wire-native-prepaint.patch
+    ];
+    bunDeps = bun2nixLib.fetchBunDeps {
+      bunNix = "${inputs.llm-agents}/packages/omp/bun.nix";
+    };
+
+    nativeBuildInputs = [
+      bun2nixLib.hook
+      pkgs.bun
+    ];
+
     dontUseBunBuild = true;
     dontUseBunInstall = true;
     dontRunLifecycleScripts = true;
@@ -131,21 +185,6 @@ let
 
     buildPhase = ''
       runHook preBuild
-
-      export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}"
-
-      echo "Cross-compiling Rust native addon (aarch64-unknown-linux-gnu)..."
-      cargo build --release -p omp-natives \
-        --target aarch64-unknown-linux-gnu \
-        --target-dir target
-
-      mkdir -p packages/natives/native
-      cp target/aarch64-unknown-linux-gnu/release/libpi_natives.so \
-        packages/natives/native/pi_natives.linux-arm64.node
-
-      # The loader rejects an addon without the post-link release stamp.
-      bun scripts/stamp-native-version.ts \
-        packages/natives/native/pi_natives.linux-arm64.node --no-sign
 
       echo "Generating docs index..."
       bun packages/coding-agent/scripts/generate-docs-index.ts --generate
@@ -172,7 +211,7 @@ let
       runHook preInstall
       mkdir -p "$out/lib/omp"
       cp dist/omp "$out/lib/omp/omp"
-      cp packages/natives/native/pi_natives.linux-arm64.node "$out/lib/omp/"
+      cp "${ompNativesAarch64}/lib/omp/pi_natives.linux-arm64.node" "$out/lib/omp/"
       runHook postInstall
     '';
   };
@@ -305,26 +344,6 @@ let
         ln -s "python''${pyVerTag}.zip" "$out/lib/python3.zip"
       '';
 
-  # Static musl C in-guest warm standby PTY daemon/client for omp inside unkernel.
-  vakhta-omp-warm = pkgsMusl.stdenv.mkDerivation {
-    pname = "vakhta-omp-warm";
-    version = "0.1.0";
-    src = lib.fileset.toSource {
-      root = ../../tabnet/guest;
-      fileset = ../../tabnet/guest;
-    };
-    buildPhase = ''
-      runHook preBuild
-      $CC -O2 -Wall -Wextra -o vakhta-omp-warm vakhta_omp_warm.c -lutil
-      runHook postBuild
-    '';
-    installPhase = ''
-      runHook preInstall
-      install -Dm755 vakhta-omp-warm "$out/bin/vakhta-omp-warm"
-      runHook postInstall
-    '';
-  };
-
   guestBootScript = pkgs.writeScript "vakhta-guest-boot" ''
     #!/bin/sh
     set -eu
@@ -366,6 +385,17 @@ let
       - "vakhta/*"
     EOF
     fi
+    if [ ! -f /root/.omp/agent/models.yml ]; then
+      cat > /root/.omp/agent/models.yml <<'EOF'
+    providers:
+      vakhta:
+        baseUrl: https://10.78.0.1:8443/v1
+        api: openai-completions
+        apiKey: vakhta-mtls
+        models:
+          - id: default
+    EOF
+    fi
 
     if [ -r /run/vakhta/env.sh ]; then
       # shellcheck disable=SC1091
@@ -375,7 +405,7 @@ let
 
     if [ -r /run/vakhta/nebula.yml ]; then
       if ! pidof nebula >/dev/null 2>&1; then
-        /opt/vakhta/bin/nebula -config /run/vakhta/nebula.yml >/run/vakhta/nebula.log 2>&1 &
+        /opt/vakhta/bin/nebula -config /run/vakhta/nebula.yml </dev/null >/run/vakhta/nebula.log 2>&1 &
       fi
       waited=0
       while ! /opt/vakhta/bin/ip -4 addr show dev nebula.vakhta 2>/dev/null | grep -q "inet "; do
@@ -405,11 +435,9 @@ let
     fi
     printf '\033[2mTry: ip -br addr | ip route | python3 --version | omp --version | vakhta sessions | vakhta runners\033[0m\n\n'
 
-    # Pre-warm interactive omp on an in-guest standby PTY so running `omp` opens immediately.
-    if [ -x /opt/vakhta/bin/vakhta-omp-warm ] && ! pidof vakhta-omp-warm >/dev/null 2>&1; then
-      /opt/vakhta/bin/vakhta-omp-warm serve /run/vakhta/omp-warm.sock 100 30 -- \
-        /opt/vakhta/bin/omp --direct >/run/vakhta/omp-warm.log 2>&1 &
-    fi
+    # One-shot page-cache prefetch of omp + pi_natives so cold `omp` skips
+    # HTTP-range page faults without running any background daemon.
+    (cat /opt/vakhta/opt/vakhta-omp/bin/omp /opt/vakhta/opt/vakhta-omp/lib/pi_natives.linux-arm64.node >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
 
     export PS1='vakhta[unkernel]$ '
     exec /opt/vakhta/bin/bash --norc
@@ -423,15 +451,12 @@ let
       cat "$ROOT/VERSION"
       exit 0
     fi
-    if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -S /run/vakhta/omp-warm.sock ] && [ -x /opt/vakhta/bin/vakhta-omp-warm ]; then
-      if /opt/vakhta/bin/vakhta-omp-warm attach /run/vakhta/omp-warm.sock; then
-        exit 0
-      fi
-    fi
-    if [ "$#" -ge 1 ] && [ "$1" = "--direct" ]; then
-      shift
-    fi
+    export PI_OFFLINE=1
     export PI_SKIP_VERSION_CHECK=1
+    # Disable JSC's optimizing DFG/FTL tiers inside aarch64-to-WASM emulation
+    # to avoid double JIT-over-JIT compilation stalls.
+    export BUN_JSC_useDFGJIT=0
+    export BUN_JSC_useFTLJIT=0
     export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     exec "$ROOT/lib/ld-linux-aarch64.so.1" \
       --library-path "$ROOT/lib" \
@@ -460,7 +485,6 @@ let
     cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
     cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
     cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
-    cp -L "${vakhta-omp-warm}/bin/vakhta-omp-warm" "$out/bin/vakhta-omp-warm"
     chmod 0755 \
       "$out/bin/bash" \
       "$out/bin/busybox" \
@@ -470,8 +494,7 @@ let
       "$out/bin/vakhta" \
       "$out/bin/clear" \
       "$out/bin/tput" \
-      "$out/bin/python3" \
-      "$out/bin/vakhta-omp-warm"
+      "$out/bin/python3"
     ln -s python3 "$out/bin/python"
     cp -a "${python3GuestBundle}/lib/." "$out/lib/"
 

@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 46f7c01..05c2577 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -1151,8 +1151,12 @@ export async function resolveScopedModels(
+ ): Promise<ScopedModel[]> {
+ 	const modelPatterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
+ 	if (!modelPatterns || modelPatterns.length === 0) return [];
+-	await hydrateModelCaches?.();
+ 	const preferences = getModelMatchPreferences(activeSettings);
++	// Check already-loaded models (e.g. custom models.yml) before hydrating all
++	// credential-scoped provider caches.
++	const initialModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
++	if (initialModels.length > 0) return initialModels;
++	await hydrateModelCaches?.();
+ 	const scopedModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
+ 	if (scopedModels.length > 0 || modelRegistry.getDiscoverableProviders().length === 0) return scopedModels;
+ 	await modelRegistry.refresh("online-if-uncached");

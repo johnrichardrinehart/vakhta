@@ -1,0 +1,51 @@
+diff --git a/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts b/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts
+index 4be3386..e40f87a 100644
+--- a/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts
++++ b/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts
+@@ -1264,9 +1264,6 @@ async function rewriteLegacyExtensionSource(
+ 	sources?: ExtensionGraphSources,
+ ): Promise<string> {
+ 	if (sources?.isPlainLeafEntry(importerPath, source)) return source;
+-	// Compiled mode completes the override map from the build-supplied module
+-	// keys on first use; every rewrite path must see the full map.
+-	await ensureLegacyPiOverridesReady();
+ 	const analysis = sources ? await sources.analyze(importerPath) : getExtensionSourceAnalysis(source, importerPath);
+ 	const references = analysis.references;
+ 	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
+@@ -1278,6 +1275,10 @@ async function rewriteLegacyExtensionSource(
+ 		let replacement: string | null = null;
+ 		const remappedSpecifier = remapLegacyPiSpecifier(specifier);
+ 		if (remappedSpecifier) {
++			// Compiled mode completes the override map from the build-supplied module
++			// keys on first legacy-specifier use instead of eagerly loading them for
++			// extensions that only import standard/relative modules.
++			await ensureLegacyPiOverridesReady();
+ 			try {
+ 				replacement = toImportSpecifier(resolveCanonicalPiSpecifier(remappedSpecifier));
+ 			} catch {
+@@ -1309,6 +1310,9 @@ async function rewriteLegacyExtensionSource(
+ 	// changes on every same-process reload and would force a Babel reparse.
+ 	// Import and require references never overlap, so one pass applies both.
+ 	replacements.push(...(await collectExtensionSpecifierReplacements(references, importerPath, false, sources)));
++	if (analysis.jsxImportSources.some(pragma => remapLegacyPiSpecifier(pragma.specifier) !== null)) {
++		await ensureLegacyPiOverridesReady();
++	}
+ 	return applySourceEdits(source, [
+ 		...replacements.map(toSpecifierEdit),
+ 		...jsxImportSourceEdits(analysis.jsxImportSources),
+@@ -2122,6 +2126,7 @@ async function resolveExtensionCommonJsRequire(
+ 	}
+ 	const remappedSpecifier = remapLegacyPiSpecifier(specifier);
+ 	if (remappedSpecifier) {
++		await ensureLegacyPiOverridesReady();
+ 		let resolved: string | null = null;
+ 		try {
+ 			resolved = resolveCanonicalPiSpecifier(remappedSpecifier);
+@@ -2949,7 +2954,6 @@ async function importLegacyPiModule(entryRealPath: string, reload: boolean): Pro
+ 	const pendingSources = await logger.time("prepareModule", async () => {
+ 		// The entry is imported by its real path, so that is the one Bun must read.
+ 		if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
+-		await ensureLegacyPiOverridesReady();
+ 		return ensureExtensionGraphHook(entryRealPath, reload);
+ 	});
+ 	try {
