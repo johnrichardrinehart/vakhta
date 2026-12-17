@@ -343,6 +343,18 @@ async fn handle_client(
         return;
     }
 
+    // Read framed client messages in a dedicated task so `read_frame` (which
+    // uses non-cancel-safe `read_exact`) is never cancelled mid-frame by
+    // concurrent PTY output in `tokio::select!`.
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(256);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame(&mut rd).await {
+            if in_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             changed = exit_rx.changed() => {
@@ -352,35 +364,71 @@ async fn handle_client(
                         // Drain any final PTY output already queued before reporting EXIT.
                         while let Ok(chunk) = sub.try_recv() {
                             if write_frame(&mut wr, TAG_DATA, &chunk).await.is_err() {
+                                reader_task.abort();
                                 return;
                             }
                         }
                         let _ = write_frame(&mut wr, TAG_EXIT, &code.to_be_bytes()).await;
+                        reader_task.abort();
                         return;
                     }
                 } else {
+                    reader_task.abort();
                     return;
                 }
             }
             recv = sub.recv() => {
                 match recv {
-                    Ok(chunk) => {
+                    Ok(mut chunk) => {
+                        while chunk.len() < 64 * 1024 {
+                            match sub.try_recv() {
+                                Ok(more) => chunk.extend_from_slice(&more),
+                                Err(_) => break,
+                            }
+                        }
                         if write_frame(&mut wr, TAG_DATA, &chunk).await.is_err() {
+                            reader_task.abort();
                             return;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        reader_task.abort();
+                        return;
+                    }
                 }
             }
-            frame = read_frame(&mut rd) => {
+            frame = in_rx.recv() => {
                 match frame {
-                    Ok(Some((TAG_DATA, bytes))) => {
+                    Some((TAG_DATA, mut bytes)) => {
+                        let mut pending_resize = None;
+                        while let Ok(next) = in_rx.try_recv() {
+                            match next {
+                                (TAG_DATA, more) => bytes.extend_from_slice(&more),
+                                (TAG_RESIZE, rbytes) if rbytes.len() == 4 => {
+                                    pending_resize = Some(rbytes);
+                                }
+                                _ => {}
+                            }
+                        }
                         if !bytes.is_empty() && write_all_fd(master_raw, &bytes).is_err() {
+                            reader_task.abort();
                             return;
                         }
+                        if let Some(rbytes) = pending_resize {
+                            let cols = u16::from_be_bytes([rbytes[0], rbytes[1]]).max(1);
+                            let rows = u16::from_be_bytes([rbytes[2], rbytes[3]]).max(1);
+                            if (cols, rows) != *current_size {
+                                *current_size = (cols, rows);
+                                set_winsize(master_raw, cols, rows);
+                            }
+                            // SAFETY: `child_pid` is a valid session leader spawned by this holder.
+                            unsafe {
+                                let _ = libc::kill(-child_pid, libc::SIGWINCH);
+                            }
+                        }
                     }
-                    Ok(Some((TAG_RESIZE, bytes))) if bytes.len() == 4 => {
+                    Some((TAG_RESIZE, bytes)) if bytes.len() == 4 => {
                         let cols = u16::from_be_bytes([bytes[0], bytes[1]]).max(1);
                         let rows = u16::from_be_bytes([bytes[2], bytes[3]]).max(1);
                         if (cols, rows) != *current_size {
@@ -394,8 +442,11 @@ async fn handle_client(
                             let _ = libc::kill(-child_pid, libc::SIGWINCH);
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => return,
+                    Some(_) => {}
+                    None => {
+                        reader_task.abort();
+                        return;
+                    }
                 }
             }
         }
@@ -441,30 +492,45 @@ pub async fn run_attach(socket_path: &Path) -> io::Result<i32> {
             }
         })?;
 
+    // Read framed server output in a dedicated task so `read_frame` (which
+    // uses non-cancel-safe `read_exact`) is never cancelled mid-frame by
+    // incoming stdin keystrokes or SIGWINCH in `tokio::select!`.
+    let (srv_tx, mut srv_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(256);
+    let srv_reader_task = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame(&mut rd).await {
+            if srv_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut stdout = io::stdout();
     // Clear screen cleanly before replaying the pre-warmed omp banner.
     let _ = stdout.write_all(b"\x1b[2J\x1b[H");
     let _ = stdout.flush();
     let exit_code = loop {
         tokio::select! {
-            frame = read_frame(&mut rd) => {
+            frame = srv_rx.recv() => {
                 match frame {
-                    Ok(Some((TAG_DATA, bytes))) => {
+                    Some((TAG_DATA, bytes)) => {
                         if !bytes.is_empty() {
                             let _ = stdout.write_all(&bytes);
                             let _ = stdout.flush();
                         }
                     }
-                    Ok(Some((TAG_EXIT, bytes))) if bytes.len() == 4 => {
+                    Some((TAG_EXIT, bytes)) if bytes.len() == 4 => {
                         break i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break 0,
+                    Some(_) => {}
+                    None => break 0,
                 }
             }
             maybe_bytes = stdin_rx.recv() => {
                 match maybe_bytes {
-                    Some(bytes) => {
+                    Some(mut bytes) => {
+                        while let Ok(more) = stdin_rx.try_recv() {
+                            bytes.extend_from_slice(&more);
+                        }
                         if write_frame(&mut wr, TAG_DATA, &bytes).await.is_err() {
                             break 0;
                         }
@@ -488,6 +554,7 @@ pub async fn run_attach(socket_path: &Path) -> io::Result<i32> {
             }
         }
     };
+    srv_reader_task.abort();
 
     // Ensure cursor is visible again before returning to bash.
     let _ = stdout.write_all(b"\x1b[?25h");
@@ -569,5 +636,79 @@ mod tests {
         let holder_exit = holder.await.expect("holder join");
         assert_eq!(holder_exit, 7);
         assert!(!sock.exists(), "socket must be cleaned up after child exit");
+    }
+
+    #[tokio::test]
+    async fn bidirectional_burst_preserves_every_byte_without_framing_desync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("omp-burst.sock");
+
+        let sock_srv = sock.clone();
+        // Continuously echo incoming lines while also emitting background
+        // output so `handle_client` sees overlapping PTY output and client
+        // input frames simultaneously.
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "stty raw -echo; while IFS= read -r line; do printf 'ACK:%s\\n' \"$line\"; [ \"$line\" = \"DONE\" ] && break; done; exit 0".to_string(),
+        ];
+
+        let holder = tokio::spawn(async move {
+            run_hold(&sock_srv, None, 100, 30, &cmd)
+                .await
+                .expect("run_hold")
+        });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sock.exists(), "holder socket must exist");
+
+        let stream = UnixStream::connect(&sock).await.expect("connect");
+        let (mut rd, mut wr) = stream.into_split();
+
+        let reader = tokio::spawn(async move {
+            let mut collected = Vec::new();
+            while let Ok(Some((tag, payload))) = read_frame(&mut rd).await {
+                match tag {
+                    TAG_DATA => collected.extend_from_slice(&payload),
+                    TAG_EXIT => break,
+                    _ => {}
+                }
+            }
+            String::from_utf8_lossy(&collected).into_owned()
+        });
+
+        // Blast 200 single-byte framed bursts concurrently while replies arrive.
+        for i in 0..40 {
+            let msg = format!("msg-{i:03}\n");
+            for b in msg.as_bytes() {
+                write_frame(&mut wr, TAG_DATA, &[*b])
+                    .await
+                    .expect("write byte");
+            }
+        }
+        write_frame(&mut wr, TAG_DATA, b"DONE\n")
+            .await
+            .expect("write done");
+
+        let output = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("reader timed out (framing desync!)")
+            .expect("reader join");
+
+        for i in 0..40 {
+            let expected = format!("ACK:msg-{i:03}");
+            assert!(
+                output.contains(&expected),
+                "missing {expected} in output (len={})",
+                output.len()
+            );
+        }
+        assert!(output.contains("ACK:DONE"));
+        assert_eq!(holder.await.expect("holder join"), 0);
     }
 }

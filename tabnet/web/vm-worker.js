@@ -17,6 +17,25 @@ let net = null;
 let activePty = null;
 let activeBootGen = 0;
 let prewarmPromise = null;
+let pendingPtyInput = "";
+let ptyInputFlushing = false;
+
+function flushPtyInput() {
+  if (ptyInputFlushing || !activePty || !pendingPtyInput) return;
+  const pty = activePty;
+  const chunk = pendingPtyInput;
+  pendingPtyInput = "";
+  ptyInputFlushing = true;
+  pty
+    .write(chunk)
+    .catch(() => {})
+    .finally(() => {
+      ptyInputFlushing = false;
+      if (activePty === pty && pendingPtyInput) {
+        flushPtyInput();
+      }
+    });
+}
 
 function toBase64(text) {
   const bytes = new TextEncoder().encode(text);
@@ -188,6 +207,8 @@ async function startShell(msg) {
     } catch (_) {}
     activePty = null;
   }
+  pendingPtyInput = "";
+  ptyInputFlushing = false;
   try {
     const kernel = await ensureVmBooted(cpus);
     if (bootGen !== activeBootGen) return;
@@ -262,8 +283,9 @@ self.addEventListener("message", (ev) => {
       startShell(msg);
       break;
     case "pty-input":
-      if (activePty && typeof msg.data === "string") {
-        activePty.write(msg.data).catch(() => {});
+      if (activePty && typeof msg.data === "string" && msg.data.length > 0) {
+        pendingPtyInput += msg.data;
+        flushPtyInput();
       }
       break;
     case "pty-resize":
@@ -281,6 +303,8 @@ self.addEventListener("message", (ev) => {
         } catch (_) {}
         activePty = null;
       }
+      pendingPtyInput = "";
+      ptyInputFlushing = false;
       if (net) {
         try {
           net.close();

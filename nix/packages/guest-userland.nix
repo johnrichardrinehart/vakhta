@@ -462,10 +462,11 @@ let
     fi
     export PI_OFFLINE=1
     export PI_SKIP_VERSION_CHECK=1
-    # Disable JSC's optimizing DFG/FTL tiers inside aarch64-to-WASM emulation
-    # to avoid double JIT-over-JIT compilation stalls.
+    # Disable JSC's optimizing DFG/FTL tiers and background JIT workers inside
+    # aarch64-to-WASM emulation to avoid double JIT-over-JIT compilation stalls.
     export BUN_JSC_useDFGJIT=0
     export BUN_JSC_useFTLJIT=0
+    export BUN_JSC_useConcurrentJIT=0
     export LD_LIBRARY_PATH="$ROOT/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     exec "$ROOT/lib/ld-linux-aarch64.so.1" \
       --library-path "$ROOT/lib" \

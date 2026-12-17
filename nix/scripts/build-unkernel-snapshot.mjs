@@ -142,6 +142,7 @@ const holderStart = await vm.exec("sh", [
     "export PI_SKIP_VERSION_CHECK=1",
     "export BUN_JSC_useDFGJIT=0",
     "export BUN_JSC_useFTLJIT=0",
+    "export BUN_JSC_useConcurrentJIT=0",
     "export LD_LIBRARY_PATH=/opt/vakhta/opt/vakhta-omp/lib",
     "setsid /opt/vakhta/bin/vakhta _omp-hold --socket /run/vakhta-warm/omp.sock --pid-file /run/vakhta-warm/omp.pid --cols 100 --rows 30 -- /opt/vakhta/opt/vakhta-omp/lib/ld-linux-aarch64.so.1 --library-path /opt/vakhta/opt/vakhta-omp/lib /opt/vakhta/opt/vakhta-omp/bin/omp --allow-home --extension /opt/vakhta/opt/vakhta-omp/extension </dev/null >/run/vakhta-warm/hold.log 2>&1 &",
   ].join(" && "),
@@ -251,35 +252,39 @@ while (performance.now() - tIdle0 < 25_000) {
   prevTicks = ticks;
 }
 
-// Warm up JSC's interactive typing, slash-command, and backspace paths before
-// snapshotting so the very first keystrokes after restore avoid cold JIT stalls.
-const warmupChars = "warmup-typing";
+// Warm up JSC's interactive typing, word/space, and backspace paths past its
+// Baseline JIT threshold before snapshotting so initial browser typing and
+// deleting never trigger cold JIT stalls.
+const warmupPhrase = "hello world warmup typing test ";
+const warmupCycles = 2;
 const warmupLatencies = [];
-for (const ch of warmupChars) {
-  const beforeLen = probeBuf.length;
-  const tKey = performance.now();
-  await probe.write(ch);
-  while (
-    performance.now() - tKey < 8_000 &&
-    !stripAnsi(probeBuf.slice(beforeLen)).includes(ch)
-  ) {
-    await sleep(15);
+for (let cycle = 0; cycle < warmupCycles; cycle += 1) {
+  for (const ch of warmupPhrase) {
+    const beforeLen = probeBuf.length;
+    const tKey = performance.now();
+    await probe.write(ch);
+    while (performance.now() - tKey < 8_000 && probeBuf.length === beforeLen) {
+      await sleep(10);
+    }
+    if (probeBuf.length === beforeLen) {
+      throw new Error(
+        `pre-snapshot keystroke warmup '${ch}' (cycle ${cycle}) produced no output`,
+      );
+    }
+    warmupLatencies.push(Math.round(performance.now() - tKey));
   }
-  if (!stripAnsi(probeBuf.slice(beforeLen)).includes(ch)) {
-    throw new Error(
-      `pre-snapshot keystroke warmup '${ch}' was not echoed by omp`,
-    );
+  for (let i = 0; i < warmupPhrase.length; i += 1) {
+    const beforeLen = probeBuf.length;
+    const tBs = performance.now();
+    await probe.write("\x7f");
+    while (performance.now() - tBs < 8_000 && probeBuf.length === beforeLen) {
+      await sleep(10);
+    }
   }
-  warmupLatencies.push(Math.round(performance.now() - tKey));
 }
 console.log(
-  `[snapshot] pre-snapshot typing warmup (${warmupChars.length} keys) ms=[${warmupLatencies.join(", ")}]`,
+  `[snapshot] pre-snapshot typing warmup (${warmupLatencies.length} keys + ${warmupLatencies.length} bs) last-10-ms=[${warmupLatencies.slice(-10).join(", ")}]`,
 );
-// Clear the editor cleanly via Backspace so the backspace path is warm too.
-for (let i = 0; i < warmupChars.length; i += 1) {
-  await probe.write("\x7f");
-  await sleep(30);
-}
 await sleep(400);
 
 // Disconnect the probe client cleanly (omp remains alive inside _omp-hold).
@@ -404,13 +409,52 @@ for (const ch of postRestoreKeys) {
   }
   postRestoreLatencies.push(Math.round(performance.now() - tK));
 }
+// Verify rapid overlapping burst typing + burst backspace never desyncs _omp-hold/_omp-attach.
+const burstPhrase = " burst typing check!";
+const burstOff = out2.length;
+const tBurst0 = performance.now();
+for (const ch of burstPhrase) {
+  await p2.write(ch);
+  await sleep(25);
+}
+while (
+  performance.now() - tBurst0 < 8_000 &&
+  !stripAnsi(out2.slice(burstOff)).includes(burstPhrase.trim())
+) {
+  await sleep(15);
+}
+if (!stripAnsi(out2.slice(burstOff)).includes(burstPhrase.trim())) {
+  throw new Error(
+    `snapshot self-check failed: burst typing did not echo; tail=${stripAnsi(out2.slice(burstOff)).slice(-200)}`,
+  );
+}
+const burstMs = Math.round(performance.now() - tBurst0);
+const totalErase = postRestoreKeys.length + burstPhrase.length;
+const bsOff = out2.length;
+const tBs0 = performance.now();
+for (let i = 0; i < totalErase; i += 1) {
+  await p2.write("\x7f");
+  await sleep(20);
+}
+while (
+  performance.now() - tBs0 < 8_000 &&
+  !stripAnsi(out2.slice(bsOff)).includes("to change thinking effort")
+) {
+  await sleep(15);
+}
+if (!stripAnsi(out2.slice(bsOff)).includes("to change thinking effort")) {
+  throw new Error(
+    `snapshot self-check failed: burst backspace did not clear editor; tail=${stripAnsi(out2.slice(bsOff)).slice(-200)}`,
+  );
+}
+const bsBurstMs = Math.round(performance.now() - tBs0);
 r2Run = false;
 await r2.cancel().catch(() => {});
 await pump2;
 await vm2.stop();
 
 console.log(
-  `[snapshot] self-check PASS: decode=${(tRest0 - tDec0).toFixed(0)} ms, restore=${(tRest1 - tRest0).toFixed(0)} ms, attach-banner=${banner2At.toFixed(0)} ms, keystrokes-ms=[${postRestoreLatencies.join(", ")}]`,
+  `[snapshot] self-check PASS: decode=${(tRest0 - tDec0).toFixed(0)} ms, restore=${(tRest1 - tRest0).toFixed(0)} ms, attach-banner=${banner2At.toFixed(0)} ms, keystrokes-ms=[${postRestoreLatencies.join(", ")}], burst20=${burstMs} ms, bs28=${bsBurstMs} ms`,
 );
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
