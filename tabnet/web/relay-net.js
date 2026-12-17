@@ -9,14 +9,29 @@
 
 const OUTER_HEADER_LEN = 6;
 export const MAX_UDP_PAYLOAD = 65507;
+export const HEARTBEAT_FRAME = new Uint8Array([0x56, 0x4b, 0x48, 0x42]); // "VKHB"
 
 const BACKOFF_INITIAL_MS = 500;
 const BACKOFF_MAX_MS = 5000;
 const STABLE_OPEN_MS = 5000;
+const HEARTBEAT_INTERVAL_MS = 10000;
+const HEARTBEAT_TIMEOUT_MS = 6000;
+const HANDOVER_PROBE_TIMEOUT_MS = 3000;
 const MAX_PENDING_SEND = 64;
 
 const CLOSE_CODE_EXPIRED = 4001;
 const CLOSE_CODE_QUOTA = 4002;
+
+function isHeartbeatFrame(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  return (
+    bytes.byteLength === HEARTBEAT_FRAME.byteLength &&
+    bytes[0] === HEARTBEAT_FRAME[0] &&
+    bytes[1] === HEARTBEAT_FRAME[1] &&
+    bytes[2] === HEARTBEAT_FRAME[2] &&
+    bytes[3] === HEARTBEAT_FRAME[3]
+  );
+}
 
 function parseIpv4(host) {
   if (typeof host !== "string") return null;
@@ -73,20 +88,38 @@ export function createVakhtaRelayNetBackend({
   backoffInitialMs = BACKOFF_INITIAL_MS,
   backoffMaxMs = BACKOFF_MAX_MS,
   stableOpenMs = STABLE_OPEN_MS,
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+  heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
+  handoverProbeTimeoutMs = HANDOVER_PROBE_TIMEOUT_MS,
 } = {}) {
   const WsCtor = WebSocketImpl || globalThis.WebSocket;
   let currentWsUrl = wsUrl;
   let ws = null;
   let closed = false;
   let terminalClosed = false;
+  let isOffline = false;
+  let serverSupportsHeartbeat = false;
   let reconnectTimer = null;
   let stableOpenTimer = null;
+  let heartbeatTimer = null;
+  let heartbeatWatchdog = null;
   let backoffMs = backoffInitialMs;
   const pendingSend = [];
   const flowsByPeer = new Map(); // "ip:port" -> Set<{ onMessage, onClose }>
 
   function peerKey(host, port) {
     return `${host}:${port}`;
+  }
+
+  function clearHeartbeatTimers() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (heartbeatWatchdog) {
+      clearTimeout(heartbeatWatchdog);
+      heartbeatWatchdog = null;
+    }
   }
 
   function clearTimers() {
@@ -98,6 +131,72 @@ export function createVakhtaRelayNetBackend({
       clearTimeout(stableOpenTimer);
       stableOpenTimer = null;
     }
+    clearHeartbeatTimers();
+  }
+
+  function clearWatchdog() {
+    if (heartbeatWatchdog) {
+      clearTimeout(heartbeatWatchdog);
+      heartbeatWatchdog = null;
+    }
+  }
+
+  function forceReconnectNow(reason) {
+    if (closed || terminalClosed || !currentWsUrl) return;
+    clearTimers();
+    backoffMs = backoffInitialMs;
+    if (ws) {
+      const stale = ws;
+      ws = null;
+      try {
+        stale.close(4000, reason || "network handover");
+      } catch (_) {}
+    }
+    onStatus("reconnecting");
+    ensureSocket();
+  }
+
+  function sendLivenessProbe(timeoutMs, requireSupport = true) {
+    if (closed || terminalClosed || !ws || ws.readyState !== WsCtor.OPEN) {
+      return;
+    }
+    const sock = ws;
+    try {
+      sock.send(HEARTBEAT_FRAME);
+    } catch (_) {
+      forceReconnectNow("heartbeat send failed");
+      return;
+    }
+    if (timeoutMs > 0 && (!requireSupport || serverSupportsHeartbeat)) {
+      clearWatchdog();
+      heartbeatWatchdog = setTimeout(() => {
+        heartbeatWatchdog = null;
+        if (ws === sock && !closed && !terminalClosed) {
+          forceReconnectNow("heartbeat timeout");
+        }
+      }, timeoutMs);
+    }
+  }
+
+  function startHeartbeatLoop(sock) {
+    clearHeartbeatTimers();
+    if (!(heartbeatIntervalMs > 0)) return;
+    heartbeatTimer = setInterval(() => {
+      if (ws !== sock || closed || terminalClosed) {
+        clearHeartbeatTimers();
+        return;
+      }
+      sendLivenessProbe(heartbeatTimeoutMs, true);
+    }, heartbeatIntervalMs);
+  }
+
+  function enqueuePendingFrame(frame) {
+    // Ring-buffer behavior during prolonged offline blackouts (subways/tunnels):
+    // drop the oldest stale datagram so fresh Nebula handshakes always get through.
+    if (pendingSend.length >= MAX_PENDING_SEND) {
+      pendingSend.shift();
+    }
+    pendingSend.push(frame);
   }
 
   function ensureSocket() {
@@ -132,11 +231,17 @@ export function createVakhtaRelayNetBackend({
           break;
         }
       }
+      startHeartbeatLoop(sock);
     });
 
     sock.addEventListener("message", (ev) => {
       if (ws !== sock || closed) return;
       if (!(ev.data instanceof ArrayBuffer)) return;
+      clearWatchdog();
+      if (isHeartbeatFrame(ev.data)) {
+        serverSupportsHeartbeat = true;
+        return;
+      }
       const decoded = decodeUdpFrame(ev.data);
       if (!decoded) return;
       const key = peerKey(decoded.host, decoded.port);
@@ -163,6 +268,7 @@ export function createVakhtaRelayNetBackend({
         clearTimeout(stableOpenTimer);
         stableOpenTimer = null;
       }
+      clearHeartbeatTimers();
       if (closed) {
         onStatus("closed");
         return;
@@ -273,10 +379,10 @@ export function createVakhtaRelayNetBackend({
               // Queue below so transient send errors do not drop the frame.
             }
           }
-          if (pendingSend.length < MAX_PENDING_SEND) {
-            pendingSend.push(frame);
+          enqueuePendingFrame(frame);
+          if (!reconnectTimer && !isOffline) {
+            ensureSocket();
           }
-          ensureSocket();
         },
         close() {
           if (flowClosed) return;
@@ -288,6 +394,38 @@ export function createVakhtaRelayNetBackend({
           }
         },
       };
+    },
+
+    handleNetworkChange(kind) {
+      if (closed || terminalClosed || !currentWsUrl) return;
+      if (kind === "offline") {
+        isOffline = true;
+        onStatus("offline");
+        return;
+      }
+      isOffline = false;
+      // On online / connection-change / tab-visible: reset backoff, immediately
+      // reconnect if down, or probe an OPEN socket to evict half-open zombies
+      // left behind by a Wi-Fi -> cellular handover.
+      backoffMs = backoffInitialMs;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (
+        !ws ||
+        ws.readyState === WsCtor.CLOSED ||
+        ws.readyState === WsCtor.CLOSING
+      ) {
+        ensureSocket();
+        return;
+      }
+      if (ws.readyState === WsCtor.OPEN) {
+        sendLivenessProbe(handoverProbeTimeoutMs, true);
+      } else if (ws.readyState === WsCtor.CONNECTING && kind === "online") {
+        // Re-initiate connect on the newly available interface if stuck connecting.
+        forceReconnectNow("network online");
+      }
     },
 
     close() {

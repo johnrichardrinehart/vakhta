@@ -529,12 +529,24 @@
       return this.grid[rowIdx]?.[col] || DEFAULT_BLANK_CELL;
     }
 
-    _lastContentCol(rowIdx, fromCol, rightBound) {
-      for (let c = rightBound; c >= fromCol; c -= 1) {
+    _editableSegmentEnd(rowIdx, fromCol, rightBound) {
+      let lastNonBlank = fromCol - 1;
+      let runSpaces = 0;
+      for (let c = fromCol; c <= rightBound; c += 1) {
         const cell = this._effectiveCell(rowIdx, c);
-        if (cell.ch !== " " && !cell.style.dim) return c;
+        if (cell.style.dim && cell.ch !== " ") break;
+        if (cell.ch === " ") {
+          runSpaces += 1;
+          // Stop before a wide whitespace gap (e.g. before right-aligned
+          // prompts or status hints) so editing left-side text never shifts
+          // or collides with right-aligned terminal decorations.
+          if (runSpaces >= 3) break;
+        } else {
+          runSpaces = 0;
+          lastNonBlank = c;
+        }
       }
-      return fromCol - 1;
+      return lastNonBlank;
     }
 
     predictInput(data) {
@@ -542,12 +554,19 @@
       const isArrowLeft = data === "\x1b[D" || data === "\x1bOD";
       const isArrowRight = data === "\x1b[C" || data === "\x1bOC";
       const isBackspace = data === "\x7f" || data === "\x08";
+      const isDelete = data === "\x1b[3~";
       const isPrintable =
         data.length === 1 &&
         data.charCodeAt(0) >= 0x20 &&
         data.charCodeAt(0) <= 0x7e;
 
-      if (!isPrintable && !isBackspace && !isArrowLeft && !isArrowRight) {
+      if (
+        !isPrintable &&
+        !isBackspace &&
+        !isDelete &&
+        !isArrowLeft &&
+        !isArrowRight
+      ) {
         this._becomeTentative();
         this.clearPredictions(true);
         return false;
@@ -585,7 +604,7 @@
       }
 
       if (isArrowRight) {
-        const lastContent = this._lastContentCol(row, col, rightBound);
+        const lastContent = this._editableSegmentEnd(row, col, rightBound);
         const maxCursor = Math.min(rightBound, lastContent + 1);
         if (col >= maxCursor) return false;
         this._ensurePredRow(row);
@@ -607,7 +626,7 @@
           return false;
         }
         const cells = this._ensurePredRow(row);
-        const lastContent = this._lastContentCol(row, col, rightBound);
+        const lastContent = this._editableSegmentEnd(row, col, rightBound);
         if (lastContent >= rightBound) {
           // Shifting right would collide with right margin or box border.
           this._becomeTentative();
@@ -650,11 +669,41 @@
         return false;
       }
 
+      if (isDelete) {
+        const lastContent = this._editableSegmentEnd(row, col, rightBound);
+        if (lastContent < col) return false;
+        const cells = this._ensurePredRow(row);
+        for (let i = col; i <= lastContent; i += 1) {
+          const next =
+            i < lastContent
+              ? this._effectiveCell(row, i + 1)
+              : DEFAULT_BLANK_CELL;
+          const dst = cells[i];
+          const origCh = this.grid[row][i]?.ch ?? " ";
+          this._pushOrigCell(dst, origCh);
+          dst.active = true;
+          dst.ch = next.ch;
+          dst.style = next.style;
+          dst.epoch = epoch;
+          dst.at = now;
+        }
+        this._predCursor = { row, col, epoch, at: now };
+        this._markRowDirty(row);
+        this._armPredictionTimers();
+        if (epoch <= this._confirmedEpoch) {
+          this._cancelScheduledRender();
+          this._dirty = false;
+          this.renderNow();
+          return true;
+        }
+        return false;
+      }
+
       // Backspace (DEL 0x7f or BS 0x08): shift [col..lastContent] left by 1.
       if (col === 0) return false;
       const cells = this._ensurePredRow(row);
       const targetCol = col - 1;
-      const lastContent = this._lastContentCol(row, targetCol, rightBound);
+      const lastContent = this._editableSegmentEnd(row, targetCol, rightBound);
       const shiftEnd = Math.max(targetCol, lastContent);
       for (let i = targetCol; i <= shiftEnd; i += 1) {
         const next =

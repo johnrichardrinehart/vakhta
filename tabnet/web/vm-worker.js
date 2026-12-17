@@ -222,10 +222,24 @@ function startBackgroundOmpJitWarmup(kernel) {
           await sendAndAwaitEcho(ch, 5000);
           typed += 1;
         }
+        if (!jitWarmupCancel && typed > 0) {
+          await sendAndAwaitEcho("\x1b[D", 2000);
+          await sendAndAwaitEcho("\x1b[C", 2000);
+        }
         // Always erase every character we typed so the editor remains empty.
         while (typed > 0) {
           await sendAndAwaitEcho("\x7f", 2000);
           typed -= 1;
+        }
+        // Also warm the slash-menu multi-row redraw path in browser WASM JIT
+        // when time permits, then erase '/' so the prompt remains spotless.
+        if (!jitWarmupCancel) {
+          await sendAndAwaitEcho("/", 5000);
+          typed += 1;
+          while (typed > 0) {
+            await sendAndAwaitEcho("\x7f", 2000);
+            typed -= 1;
+          }
         }
       }
 
@@ -475,6 +489,11 @@ self.addEventListener("message", (ev) => {
         } catch (_) {}
       }
       break;
+    case "net-hint":
+      if (net && typeof net.handleNetworkChange === "function") {
+        net.handleNetworkChange(msg.kind);
+      }
+      break;
     case "stop":
       activeBootGen += 1;
       shellStartRequested = false;
@@ -502,3 +521,12 @@ self.addEventListener("message", (ev) => {
       break;
   }
 });
+
+if (typeof self.addEventListener === "function") {
+  self.addEventListener("online", () => {
+    net?.handleNetworkChange?.("online");
+  });
+  self.addEventListener("offline", () => {
+    net?.handleNetworkChange?.("offline");
+  });
+}

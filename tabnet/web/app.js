@@ -494,6 +494,10 @@
 
   function estimateTerminalDims() {
     const rect = els.terminalScreen.getBoundingClientRect();
+    // Use clientWidth/clientHeight so vertical scrollbars never cause cols/rows
+    // to overshoot and clip right-edge TUI content behind the scrollbar.
+    const innerW = els.terminalScreen.clientWidth || rect.width;
+    const innerH = els.terminalScreen.clientHeight || rect.height;
     const glyph = measureGlyphMetrics();
     let padX = 20;
     let padY = 16;
@@ -508,11 +512,11 @@
     } catch (_) {}
     const cols = Math.max(
       40,
-      Math.min(240, Math.floor((rect.width - padX) / glyph.width) || 100),
+      Math.min(240, Math.floor((innerW - padX) / glyph.width) || 100),
     );
     const rows = Math.max(
       12,
-      Math.min(90, Math.floor((rect.height - padY) / glyph.height) || 30),
+      Math.min(90, Math.floor((innerH - padY) / glyph.height) || 30),
     );
     return { cols, rows };
   }
@@ -584,7 +588,9 @@
           break;
         case "net-status":
           if (msg.bootGen !== state.guestBootGen) return;
-          if (msg.status === "reconnecting") {
+          if (msg.status === "offline") {
+            setConnStatus("pending", "Offline — waiting for network…");
+          } else if (msg.status === "reconnecting") {
             setConnStatus("pending", "Relay reconnecting…");
           } else if (msg.status === "expired") {
             setConnStatus("err", "Relay ticket expired");
@@ -1279,6 +1285,25 @@
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", () =>
       syncViewportHeight(),
+    );
+  }
+
+  function notifyWorkerNetworkHint(kind) {
+    if (state.guestWorker) {
+      try {
+        state.guestWorker.postMessage({ type: "net-hint", kind });
+      } catch (_) {}
+    }
+  }
+
+  window.addEventListener("online", () => notifyWorkerNetworkHint("online"));
+  window.addEventListener("offline", () => notifyWorkerNetworkHint("offline"));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) notifyWorkerNetworkHint("visible");
+  });
+  if (navigator.connection?.addEventListener) {
+    navigator.connection.addEventListener("change", () =>
+      notifyWorkerNetworkHint("connection-change"),
     );
   }
 

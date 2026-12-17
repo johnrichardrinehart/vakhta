@@ -321,6 +321,99 @@ for (let cycle = 0; cycle < warmupCycles; cycle += 1) {
 console.log(
   `[snapshot] pre-snapshot FTL typing warmup (${warmupLatencies.length} keys + ${warmupLatencies.length} bs) last-10-ms=[${warmupLatencies.slice(-10).join(", ")}]`,
 );
+
+// Warm up non-typing interactive TUI paths so the first real user Return,
+// slash menu, /model picker, Delete, multiline edit, or slash command does
+// not stall on cold JSC DFG/FTL compilation inside browser WASM.
+async function sendSeqWaitOutput(seq, timeoutMs = 20_000) {
+  const beforeLen = probeBuf.length;
+  const t0 = performance.now();
+  await probe.write(seq);
+  while (performance.now() - t0 < timeoutMs && probeBuf.length === beforeLen) {
+    await sleep(10);
+  }
+  return Math.round(performance.now() - t0);
+}
+
+async function sendSeqWaitMatch(seq, needle, timeoutMs = 20_000) {
+  const beforeLen = probeBuf.length;
+  const t0 = performance.now();
+  await probe.write(seq);
+  while (performance.now() - t0 < timeoutMs) {
+    if (stripAnsi(probeBuf.slice(beforeLen)).includes(needle)) {
+      return Math.round(performance.now() - t0);
+    }
+    await sleep(15);
+  }
+  return Math.round(performance.now() - t0);
+}
+
+// 1. Delete, Home, End, Ctrl+J (multiline), Ctrl+C (clear multiline)
+for (const ch of "hello world") {
+  await sendSeqWaitOutput(ch);
+}
+await sendSeqWaitOutput("\x1b[H");
+await sendSeqWaitOutput("\x1b[3~");
+await sendSeqWaitOutput("\x1b[F");
+await sendSeqWaitOutput("\x0a");
+for (const ch of "line2") {
+  await sendSeqWaitOutput(ch);
+}
+await sendSeqWaitOutput("\x03");
+await sleep(150);
+
+// 2. Slash command autocomplete popup (2 cycles)
+const slashTimes = [];
+for (let c = 0; c < 2; c += 1) {
+  slashTimes.push(await sendSeqWaitOutput("/"));
+  await sleep(100);
+  for (const ch of "help") {
+    await sendSeqWaitOutput(ch);
+  }
+  await sendSeqWaitOutput("\x15");
+  await sleep(100);
+}
+console.log(`[snapshot] slash-menu warmup ms=[${slashTimes.join(", ")}]`);
+
+// 3. /model picker open + ArrowDown/ArrowUp + filter + Escape (2 cycles)
+const modelTimes = [];
+for (let c = 0; c < 2; c += 1) {
+  for (const ch of "/model") {
+    await sendSeqWaitOutput(ch);
+  }
+  const openMs = await sendSeqWaitMatch("\r", "vakhta", 25_000);
+  modelTimes.push(openMs);
+  await sleep(150);
+  await sendSeqWaitOutput("\x1b[B");
+  await sendSeqWaitOutput("\x1b[A");
+  await sendSeqWaitOutput("c");
+  await sendSeqWaitOutput("\x7f");
+  await sendSeqWaitMatch("\x1b", "╰─", 15_000);
+  await sleep(150);
+}
+console.log(`[snapshot] /model warmup ms=[${modelTimes.join(", ")}]`);
+
+// 4. Local slash command submit (/vakhta help) + clean session reset (/new)
+const helpTimes = [];
+for (let c = 0; c < 2; c += 1) {
+  for (const ch of "/vakhta help") {
+    await sendSeqWaitOutput(ch);
+  }
+  helpTimes.push(
+    await sendSeqWaitMatch("\r", "vakhta omp plugin commands", 25_000),
+  );
+  await sleep(150);
+}
+console.log(`[snapshot] /vakhta help warmup ms=[${helpTimes.join(", ")}]`);
+for (const ch of "/new") {
+  await sendSeqWaitOutput(ch);
+}
+const clearMs = await sendSeqWaitMatch(
+  "\r",
+  "to change thinking effort",
+  25_000,
+);
+console.log(`[snapshot] /new clean reset ms=${clearMs}`);
 await waitOmpQuiescent(vm, ompPid, "post-warmup", 20_000);
 
 // Disconnect the probe client cleanly (omp remains alive inside _omp-hold).

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  HEARTBEAT_FRAME,
   createVakhtaRelayNetBackend,
   decodeUdpFrame,
   encodeUdpFrame,
@@ -726,6 +727,59 @@ describe("vt100.js", () => {
     assert.equal(vt.pendingPredictionCount, 0);
     assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "> aZq");
   });
+
+  it("predicts on rows with right-aligned non-dim status text and supports Delete (CSI 3~)", () => {
+    const { container, vt } = createTerminalEnv(60, 6);
+    // Simulate a prompt with right-aligned non-dim hint text near the right margin (e.g. zsh RPROMPT / TUI hint)
+    vt.write("$ ");
+    vt.write("\x1b[1;48H\x1b[38;5;245m[RIGHT HINT]\x1b[39m");
+    vt.write("\x1b[1;3H");
+    vt.renderNow();
+    assert.equal(vt.cx, 2);
+
+    const epBefore = vt._predEpoch;
+    // Key 0 must NOT bump epoch due to right-aligned text at col 58
+    assert.equal(vt.predictInput("h"), false);
+    assert.equal(vt._predEpoch, epBefore);
+    // Guest echoes 'h' and clears right hint
+    vt.write("\r$ h\x1b[K\x1b[4G");
+    vt.flushImmediate(0);
+    assert.equal(vt._confirmedEpoch, epBefore);
+
+    // Subsequent keys predict immediately
+    assert.equal(vt.predictInput("e"), true);
+    assert.equal(vt.predictInput("l"), true);
+    assert.equal(vt.predictInput("l"), true);
+    assert.equal(vt.predictInput("o"), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "$ hello");
+
+    // Re-add right-aligned hint and confirm ground truth
+    vt.write("\r$ hello");
+    vt.write("\x1b[1;48H[RIGHT HINT]\x1b[1;8H");
+    vt.flushImmediate(0);
+    assert.equal(vt.pendingPredictionCount, 0);
+
+    // ArrowRight at end of editable segment must NOT walk across spaces into right hint
+    assert.equal(vt.predictInput("\x1b[C"), false);
+
+    // Move left 3 times (onto 'l'), then Delete (\x1b[3~) -> shifts only editable segment, preserves right hint and epoch
+    assert.equal(vt.predictInput("\x1b[D"), true);
+    assert.equal(vt.predictInput("\x1b[D"), true);
+    assert.equal(vt.predictInput("\x1b[D"), true);
+    assert.equal(vt.predictInput("\x1b[3~"), true);
+    assert.equal(vt._predEpoch, epBefore);
+    assert.match(
+      activeRowDivs(container)[0].textContent,
+      /^\$ helo\s+\[RIGHT HINT\]/,
+    );
+
+    // Typing immediately after Delete predicts in the same confirmed epoch!
+    assert.equal(vt.predictInput("X"), true);
+    assert.match(
+      activeRowDivs(container)[0].textContent,
+      /^\$ heXlo\s+\[RIGHT HINT\]/,
+    );
+  });
 });
 
 // ---- relay-net.js tests ----
@@ -942,6 +996,94 @@ describe("relay-net.js", () => {
     );
     flow2.close();
 
+    backend.close();
+  });
+
+  it("recovers from Wi-Fi/cellular handover and half-open zombie sockets via VKHB heartbeat and network hints", async () => {
+    const { MockWebSocket, instances } = createMockWebSocketClass();
+    const statuses = [];
+    const backend = createVakhtaRelayNetBackend({
+      wsUrl: "wss://relay.test/ws/udp?ticket=mob1",
+      onStatus: (s) => statuses.push(s),
+      WebSocketImpl: MockWebSocket,
+      backoffInitialMs: 40,
+      backoffMaxMs: 200,
+      stableOpenMs: 500,
+      heartbeatIntervalMs: 0, // driven explicitly via handleNetworkChange / probe
+      heartbeatTimeoutMs: 40,
+      handoverProbeTimeoutMs: 35,
+    });
+
+    const received = [];
+    const flow = backend.udp(
+      { host: "10.77.0.10", port: 4242 },
+      { onMessage: (b) => received.push(b), onClose() {} },
+    );
+    assert.equal(instances.length, 1);
+    instances[0].open();
+    // Server proves VKHB heartbeat capability by echoing the probe frame
+    instances[0].receiveBinary(HEARTBEAT_FRAME);
+
+    // Simulate Wi-Fi -> cellular handover: connection-change sends a VKHB probe on the open socket.
+    // If the old interface is dead (no echo arrives within handoverProbeTimeoutMs), evict the zombie socket immediately.
+    backend.handleNetworkChange("connection-change");
+    assert.equal(instances[0].sent.length, 1);
+    assert.deepEqual(
+      Array.from(instances[0].sent[0]),
+      Array.from(HEARTBEAT_FRAME),
+    );
+    await sleep(55);
+    assert.equal(
+      instances.length,
+      2,
+      "half-open zombie socket must be replaced after handover probe timeout",
+    );
+
+    // On the healthy new socket, echoing VKHB cancels the watchdog and keeps the socket alive.
+    instances[1].open();
+    backend.handleNetworkChange("visible");
+    assert.equal(instances[1].sent.length, 1);
+    instances[1].receiveBinary(HEARTBEAT_FRAME);
+    await sleep(55);
+    assert.equal(
+      instances.length,
+      2,
+      "healthy socket replying to VKHB must remain open",
+    );
+    assert.equal(
+      received.length,
+      0,
+      "VKHB heartbeat echo must not leak into UDP flows",
+    );
+
+    // Simulate subway tunnel: offline -> socket drops -> backoff -> online cancels backoff immediately.
+    backend.handleNetworkChange("offline");
+    assert.equal(statuses.at(-1), "offline");
+    instances[1].close(1006, "tunnel drop");
+    // Ring-buffer behavior: queueing > 64 frames during blackout retains the newest packet
+    for (let i = 0; i < 70; i += 1) {
+      flow.send(new Uint8Array([i]));
+    }
+    backend.handleNetworkChange("online");
+    assert.equal(
+      instances.length,
+      3,
+      "online event must bypass exponential backoff and reconnect immediately",
+    );
+    instances[2].open();
+    assert.equal(instances[2].sent.length, 64);
+    assert.equal(
+      decodeUdpFrame(instances[2].sent[0]).payload[0],
+      6,
+      "oldest stale packets dropped first",
+    );
+    assert.equal(
+      decodeUdpFrame(instances[2].sent[63]).payload[0],
+      69,
+      "newest packet preserved",
+    );
+
+    flow.close();
     backend.close();
   });
 });
