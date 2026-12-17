@@ -28,6 +28,7 @@ import vakhtaExtension, {
   CUSTOM_MESSAGE_TYPE,
   STATUS_KEY,
   WIDGET_KEY,
+  isDriverLeaseConflictError,
   tokenizeArgs,
 } from "../index.mjs";
 import {
@@ -1705,5 +1706,38 @@ if (cmd === "mcp") {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("classifies driver heartbeat lease conflicts without false-matching --epoch CLI flags", () => {
+    assert.equal(
+      isDriverLeaseConflictError(
+        "vakhta driver heartbeat jasper-faint-wren-35 --driver-id omp-unkernel-104 --epoch 2 --ttl-secs 30 --tools remote failed: error: HTTP request failed: error sending request for url (https://10.78.0.1:8443/v1/sessions/jasper-faint-wren-35/driver/heartbeat): client error (Connect): tcp connect error: deadline has elapsed",
+      ),
+      false,
+    );
+    assert.equal(
+      isDriverLeaseConflictError(
+        "vakhta driver heartbeat sess-1 --epoch 2 failed: server returned HTTP 503: service unavailable",
+      ),
+      false,
+    );
+    assert.equal(
+      isDriverLeaseConflictError(
+        "vakhta driver heartbeat sess-1 --epoch 2 failed: server returned HTTP 409: stale epoch",
+      ),
+      true,
+    );
+    assert.equal(
+      isDriverLeaseConflictError(
+        "vakhta driver heartbeat sess-1 --epoch 2 failed: driver lease expired",
+      ),
+      true,
+    );
+    assert.equal(
+      isDriverLeaseConflictError(
+        "vakhta driver heartbeat sess-1 --epoch 2 failed: session is already driven by omp-other-99",
+      ),
+      true,
+    );
   });
 });

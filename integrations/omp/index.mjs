@@ -259,6 +259,22 @@ function isConversationalDelta(delta) {
   return false;
 }
 
+export function isDriverLeaseConflictError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  // Strip `vakhta <args...> failed: ` prefix so CLI flags like `--epoch 2`
+  // never falsely trigger lease-loss detachment on transient network errors.
+  const failedIdx = raw.indexOf("failed:");
+  const detail =
+    failedIdx >= 0 ? raw.slice(failedIdx + "failed:".length).trim() : raw;
+  if (!detail) return false;
+  if (/\bHTTP\s+409\b|\bstatus\s*[:=]?\s*409\b|\b409\b/i.test(detail)) {
+    return true;
+  }
+  return /\b(lease\s+(?:expired|lost|stolen|not\s+found|conflict|mismatch)|stale\s+epoch|epoch\s+mismatch|already\s+driven\s+by|not\s+the\s+active\s+driver|driver\s+conflict|conflict)\b/i.test(
+    detail,
+  );
+}
+
 export default async function vakhtaExtension(pi, testOptions = {}) {
   const cliOptions = {
     bin: testOptions.bin,
@@ -890,25 +906,21 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         attachedState.connected = false;
         attachedState.lastError =
           stderr || (code ? `stream exited (${code})` : "stream closed");
-        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-          reconnectAttempts += 1;
-          attachedState.reconnecting = true;
-          syncUI(ctx);
-          const delay = reconnectBaseDelayMs * reconnectAttempts;
-          reconnectTimer = setTimeout(() => {
-            if (!attachedState || attachedState.sessionId !== sessionId) return;
-            startStream(sessionId, attachedState.lastSeq, ctx);
-          }, delay);
-          reconnectTimer.unref();
-        } else {
-          attachedState.reconnecting = false;
-          syncUI(ctx);
-          notify(
-            ctx,
-            `vakhta stream for ${sessionId} disconnected (${attachedState.lastError}); run /vakhta attach ${sessionId} to reconnect.`,
-            "warning",
-          );
-        }
+        // Keep reconnecting with capped exponential backoff so multi-minute
+        // subway/tunnel blackouts and Wi-Fi->cellular handovers self-heal.
+        reconnectAttempts += 1;
+        attachedState.reconnecting = true;
+        syncUI(ctx);
+        const delay = Math.min(
+          15_000,
+          reconnectBaseDelayMs *
+            Math.min(reconnectAttempts, MAX_RECONNECT_ATTEMPTS),
+        );
+        reconnectTimer = setTimeout(() => {
+          if (!attachedState || attachedState.sessionId !== sessionId) return;
+          startStream(sessionId, attachedState.lastSeq, ctx);
+        }, delay);
+        reconnectTimer.unref();
       },
     });
   };
@@ -925,10 +937,12 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     }
 
     let entries = [];
-    try {
-      entries = await refreshSessionsCache();
-    } catch {
-      // Allow attaching directly by ID even if listing fails (e.g. scoped guest token).
+    if (!options.preserveCurrentSession) {
+      try {
+        entries = await refreshSessionsCache();
+      } catch {
+        // Allow attaching directly by ID even if listing fails (e.g. scoped guest token).
+      }
     }
 
     const match = entries.find((e) => e?.session?.session_id === sessionId);
@@ -1174,6 +1188,8 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         shimHandle,
         mcpBridge: null,
         heartbeatTimer: null,
+        heartbeatInFlight: false,
+        consecutiveHeartbeatFailures: 0,
         registeredProviders,
         previousModel,
         savedLocalTools: null,
@@ -1212,7 +1228,8 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       await applyDriverToolLocality(drv, toolLocality, ctx);
 
       drv.heartbeatTimer = setInterval(() => {
-        if (driverState !== drv) return;
+        if (driverState !== drv || drv.heartbeatInFlight) return;
+        drv.heartbeatInFlight = true;
         void driverHeartbeat(
           drv.sessionId,
           {
@@ -1225,6 +1242,22 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         )
           .then((resp) => {
             if (driverState !== drv) return;
+            drv.consecutiveHeartbeatFailures = 0;
+            let uiDirty = false;
+            if (attachedState && attachedState.sessionId === drv.sessionId) {
+              if (!attachedState.connected || attachedState.reconnecting) {
+                attachedState.connected = true;
+                attachedState.reconnecting = false;
+                uiDirty = true;
+              }
+              if (
+                typeof attachedState.lastError === "string" &&
+                attachedState.lastError.startsWith("heartbeat:")
+              ) {
+                attachedState.lastError = null;
+                uiDirty = true;
+              }
+            }
             const liveHost = resp?.host_id;
             if (
               typeof liveHost === "string" &&
@@ -1235,24 +1268,84 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
               drv.hostId = liveHost;
               if (attachedState && attachedState.sessionId === drv.sessionId) {
                 attachedState.hostId = liveHost;
-                syncUI(currentCtx);
+                uiDirty = true;
               }
             }
+            if (uiDirty) {
+              syncUI(currentCtx);
+            }
           })
-          .catch((err) => {
+          .catch(async (err) => {
             if (driverState !== drv) return;
             const msg = err instanceof Error ? err.message : String(err);
-            if (msg.includes("409") || /lease|epoch|conflict/i.test(msg)) {
+            const hadOfflineFailures =
+              (drv.consecutiveHeartbeatFailures || 0) > 0;
+            drv.consecutiveHeartbeatFailures =
+              (drv.consecutiveHeartbeatFailures || 0) + 1;
+            const isConflict = isDriverLeaseConflictError(msg);
+            const stolenByOther = /already\s+driven\s+by/i.test(msg);
+
+            // If our own lease expired while offline (subway/tunnel/Wi-Fi->cellular
+            // handover) and nobody else took it over, transparently re-acquire it
+            // without forcing the user out of their session.
+            if (isConflict && !stolenByOther && hadOfflineFailures) {
+              try {
+                const reacq = await driverAcquire(
+                  drv.sessionId,
+                  {
+                    driverId: drv.driverId,
+                    tools: drv.toolLocality,
+                    ttlSecs: driverLeaseTtlSecs,
+                    drainTimeoutSecs: 5,
+                    force: false,
+                  },
+                  cliOptions,
+                );
+                if (driverState !== drv) return;
+                const nextEpoch = Number(
+                  reacq?.lease?.epoch ?? reacq?.session?.epoch ?? drv.epoch,
+                );
+                drv.epoch = nextEpoch;
+                drv.consecutiveHeartbeatFailures = 0;
+                if (
+                  attachedState &&
+                  attachedState.sessionId === drv.sessionId
+                ) {
+                  attachedState.epoch = nextEpoch;
+                  attachedState.connected = true;
+                  attachedState.reconnecting = false;
+                  attachedState.lastError = null;
+                  syncUI(currentCtx);
+                }
+                notify(
+                  currentCtx,
+                  `Reconnected driver lease for ${drv.sessionId} (epoch ${nextEpoch}).`,
+                  "info",
+                );
+                return;
+              } catch {
+                // Fall through to detach if another driver took over or re-acquire failed.
+              }
+            }
+
+            if (isConflict) {
               notify(
                 currentCtx,
                 `Lost driver lease for ${drv.sessionId} (${msg}); detaching.`,
                 "warning",
               );
               void detach(currentCtx, { leaseLost: true, silent: true });
-            } else {
-              attachedState.lastError = `heartbeat: ${msg}`;
+            } else if (attachedState) {
+              // Transient connectivity drop (handover/tunnel): keep driving and
+              // wait for network recovery rather than discarding the session.
+              attachedState.connected = false;
+              attachedState.reconnecting = true;
+              attachedState.lastError = `heartbeat: offline (${msg})`;
               syncUI(currentCtx);
             }
+          })
+          .finally(() => {
+            drv.heartbeatInFlight = false;
           });
       }, driverHeartbeatIntervalMs);
       drv.heartbeatTimer.unref();
@@ -2024,7 +2117,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     if (!attachedState) {
       if (!isAutoManagedMode()) return undefined;
       try {
-        const created = await createSession({}, cliOptions);
+        const fastCliOptions = {
+          ...cliOptions,
+          timeoutMs: Math.min(cliOptions.timeoutMs ?? 12_000, 12_000),
+        };
+        const created = await createSession({}, fastCliOptions);
         const createdId = created?.session?.session_id;
         if (!createdId) {
           throw new Error("vakhta new response did not include session_id");
