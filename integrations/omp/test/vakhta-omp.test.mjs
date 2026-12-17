@@ -1547,7 +1547,7 @@ if (cmd === "mcp") {
       );
       const registeredProviders = new Map();
       const setModels = [];
-      const refreshModes = [];
+      const refreshProviderCalls = [];
 
       const harness = createHarness();
       harness.pi.registerProvider = (name, cfg) => {
@@ -1560,8 +1560,8 @@ if (cmd === "mcp") {
       };
       harness.ctx.model = { provider: "vakhta", id: "default" };
       harness.ctx.modelRegistry = {
-        async refresh(mode) {
-          refreshModes.push(mode);
+        async refreshProvider(providerId, mode) {
+          refreshProviderCalls.push({ providerId, mode });
         },
         getAll() {
           const all = [];
@@ -1606,7 +1606,9 @@ if (cmd === "mcp") {
           4000,
         );
         assert.equal(existsSync(placeholderModelsPath), false);
-        assert.deepEqual(refreshModes, ["offline"]);
+        assert.deepEqual(refreshProviderCalls, [
+          { providerId: "vakhta", mode: "offline" },
+        ]);
         assert.ok(
           setModels.some(
             (m) => m.provider === "vakhta" && m.id === "claude-opus-5-5",

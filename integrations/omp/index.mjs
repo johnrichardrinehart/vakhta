@@ -2156,10 +2156,22 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   });
 
   let ambientRefreshInFlight = null;
+  let ambientRetryTimer = null;
+  const ambientRetryDelaysMs = testOptions.ambientRetryDelaysMs ?? [
+    300, 500, 800, 1200, 1500, 2000, 2000, 2000,
+  ];
+  const clearAmbientRetry = () => {
+    if (ambientRetryTimer) {
+      clearTimeout(ambientRetryTimer);
+      ambientRetryTimer = null;
+    }
+  };
 
-  const refreshAmbientProvider = async (ctx = currentCtx) => {
+  const refreshAmbientProvider = async (ctx = currentCtx, options = {}) => {
     if (typeof pi.registerProvider !== "function") return false;
     if (ambientRefreshInFlight) return ambientRefreshInFlight;
+    const allowRetry = Boolean(options.allowRetry);
+    const retryAttempt = Number(options.retryAttempt ?? 0);
 
     ambientRefreshInFlight = (async () => {
       const baseEnv = cliOptions.env ?? process.env;
@@ -2193,12 +2205,15 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           shim.stop();
           return false;
         }
+        clearAmbientRetry();
         const prevShim = ambientShimHandle;
         ambientShimHandle = shim;
         ambientProviderConfig = unifiedCfg;
         const activeCtx = ctx ?? currentCtx;
-        // Drop the build-time placeholder `models.yml` (`vakhta/default`) before
-        // registering live brokered routes so `/model` lists only live vakhta models.
+        pi.registerProvider("vakhta", unifiedCfg);
+        // Drop the build-time placeholder `models.yml` (`vakhta/default`) and
+        // reload only the `"vakhta"` provider so `/model` drops `default`
+        // immediately without blocking on full built-in provider discovery.
         const agentHome =
           cliOptions.homeDir ??
           (cliOptions.env ?? process.env)?.HOME ??
@@ -2217,7 +2232,16 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
               rawModels.includes("id: default")
             ) {
               unlinkSync(placeholderModelsPath);
-              if (typeof activeCtx?.modelRegistry?.refresh === "function") {
+              if (
+                typeof activeCtx?.modelRegistry?.refreshProvider === "function"
+              ) {
+                await activeCtx.modelRegistry.refreshProvider(
+                  "vakhta",
+                  "offline",
+                );
+              } else if (
+                typeof activeCtx?.modelRegistry?.refresh === "function"
+              ) {
                 await activeCtx.modelRegistry.refresh("offline");
               }
             }
@@ -2225,7 +2249,6 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         } catch {
           // Best-effort cleanup of build-time placeholder models.yml.
         }
-        pi.registerProvider("vakhta", unifiedCfg);
         if (prevShim && prevShim !== shim) {
           try {
             prevShim.stop();
@@ -2254,7 +2277,20 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         syncUI(activeCtx);
         return true;
       } catch {
-        // Control plane may be offline or unconfigured at startup; stay silent.
+        // Control plane or Nebula VPN tunnel may still be completing its initial
+        // handshake after SIGUSR1; retry with short backoff before giving up.
+        if (allowRetry && retryAttempt < ambientRetryDelaysMs.length) {
+          clearAmbientRetry();
+          const delayMs = ambientRetryDelaysMs[retryAttempt];
+          ambientRetryTimer = setTimeout(() => {
+            ambientRetryTimer = null;
+            void refreshAmbientProvider(currentCtx, {
+              allowRetry: true,
+              retryAttempt: retryAttempt + 1,
+            });
+          }, delayMs);
+          ambientRetryTimer.unref?.();
+        }
         return false;
       }
     })();
@@ -2267,7 +2303,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   };
 
   const onSigUsr1 = () => {
-    void refreshAmbientProvider(currentCtx);
+    clearAmbientRetry();
+    void refreshAmbientProvider(currentCtx, {
+      allowRetry: true,
+      retryAttempt: 0,
+    });
   };
   const onSigUsr2 = () => {
     if (typeof globalThis.Bun?.gc === "function") {
@@ -2290,6 +2330,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   }
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    clearAmbientRetry();
     if (registerSignals && typeof process.off === "function") {
       process.off("SIGUSR1", onSigUsr1);
       process.off("SIGUSR2", onSigUsr2);
