@@ -159,7 +159,7 @@ let
   vakhta-android = stdenvNoCC.mkDerivation {
     pname = "vakhta-android";
     version = "0.2.0";
-    versionCode = 13;
+    versionCode = 14;
 
     src = lib.fileset.toSource {
       root = ../..;

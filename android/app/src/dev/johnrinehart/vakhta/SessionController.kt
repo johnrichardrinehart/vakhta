@@ -540,7 +540,7 @@ class SessionController(private val appContext: Context) {
                 }
                 return@execute
             }
-            if (attemptGen != shellAttemptGen || state.phase != SessionPhase.ACTIVE_SHELL) {
+            if (attemptGen != shellAttemptGen) {
                 return@execute
             }
 
@@ -819,10 +819,17 @@ class SessionController(private val appContext: Context) {
     }
 
     private fun updateState(transform: SessionUiState.() -> SessionUiState) {
-        mainHandler.post {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             state = state.transform()
             for (listener in listeners) {
                 listener.onStateChanged(state)
+            }
+        } else {
+            mainHandler.post {
+                state = state.transform()
+                for (listener in listeners) {
+                    listener.onStateChanged(state)
+                }
             }
         }
     }
