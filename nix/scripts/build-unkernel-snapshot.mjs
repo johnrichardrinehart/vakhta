@@ -112,7 +112,7 @@ const prep = await vm.exec("sh", [
     "mkdir -p /opt/vakhta /run/vakhta-creds /run/vakhta /run/vakhta-warm /var/run/nebula /root/.omp/agent /tmp",
     "chmod 0700 /run/vakhta-creds /run/vakhta /run/vakhta-warm",
     "mount -t erofs -o ro /dev/wda /opt/vakhta",
-    "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\n' > /root/.omp/agent/config.yml",
+    "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\nspelling:\\n  autocomplete: off\\ntui:\\n  maxFps: 120\\n' > /root/.omp/agent/config.yml",
   ].join(" && "),
 ]);
 if (prep.exitCode !== 0) {
@@ -142,9 +142,13 @@ const holderStart = await vm.exec("sh", [
     "export VAKHTA_SNAPSHOT_GC=1",
     "export PI_OFFLINE=1",
     "export PI_SKIP_VERSION_CHECK=1",
-    "export BUN_JSC_useDFGJIT=0",
-    "export BUN_JSC_useFTLJIT=0",
-    "export BUN_JSC_useConcurrentJIT=0",
+    "export PI_LOOP_SAMPLER=0",
+    "export PI_MAX_FPS=120",
+    "export BUN_JSC_useDFGJIT=1",
+    "export BUN_JSC_useFTLJIT=1",
+    "export BUN_JSC_useConcurrentJIT=1",
+    "export BUN_JSC_numberOfDFGCompilerThreads=1",
+    "export BUN_JSC_numberOfFTLCompilerThreads=1",
     "export LD_LIBRARY_PATH=/opt/vakhta/opt/vakhta-omp/lib",
     "setsid /opt/vakhta/bin/vakhta _omp-hold --socket /run/vakhta-warm/omp.sock --pid-file /run/vakhta-warm/omp.pid --cols 100 --rows 30 -- /opt/vakhta/opt/vakhta-omp/lib/ld-linux-aarch64.so.1 --library-path /opt/vakhta/opt/vakhta-omp/lib /opt/vakhta/opt/vakhta-omp/bin/omp --allow-home --extension /opt/vakhta/opt/vakhta-omp/extension </dev/null >/run/vakhta-warm/hold.log 2>&1 &",
   ].join(" && "),
@@ -228,66 +232,96 @@ console.log(
   `[snapshot] omp ready banner painted in ${bannerAt.toFixed(0)} ms; waiting for quiescence...`,
 );
 
-// Wait until omp's main thread enters quiet sleeping state so post-render init finishes at build time.
-let prevTicks = -1;
-let quietCount = 0;
-const tIdle0 = performance.now();
-while (performance.now() - tIdle0 < 25_000) {
-  await sleep(500);
-  const res = await vm.exec("sh", [
-    "-c",
-    `awk '{print $3, $14+$15}' /proc/${ompPid}/stat 2>/dev/null || echo X 0`,
-  ]);
-  const [st, ticksStr] = res.stdout.trim().split(/\s+/);
-  const ticks = Number(ticksStr || 0);
-  if (st === "S" && ticks === prevTicks) {
-    quietCount += 1;
-    if (quietCount >= 2) {
-      console.log(
-        `[snapshot] omp quiescent (state=${st}, ticks=${ticks}) in +${(performance.now() - tIdle0).toFixed(0)} ms`,
-      );
-      break;
+// Wait until all omp threads enter quiet sleeping state (delta <= 2 ticks per
+// 500ms window across all tasks) so post-render initialization and GC sweeps
+// finish completely at build time instead of resuming after browser restore.
+async function waitOmpQuiescent(targetVm, pid, phase, maxWaitMs = 50_000) {
+  let prevTotal = -1;
+  let quietCount = 0;
+  const t0 = performance.now();
+  while (performance.now() - t0 < maxWaitMs) {
+    await sleep(500);
+    const res = await targetVm.exec("sh", [
+      "-c",
+      `tot=0; for t in /proc/${pid}/task/*; do s=$(cat "$t/stat" 2>/dev/null) || continue; rest=\${s#*) }; tot=$((tot + $(echo "$rest" | awk '{print $12+$13}'))); done; echo "$tot"`,
+    ]);
+    const total = Number(res.stdout.trim() || 0);
+    if (prevTotal >= 0 && total - prevTotal <= 2) {
+      quietCount += 1;
+      if (quietCount >= 2) {
+        console.log(
+          `[snapshot] omp quiescent (${phase}, totalTicks=${total}, delta=${total - prevTotal}) in +${(performance.now() - t0).toFixed(0)} ms`,
+        );
+        return;
+      }
+    } else {
+      quietCount = 0;
     }
-  } else {
-    quietCount = 0;
+    prevTotal = total;
   }
-  prevTicks = ticks;
+  console.log(
+    `[snapshot] omp quiescence window elapsed (${phase}, totalTicks=${prevTotal}) in +${(performance.now() - t0).toFixed(0)} ms`,
+  );
 }
 
-// Warm up JSC's interactive typing, word/space, and backspace paths past its
-// Baseline JIT threshold before snapshotting so initial browser typing and
-// deleting never trigger cold JIT stalls.
-const warmupPhrase = "hello world warmup typing test ";
-const warmupCycles = 2;
+await waitOmpQuiescent(vm, ompPid, "post-banner", 60_000);
+
+// Warm up JSC's interactive typing, cursor movement, word/space, and backspace
+// paths all the way through synchronous FTL JIT compilation before snapshotting
+// so browser typing and deleting execute compiled FTL code from key 1.
+const warmupPhrases = [
+  "the quick brown fox jumps over the lazy dog 12345 ",
+  "HelloWorld0123456789/vakhta-test_prompt! ",
+];
+const warmupCycles = 5;
 const warmupLatencies = [];
 for (let cycle = 0; cycle < warmupCycles; cycle += 1) {
-  for (const ch of warmupPhrase) {
-    const beforeLen = probeBuf.length;
-    const tKey = performance.now();
-    await probe.write(ch);
-    while (performance.now() - tKey < 20_000 && probeBuf.length === beforeLen) {
-      await sleep(10);
+  for (const phrase of warmupPhrases) {
+    for (const ch of phrase) {
+      const beforeLen = probeBuf.length;
+      const tKey = performance.now();
+      await probe.write(ch);
+      while (
+        performance.now() - tKey < 20_000 &&
+        probeBuf.length === beforeLen
+      ) {
+        await sleep(10);
+      }
+      if (probeBuf.length === beforeLen) {
+        throw new Error(
+          `pre-snapshot keystroke warmup '${ch}' (cycle ${cycle}) produced no output`,
+        );
+      }
+      warmupLatencies.push(Math.round(performance.now() - tKey));
     }
-    if (probeBuf.length === beforeLen) {
-      throw new Error(
-        `pre-snapshot keystroke warmup '${ch}' (cycle ${cycle}) produced no output`,
-      );
+    for (const seq of ["\x1b[D", "\x1b[D", "\x1b[C", "\x1b[C"]) {
+      const beforeLen = probeBuf.length;
+      const tMv = performance.now();
+      await probe.write(seq);
+      while (
+        performance.now() - tMv < 20_000 &&
+        probeBuf.length === beforeLen
+      ) {
+        await sleep(10);
+      }
     }
-    warmupLatencies.push(Math.round(performance.now() - tKey));
-  }
-  for (let i = 0; i < warmupPhrase.length; i += 1) {
-    const beforeLen = probeBuf.length;
-    const tBs = performance.now();
-    await probe.write("\x7f");
-    while (performance.now() - tBs < 20_000 && probeBuf.length === beforeLen) {
-      await sleep(10);
+    for (let i = 0; i < phrase.length; i += 1) {
+      const beforeLen = probeBuf.length;
+      const tBs = performance.now();
+      await probe.write("\x7f");
+      while (
+        performance.now() - tBs < 20_000 &&
+        probeBuf.length === beforeLen
+      ) {
+        await sleep(10);
+      }
     }
   }
 }
 console.log(
-  `[snapshot] pre-snapshot typing warmup (${warmupLatencies.length} keys + ${warmupLatencies.length} bs) last-10-ms=[${warmupLatencies.slice(-10).join(", ")}]`,
+  `[snapshot] pre-snapshot FTL typing warmup (${warmupLatencies.length} keys + ${warmupLatencies.length} bs) last-10-ms=[${warmupLatencies.slice(-10).join(", ")}]`,
 );
-await sleep(400);
+await waitOmpQuiescent(vm, ompPid, "post-warmup", 20_000);
 
 // Disconnect the probe client cleanly (omp remains alive inside _omp-hold).
 reading = false;
@@ -297,9 +331,11 @@ await pump;
 await probe.ended.catch(() => {});
 await sleep(200);
 
-// Trigger JSC heap compaction via vakhta-omp-extension's SIGCONT hook.
+// Trigger JSC heap compaction via vakhta-omp-extension's SIGCONT hook and wait
+// for both the main thread and JSC Heap Collector Thread to finish sweeping
+// before capturing memory so tabs never wake up mid-GC.
 await vm.exec("sh", ["-c", `kill -CONT ${ompPid} 2>/dev/null || true`]);
-await sleep(500);
+await waitOmpQuiescent(vm, ompPid, "post-GC", 20_000);
 
 // Verify omp is still alive right before snapshotting.
 const alive = await vm.exec("sh", [

@@ -391,6 +391,10 @@ let
     startup:
       setupWizard: false
       checkUpdate: false
+    spelling:
+      autocomplete: off
+    tui:
+      maxFps: 120
     EOF
     fi
     if [ ! -f /root/.omp/agent/models.yml ]; then
@@ -472,8 +476,11 @@ let
     fi
     export PI_OFFLINE=1
     export PI_SKIP_VERSION_CHECK=1
-    # Disable JSC's optimizing DFG/FTL tiers and background JIT workers inside
-    # aarch64-to-WASM emulation to avoid double JIT-over-JIT compilation stalls.
+    export PI_LOOP_SAMPLER=0
+    export PI_MAX_FPS=120
+    # Disable JSC's optimizing DFG/FTL tiers and background JIT workers on cold
+    # non-snapshot invocations to keep cold startup fast inside aarch64-to-WASM
+    # emulation (the build-time snapshot pre-warms 1-thread concurrent FTL JIT).
     export BUN_JSC_useDFGJIT=0
     export BUN_JSC_useFTLJIT=0
     export BUN_JSC_useConcurrentJIT=0

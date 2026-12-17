@@ -499,6 +499,43 @@ describe("vt100.js", () => {
     vt.renderNow();
     assert.equal(container.scrollTop, container.scrollHeight);
   });
+
+  it("flushes immediately after idle via flushImmediate and coalesces rapid bursts via rAF", () => {
+    const { container, vt, pendingRafs, flushRaf } = createTerminalEnv(30, 6);
+    let now = 1000;
+    vt._nowMs = () => now;
+
+    // First write after idle renders synchronously on flushImmediate()
+    vt.write("A");
+    assert.equal(vt.flushImmediate(12), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "A");
+    assert.equal(pendingRafs.length, 1); // canceled rAF callback is a no-op if fired
+    flushRaf();
+
+    // Burst write within 12ms defers to rAF instead of synchronous paint
+    now += 4;
+    vt.write("B");
+    assert.equal(vt.flushImmediate(12), false);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "A");
+    assert.equal(pendingRafs.length, 1);
+    flushRaf();
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "AB");
+
+    // Write after >= 12ms idle flushes synchronously again
+    now += 20;
+    vt.write("C");
+    assert.equal(vt.flushImmediate(12), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "ABC");
+
+    // Synchronized output (?2026h) still suppresses flushImmediate
+    now += 20;
+    vt.write("\x1b[?2026hD");
+    assert.equal(vt.flushImmediate(12), false);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "ABC");
+    vt.write("\x1b[?2026l");
+    assert.equal(vt.flushImmediate(12), true);
+    assert.equal(activeRowDivs(container)[0].textContent.trimEnd(), "ABCD");
+  });
 });
 
 // ---- relay-net.js tests ----

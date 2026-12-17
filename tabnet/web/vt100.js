@@ -154,7 +154,9 @@
       this.parseState = "text";
       this.escBuf = "";
       this._rafId = 0;
+      this._rafIsTimeout = false;
       this._dirty = false;
+      this._lastRenderAt = 0;
       // Incremental DOM state
       this._scrollbackEl = null;
       this._viewportEl = null;
@@ -719,20 +721,52 @@
       this._internedStyle = internStyle(this.style);
     }
 
+    _nowMs() {
+      return typeof globalThis.performance?.now === "function"
+        ? globalThis.performance.now()
+        : Date.now();
+    }
+
+    _cancelScheduledRender() {
+      if (!this._rafId) return;
+      if (this._rafIsTimeout) {
+        clearTimeout(this._rafId);
+      } else if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(this._rafId);
+      }
+      this._rafId = 0;
+      this._rafIsTimeout = false;
+    }
+
     _scheduleRender() {
       this._dirty = true;
       if (this._rafId) return;
-      const raf =
-        typeof globalThis.requestAnimationFrame === "function"
-          ? globalThis.requestAnimationFrame.bind(globalThis)
-          : (cb) => setTimeout(cb, 0);
+      const hasRaf = typeof globalThis.requestAnimationFrame === "function";
+      this._rafIsTimeout = !hasRaf;
+      const raf = hasRaf
+        ? globalThis.requestAnimationFrame.bind(globalThis)
+        : (cb) => setTimeout(cb, 0);
       this._rafId = raf(() => {
         this._rafId = 0;
+        this._rafIsTimeout = false;
         if (this._dirty) {
           this._dirty = false;
           this.renderNow();
         }
       });
+    }
+
+    flushImmediate(minIntervalMs = 12) {
+      if (!this._dirty || this.syncDepth > 0) return false;
+      const now = this._nowMs();
+      if (this._lastRenderAt > 0 && now - this._lastRenderAt < minIntervalMs) {
+        this._scheduleRender();
+        return false;
+      }
+      this._cancelScheduledRender();
+      this._dirty = false;
+      this.renderNow();
+      return true;
     }
 
     _populateRow(div, row, cursorCol) {
@@ -860,6 +894,7 @@
 
     renderNow() {
       if (!this.el) return;
+      this._lastRenderAt = this._nowMs();
       const doc = this._doc();
 
       // Measure scroll position BEFORE mutating DOM so we respect user scrollback.

@@ -529,6 +529,9 @@
     const vt = ensureVt();
     if (vt) {
       vt.write(rawText);
+      if (typeof vt.flushImmediate === "function") {
+        vt.flushImmediate();
+      }
       return;
     }
     const cleaned = rawText
@@ -541,10 +544,10 @@
 
   function sendShellInput(data) {
     if (!state.guestWorker || !state.guestShellActive) return;
+    state.guestWorker.postMessage({ type: "pty-input", data });
     if (state.vt && typeof state.vt.scrollToBottom === "function") {
       state.vt.scrollToBottom();
     }
-    state.guestWorker.postMessage({ type: "pty-input", data });
   }
 
   function sendShellResize(force = false) {

@@ -20,6 +20,9 @@ let activeBootGen = 0;
 let prewarmPromise = null;
 let pendingPtyInput = "";
 let ptyInputFlushing = false;
+let jitWarmupPromise = null;
+let jitWarmupCancel = false;
+let shellStartRequested = false;
 
 function flushPtyInput() {
   if (ptyInputFlushing || !activePty || !pendingPtyInput) return;
@@ -125,6 +128,144 @@ function shellSingleQuote(text) {
   return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
+function stripAnsiText(text) {
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
+// Silently exercise omp's interactive input and delete paths inside the
+// restored browser VM while the user is still on onboarding or waiting for
+// approval. This populates unkernel's in-tab AArch64->WASM JIT cache ahead of
+// time so the first real user keystroke never incurs a cold JIT compile stall.
+function startBackgroundOmpJitWarmup(kernel) {
+  if (jitWarmupPromise || shellStartRequested || activePty) return;
+  jitWarmupCancel = false;
+  const run = (async () => {
+    let probe = null;
+    let reader = null;
+    let typed = 0;
+    try {
+      probe = await kernel.spawn(
+        "/opt/vakhta/bin/vakhta",
+        ["_omp-attach", "--socket", "/run/vakhta-warm/omp.sock"],
+        {
+          pty: true,
+          cols: 100,
+          rows: 30,
+          env: {
+            PATH: "/opt/vakhta/bin:/bin:/sbin:/usr/bin:/usr/sbin",
+            TERM: "xterm-256color",
+          },
+        },
+      );
+      reader = probe.output.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let onChunk = null;
+      let bannerSeen = false;
+      const pump = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const s = dec.decode(value, { stream: true });
+            buf += s;
+            if (
+              !bannerSeen &&
+              stripAnsiText(buf).includes("to change thinking effort")
+            ) {
+              bannerSeen = true;
+            }
+            if (onChunk) onChunk(s);
+          }
+        } catch (_) {}
+      })();
+
+      const waitBannerStart = performance.now();
+      while (
+        !bannerSeen &&
+        !jitWarmupCancel &&
+        performance.now() - waitBannerStart < 4000
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const sendAndAwaitEcho = async (seq, timeoutMs) => {
+        let timer = null;
+        let resolved = false;
+        const p = new Promise((resolve) => {
+          onChunk = () => {
+            if (!resolved) {
+              resolved = true;
+              onChunk = null;
+              if (timer) clearTimeout(timer);
+              resolve(true);
+            }
+          };
+          timer = setTimeout(() => {
+            if (!resolved) {
+              resolved = true;
+              onChunk = null;
+              resolve(false);
+            }
+          }, timeoutMs);
+        });
+        await probe.write(seq);
+        await p;
+      };
+
+      if (bannerSeen && !jitWarmupCancel) {
+        const sample = "abcd";
+        for (const ch of sample) {
+          if (jitWarmupCancel) break;
+          await sendAndAwaitEcho(ch, 5000);
+          typed += 1;
+        }
+        // Always erase every character we typed so the editor remains empty.
+        while (typed > 0) {
+          await sendAndAwaitEcho("\x7f", 2000);
+          typed -= 1;
+        }
+      }
+
+      try {
+        probe.kill("SIGTERM");
+      } catch (_) {}
+      if (reader) await reader.cancel().catch(() => {});
+      await pump;
+      await probe.ended.catch(() => {});
+    } catch (_) {
+      if (probe) {
+        while (typed > 0) {
+          try {
+            await probe.write("\x7f");
+          } catch (_) {
+            break;
+          }
+          typed -= 1;
+        }
+        try {
+          probe.kill("SIGTERM");
+        } catch (_) {}
+      }
+      if (reader) await reader.cancel().catch(() => {});
+    } finally {
+      if (jitWarmupPromise === run) {
+        jitWarmupPromise = null;
+      }
+    }
+  })();
+  jitWarmupPromise = run;
+}
+
+async function stopBackgroundOmpJitWarmup() {
+  jitWarmupCancel = true;
+  if (jitWarmupPromise) {
+    await jitWarmupPromise.catch(() => {});
+  }
+}
+
 async function ensureVmBooted(requestedCpus) {
   if (prewarmPromise) return prewarmPromise;
   const bootPromise = (async () => {
@@ -182,6 +323,9 @@ async function ensureVmBooted(requestedCpus) {
 
     const actualCpus = vm.stats ? vm.stats().cpus : cpuCount;
     self.postMessage({ type: "ready", cpus: actualCpus, restored });
+    if (restored && !shellStartRequested) {
+      startBackgroundOmpJitWarmup(vm);
+    }
     return vm;
   })();
   const tracked = bootPromise.catch((err) => {
@@ -233,6 +377,7 @@ async function writeCredFiles(kernel, credFiles) {
 
 async function startShell(msg) {
   const { bootGen, wsUrl, credFiles, cols, rows, cpus } = msg;
+  shellStartRequested = true;
   activeBootGen = bootGen;
   if (activePty) {
     try {
@@ -244,6 +389,8 @@ async function startShell(msg) {
   ptyInputFlushing = false;
   try {
     const kernel = await ensureVmBooted(cpus);
+    if (bootGen !== activeBootGen) return;
+    await stopBackgroundOmpJitWarmup();
     if (bootGen !== activeBootGen) return;
     await writeCredFiles(kernel, credFiles);
     if (bootGen !== activeBootGen) return;
@@ -330,6 +477,9 @@ self.addEventListener("message", (ev) => {
       break;
     case "stop":
       activeBootGen += 1;
+      shellStartRequested = false;
+      jitWarmupCancel = true;
+      jitWarmupPromise = null;
       if (activePty) {
         try {
           activePty.kill("SIGTERM");
