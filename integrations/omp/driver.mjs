@@ -511,6 +511,9 @@ export function buildRemoteMcpToolDef(tool, hostId, mcpBridge, options = {}) {
     description,
     promptSnippet: description,
     parameters,
+    // Register inactive so registering N remote MCP tools does not trigger N
+    // separate system-prompt rebuilds before the single batched setActiveTools().
+    defaultInactive: true,
     async execute(_toolCallId, params) {
       const rpcResp = await mcpBridge.request("tools/call", {
         name: remoteName,

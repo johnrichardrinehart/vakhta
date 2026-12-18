@@ -865,6 +865,15 @@ struct NewSessionArgs {
     /// Attach to a live raw PTY immediately after creation.
     #[arg(long, conflicts_with = "attach")]
     pty: bool,
+    /// Acquire an exclusive driver lease immediately after creation over the same mTLS connection.
+    #[arg(long)]
+    driver_id: Option<String>,
+    /// Tool locality for `--driver-id` (`remote` or `local`).
+    #[arg(long, default_value = "remote", requires = "driver_id")]
+    driver_tools: String,
+    /// Driver lease TTL in seconds for `--driver-id`.
+    #[arg(long, default_value_t = 30, requires = "driver_id")]
+    driver_ttl_secs: u64,
     /// Output raw JSON instead of a human-readable summary.
     #[arg(long)]
     json: bool,
@@ -3059,7 +3068,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 body.insert("tags".to_string(), json!(args.tags));
             }
 
-            let resp = send_json_request_with_headers(
+            let mut resp = send_json_request_with_headers(
                 &client,
                 Method::POST,
                 "/v1/sessions",
@@ -3067,6 +3076,40 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 &auth_headers,
             )
             .await?;
+
+            let created_id = resp["session"]["session_id"]
+                .as_str()
+                .ok_or_else(|| CliError::Http("server response missing session_id".into()))?
+                .to_string();
+
+            if let Some(driver_id) = args
+                .driver_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tools_norm = args.driver_tools.trim().to_ascii_lowercase();
+                if tools_norm != "remote" && tools_norm != "local" {
+                    return Err(CliError::Http(format!(
+                        "invalid --driver-tools value '{tools_norm}'; expected 'remote' or 'local'"
+                    )));
+                }
+                let acq_resp = send_json_request_with_headers(
+                    &client,
+                    Method::POST,
+                    &format!("/v1/sessions/{created_id}/driver/acquire"),
+                    Some(json!({
+                        "driver_id": driver_id,
+                        "tool_locality": tools_norm,
+                        "lease_ttl_ms": args.driver_ttl_secs.max(5) * 1000,
+                        "drain_timeout_ms": 5000,
+                        "force": false,
+                    })),
+                    &auth_headers,
+                )
+                .await?;
+                resp = acq_resp;
+            }
 
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -3076,16 +3119,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     format_new_session_styled(&resp, initial_prompt.as_deref(), use_color())
                 );
             }
-
-            let created_id = resp["session"]["session_id"]
-                .as_str()
-                .ok_or_else(|| CliError::Http("server response missing session_id".into()))?;
             if args.pty {
-                run_attach_pty(&client, created_id, false, None, None, None, &auth_headers).await?;
+                run_attach_pty(&client, &created_id, false, None, None, None, &auth_headers)
+                    .await?;
             } else if args.attach {
                 run_attach(
                     &client,
-                    created_id,
+                    &created_id,
                     false,
                     0,
                     "operator",

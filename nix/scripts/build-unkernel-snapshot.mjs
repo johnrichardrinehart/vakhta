@@ -142,6 +142,7 @@ const holderStart = await vm.exec("sh", [
     "export VAKHTA_SNAPSHOT_GC=1",
     "export PI_OFFLINE=1",
     "export PI_SKIP_VERSION_CHECK=1",
+    "export PI_NO_TITLE=1",
     "export PI_LOOP_SAMPLER=0",
     "export PI_MAX_FPS=120",
     "export BUN_JSC_useDFGJIT=1",

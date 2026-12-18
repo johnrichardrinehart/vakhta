@@ -293,7 +293,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   const hydrationDebounceMs = testOptions.hydrationDebounceMs ?? 120;
   const spinnerIntervalMs = testOptions.spinnerIntervalMs ?? 120;
   const driverHeartbeatIntervalMs =
-    testOptions.driverHeartbeatIntervalMs ?? 10_000;
+    testOptions.driverHeartbeatIntervalMs ?? 15_000;
   const driverLeaseTtlSecs = testOptions.driverLeaseTtlSecs ?? 30;
   const blobSyncOptions = {
     homeDir: testOptions.homeDir,
@@ -1134,86 +1134,67 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
           cliOptions,
         );
 
-      // For freshly auto-created sessions, prefetch MCP tool discovery and
-      // ambient shim session binding in parallel with `driverAcquire` to
-      // avoid serial round-trips before the user's first prompt submits.
-      let activeMcpPrefetch =
-        preserveCurrent && toolLocality === "remote"
-          ? connectRemoteMcpTools(sessionId, "unassigned", ({ stderr }) => {
-              if (
-                driverState &&
-                driverState.sessionId === sessionId &&
-                driverState.toolLocality === "remote"
-              ) {
-                notify(
-                  currentCtx,
-                  `vakhta MCP bridge for ${sessionId} closed${stderr ? `: ${stderr}` : ""}`,
-                  "warning",
-                );
-              }
-            })
-          : null;
-      // Attach an empty catch so an aborted prefetch never triggers unhandledRejection.
-      if (activeMcpPrefetch) activeMcpPrefetch.catch(() => {});
-      const stopPrefetchedMcp = () => {
-        const pending = activeMcpPrefetch;
-        activeMcpPrefetch = null;
-        if (!pending) return;
-        void pending.then((res) => res?.mcpBridge?.stop?.()).catch(() => {});
-      };
+      // Always acquire the driver lease BEFORE connecting remote MCP tools:
+      // `driver_acquire` immediately claims a Pending session on an online
+      // runner, whereas calling `vakhta mcp` before acquire hits the pending
+      // claim queue and stalls for several seconds.
+      let acq = options.preAcquired?.lease ? options.preAcquired : null;
+      if (!acq) {
+        try {
+          acq = await doAcquire(options.force);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isConflict =
+            msg.includes("409") || /already driven by/i.test(msg);
+          const isForbidden =
+            msg.includes("403") || /does not include privilege/i.test(msg);
 
-      let acq;
-      try {
-        acq = await doAcquire(options.force);
-      } catch (err) {
-        stopPrefetchedMcp();
-        const msg = err instanceof Error ? err.message : String(err);
-        const isConflict =
-          msg.includes("409") || /already driven by/i.test(msg);
-        const isForbidden =
-          msg.includes("403") || /does not include privilege/i.test(msg);
-
-        if (isForbidden) {
-          notify(
-            ctx,
-            `No write/steer privilege on ${sessionId}; attaching read-only to replay history.`,
-            "warning",
-          );
-          await attachToSession(sessionId, { ...options, readOnly: true }, ctx);
-          return;
-        }
-
-        if (isConflict && !options.force) {
-          const holderMatch = msg.match(/already driven by\s+([^\s("']+)/i);
-          const holder = holderMatch ? holderMatch[1] : "another driver";
-          if (ctx?.hasUI && typeof ctx.ui.select === "function") {
-            const kickOption = `Take over driver lease (kick ${holder})`;
-            const roOption =
-              "Attach read-only (replay history without taking lease)";
-            const cancelOption = "Cancel";
-            const choice = await ctx.ui.select(
-              `${sessionId} is currently driven by ${holder}`,
-              [kickOption, roOption, cancelOption],
+          if (isForbidden) {
+            notify(
+              ctx,
+              `No write/steer privilege on ${sessionId}; attaching read-only to replay history.`,
+              "warning",
             );
-            if (choice === kickOption) {
-              acq = await doAcquire(true);
-            } else if (choice === roOption) {
-              await attachToSession(
-                sessionId,
-                { ...options, readOnly: true },
-                ctx,
+            await attachToSession(
+              sessionId,
+              { ...options, readOnly: true },
+              ctx,
+            );
+            return;
+          }
+
+          if (isConflict && !options.force) {
+            const holderMatch = msg.match(/already driven by\s+([^\s("']+)/i);
+            const holder = holderMatch ? holderMatch[1] : "another driver";
+            if (ctx?.hasUI && typeof ctx.ui.select === "function") {
+              const kickOption = `Take over driver lease (kick ${holder})`;
+              const roOption =
+                "Attach read-only (replay history without taking lease)";
+              const cancelOption = "Cancel";
+              const choice = await ctx.ui.select(
+                `${sessionId} is currently driven by ${holder}`,
+                [kickOption, roOption, cancelOption],
               );
-              return;
+              if (choice === kickOption) {
+                acq = await doAcquire(true);
+              } else if (choice === roOption) {
+                await attachToSession(
+                  sessionId,
+                  { ...options, readOnly: true },
+                  ctx,
+                );
+                return;
+              } else {
+                return;
+              }
             } else {
-              return;
+              throw new Error(
+                `${msg} — retry with /vakhta attach ${sessionId} --force to take over, or --ro to view history read-only.`,
+              );
             }
           } else {
-            throw new Error(
-              `${msg} — retry with /vakhta attach ${sessionId} --force to take over, or --ro to view history read-only.`,
-            );
+            throw err;
           }
-        } else {
-          throw err;
         }
       }
 
@@ -1419,7 +1400,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         }
       }
 
-      await applyDriverToolLocality(drv, toolLocality, ctx, activeMcpPrefetch);
+      await applyDriverToolLocality(drv, toolLocality, ctx);
 
       drv.heartbeatTimer = setInterval(() => {
         if (driverState !== drv || drv.heartbeatInFlight) return;
@@ -2321,14 +2302,33 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             ...cliOptions,
             timeoutMs: Math.min(cliOptions.timeoutMs ?? 12_000, 12_000),
           };
-          const created = await createSession({}, fastCliOptions);
+          const driverId = `omp-${hostname()}-${process.pid}`;
+          const driverTools = resolveDefaultToolsLocality(
+            undefined,
+            cliOptions.env ?? process.env,
+            { homeDir: cliOptions.homeDir },
+          );
+          const created = await createSession(
+            {
+              driverId,
+              driverTools,
+              driverTtlSecs: driverLeaseTtlSecs,
+            },
+            fastCliOptions,
+          );
           const createdId = created?.session?.session_id;
           if (!createdId) {
             throw new Error("vakhta new response did not include session_id");
           }
           await attachToSession(
             createdId,
-            { readOnly: false, preserveCurrentSession: true },
+            {
+              readOnly: false,
+              preserveCurrentSession: true,
+              driverId,
+              tools: driverTools,
+              preAcquired: created?.lease ? created : null,
+            },
             ctx,
           );
           if (!driverState) {
@@ -2417,9 +2417,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   pi.on("before_agent_start", (event, ctx) => {
     if (!driverState) return undefined;
     driverState.turnInFlight = true;
-    // Defer the early checkpoint slightly so omp renders the user message and
-    // opens the LLM stream first without competing for the single WASM CPU.
-    scheduleDriverCheckpoint(driverState, ctx || currentCtx, 500);
+    // Defer the early checkpoint until well past prompt submission and initial
+    // steering so spawning `vakhta driver checkpoint` (~900ms on 1-vCPU WASM)
+    // never contends with prompt rendering or queued steering input; short
+    // turns still persist immediately in `agent_end`.
+    scheduleDriverCheckpoint(driverState, ctx || currentCtx, 10_000);
     const localityNote =
       driverState.toolLocality === "remote"
         ? `Remote host MCP tools (${driverState.remoteToolNames.join(", ") || "none"}) execute on ${driverState.hostId} over mTLS.`
@@ -2433,9 +2435,9 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
 
   pi.on("turn_end", (_event, ctx) => {
     currentCtx = ctx;
-    if (!driverState) return;
-    // Upload incrementally in the background so queued steering messages drain immediately.
-    scheduleDriverCheckpoint(driverState, ctx, 0);
+    // Skip spawning a checkpoint subprocess mid-stream between turns so
+    // queued steering messages drain immediately without 1-vCPU contention;
+    // `agent_end` and `teardownDriver` persist the full transcript.
   });
 
   pi.on("agent_end", async (_event, ctx) => {

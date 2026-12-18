@@ -133,6 +133,14 @@ export async function createSession(params = {}, options = {}) {
   if (params.pin) args.push("--pin");
   if (params.group) args.push("--group", params.group);
   if (params.facet) args.push("--facet", params.facet);
+  if (params.driverId) {
+    args.push("--driver-id", String(params.driverId));
+    if (params.driverTools)
+      args.push("--driver-tools", String(params.driverTools));
+    if (params.driverTtlSecs) {
+      args.push("--driver-ttl-secs", String(params.driverTtlSecs));
+    }
+  }
   if (Array.isArray(params.tags)) {
     for (const tag of params.tags) {
       if (tag) args.push("--tag", String(tag));

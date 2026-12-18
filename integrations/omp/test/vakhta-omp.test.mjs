@@ -1774,7 +1774,11 @@ if (args[0] === "llm-shim") {
   return;
 }
 if (args[0] === "new") {
-  console.log(JSON.stringify({
+  const hasDriverId = args.includes("--driver-id");
+  console.log(JSON.stringify(hasDriverId ? {
+    session: { session_id: "fast-sess-1", host_id: "uz801-1", epoch: 1, deltas: [] },
+    lease: { epoch: 1 },
+  } : {
     session: { session_id: "fast-sess-1", host_id: "unassigned", epoch: 1, deltas: [] },
   }));
   return;
@@ -1817,10 +1821,14 @@ console.log(JSON.stringify({ ok: true }));
       );
 
       const registered = new Map();
+      const registeredTools = [];
       const setModels = [];
       let getProviderModelsCalls = 0;
       harness.pi.registerProvider = (name, cfg) => {
         registered.set(name, cfg);
+      };
+      harness.pi.registerTool = (tool) => {
+        registeredTools.push(tool);
       };
       harness.pi.setModel = async (m) => {
         setModels.push(m);
@@ -1878,6 +1886,13 @@ console.log(JSON.stringify({ ok: true }));
         registered.get("vakhta")?.baseUrl,
         "http://127.0.0.1:41973/s/fast-sess-1/r/claude-pro-max",
       );
+      const remoteTools = registeredTools.filter((t) => t.name !== "vakhta");
+      assert.equal(
+        remoteTools.length > 0 &&
+          remoteTools.every((t) => t.defaultInactive === true),
+        true,
+        "remote MCP tools must register with defaultInactive: true to batch activation into one setActiveTools call",
+      );
 
       const invocations = readFileSync(logPath, "utf8")
         .trim()
@@ -1888,6 +1903,17 @@ console.log(JSON.stringify({ ok: true }));
         shimSpawns.length,
         1,
         `expected only 1 ambient llm-shim spawn, got: ${JSON.stringify(shimSpawns)}`,
+      );
+      const newCalls = invocations.filter((l) => l.startsWith("new "));
+      assert.equal(newCalls.length, 1);
+      assert.match(newCalls[0], /--driver-id\s+omp-/);
+      const acquireCalls = invocations.filter((l) =>
+        l.startsWith("driver acquire "),
+      );
+      assert.equal(
+        acquireCalls.length,
+        0,
+        `expected combined new --driver-id to skip separate driver acquire, got: ${JSON.stringify(acquireCalls)}`,
       );
 
       // Detaching restores ambient llm-gateway URLs without spawning another shim.
