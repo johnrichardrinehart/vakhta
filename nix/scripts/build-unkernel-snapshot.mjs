@@ -112,6 +112,7 @@ const prep = await vm.exec("sh", [
     "mkdir -p /opt/vakhta /run/vakhta-creds /run/vakhta /run/vakhta-warm /var/run/nebula /root/.omp/agent /tmp",
     "chmod 0700 /run/vakhta-creds /run/vakhta /run/vakhta-warm",
     "mount -t erofs -o ro /dev/wda /opt/vakhta",
+    "printf 'set nocompatible\\nset backspace=indent,eol,start\\nset encoding=utf-8\\nset noswapfile\\nset nobackup\\nset nowritebackup\\n' > /root/.vimrc",
     "printf 'setupVersion: 99\\nmodels:\\n  offline: true\\nstartup:\\n  setupWizard: false\\n  checkUpdate: false\\ngit:\\n  childRepoDiscovery: false\\nspelling:\\n  autocomplete: off\\ntui:\\n  maxFps: 120\\n' > /root/.omp/agent/config.yml",
   ].join(" && "),
 ]);
@@ -129,6 +130,8 @@ const holderStart = await vm.exec("sh", [
     "export HOME=/root",
     "export TERM=xterm-256color",
     "export TERMINFO=/opt/vakhta/share/terminfo",
+    "export EDITOR=vim",
+    "export VISUAL=vim",
     "export PYTHONHOME=/opt/vakhta",
     "export PYTHONPATH=/opt/vakhta/lib/python3.zip",
     "export PYTHONDONTWRITEBYTECODE=1",

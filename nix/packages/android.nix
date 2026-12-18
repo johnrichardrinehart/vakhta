@@ -297,6 +297,7 @@ let
             cp -L "${guestUserland.vakhta-guest-userland}/bin/python3" "$LIBDIR/libvakhta_python3.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/clear" "$LIBDIR/libvakhta_clear.so"
             cp -L "${guestUserland.vakhta-guest-userland}/bin/tput" "$LIBDIR/libvakhta_tput.so"
+            cp -L "${guestUserland.vakhta-guest-userland}/bin/vim" "$LIBDIR/libvakhta_vim.so"
             cp -L "${guestUserland.ompGlibcShim}/bin/omp" "$LIBDIR/libvakhta_omp.so"
             if [ -f "${guestUserland.ompGlibcShim}/lib/pi_natives.linux-arm64.node" ]; then
               cp -L "${guestUserland.ompGlibcShim}/lib/pi_natives.linux-arm64.node" "$LIBDIR/libvakhta_pi_natives.so"

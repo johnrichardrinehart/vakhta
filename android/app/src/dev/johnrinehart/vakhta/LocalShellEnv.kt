@@ -141,6 +141,7 @@ object LocalShellEnv {
         val pythonLib = File(nativeDir, "libvakhta_python3.so")
         val tputLib = File(nativeDir, "libvakhta_tput.so")
         val clearLib = File(nativeDir, "libvakhta_clear.so")
+        val vimLib = File(nativeDir, "libvakhta_vim.so")
         val ompLib = File(nativeDir, "libvakhta_omp.so")
         val piNativesLib = File(nativeDir, "libvakhta_pi_natives.so")
         val ldLib = File(nativeDir, "libvakhta_glibc_ld.so")
@@ -166,6 +167,7 @@ object LocalShellEnv {
                 File(binDir, "chown").exists() &&
                 File(binDir, "ip").exists() &&
                 File(binDir, "vakhta").exists() &&
+                (!vimLib.exists() || File(binDir, "vim").exists()) &&
                 File(ompLibDir, "libpulse-simple.so.0").exists() &&
                 File(ompLibDir, "libpulse.so.0").exists()
         val assetsCurrent =
@@ -190,6 +192,10 @@ object LocalShellEnv {
 
             for (applet in BUSYBOX_APPLETS) {
                 symlinkForce(busyboxLib.absolutePath, File(binDir, applet))
+            }
+            if (vimLib.exists()) {
+                symlinkForce(vimLib.absolutePath, File(binDir, "vim"))
+                symlinkForce(vimLib.absolutePath, File(binDir, "vi"))
             }
 
             for ((soname, libName) in GLIBC_SHIM_LIBS) {
@@ -360,12 +366,29 @@ object LocalShellEnv {
                 "\n"
         rcFile.writeText(rcBody, StandardCharsets.UTF_8)
 
+        val vimrcFile = File(homeDir, ".vimrc")
+        if (!vimrcFile.exists()) {
+            vimrcFile.writeText(
+                """
+                set nocompatible
+                set backspace=indent,eol,start
+                set encoding=utf-8
+                set noswapfile
+                set nobackup
+                set nowritebackup
+                """
+                    .trimIndent() + "\n",
+                StandardCharsets.UTF_8,
+            )
+        }
         val envList = mutableListOf<String>()
         envList.add("PATH=${binDir.absolutePath}:/system/bin")
         envList.add("HOME=${homeDir.absolutePath}")
         envList.add("TMPDIR=${tmpDir.absolutePath}")
         envList.add("TERM=xterm-256color")
         envList.add("TERMINFO=${terminfoDir.absolutePath}")
+        envList.add("EDITOR=vim")
+        envList.add("VISUAL=vim")
         if (pythonZipFile.exists()) {
             envList.add("PYTHONPATH=${pythonZipFile.absolutePath}")
             envList.add("PYTHONDONTWRITEBYTECODE=1")

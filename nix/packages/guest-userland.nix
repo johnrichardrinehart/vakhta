@@ -363,6 +363,8 @@ let
     export HOME="/root"
     export TERM="xterm-256color"
     export TERMINFO="/opt/vakhta/share/terminfo"
+    export EDITOR="vim"
+    export VISUAL="vim"
     export PYTHONHOME="/opt/vakhta"
     export PYTHONPATH="/opt/vakhta/lib/python3.zip"
     export PYTHONDONTWRITEBYTECODE="1"
@@ -383,6 +385,16 @@ let
       done
     fi
 
+    if [ ! -f /root/.vimrc ]; then
+      cat > /root/.vimrc <<'EOF'
+    set nocompatible
+    set backspace=indent,eol,start
+    set encoding=utf-8
+    set noswapfile
+    set nobackup
+    set nowritebackup
+    EOF
+    fi
     if [ ! -f /root/.omp/agent/config.yml ]; then
       cat > /root/.omp/agent/config.yml <<'EOF'
     setupVersion: 99
@@ -486,6 +498,8 @@ let
     export PI_NO_TITLE=1
     export PI_LOOP_SAMPLER=0
     export PI_MAX_FPS=120
+    export EDITOR="''${EDITOR:-vim}"
+    export VISUAL="''${VISUAL:-vim}"
     # Disable JSC's optimizing DFG/FTL tiers and background JIT workers on cold
     # non-snapshot invocations to keep cold startup fast inside aarch64-to-WASM
     # emulation (the build-time snapshot pre-warms 1-thread concurrent FTL JIT).
@@ -524,6 +538,7 @@ let
         cp -L "${vakhta-cli-aarch64-static}/bin/vakhta" "$out/bin/vakhta"
         cp -L "${pkgsMusl.ncurses}/bin/clear" "$out/bin/clear"
         cp -L "${pkgsMusl.ncurses}/bin/tput" "$out/bin/tput"
+        cp -L "${pkgsMusl.vim}/bin/vim" "$out/bin/vim"
         cp -L "${python3GuestBundle}/bin/python3" "$out/bin/python3"
         chmod 0755 \
           "$out/bin/bash" \
@@ -534,13 +549,15 @@ let
           "$out/bin/vakhta" \
           "$out/bin/clear" \
           "$out/bin/tput" \
+          "$out/bin/vim" \
           "$out/bin/python3"
+        ln -s vim "$out/bin/vi"
         ln -s python3 "$out/bin/python"
         cp -a "${python3GuestBundle}/lib/." "$out/lib/"
 
         # Regression check: guest musl binaries must be pure static ELFs (no PT_INTERP), and
         # busybox must be built without CONFIG_FEATURE_SUID so Android seccomp does not kill applets.
-        for bin in bash busybox ip jq nebula vakhta clear tput python3; do
+        for bin in bash busybox ip jq nebula vakhta clear tput vim python3; do
           if readelf -l "$out/bin/$bin" | grep -q "INTERP"; then
             echo "ERROR: $bin is dynamically linked (PT_INTERP found)" >&2
             exit 1
