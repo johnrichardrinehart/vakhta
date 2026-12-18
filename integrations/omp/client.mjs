@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolveVakhtaEnv } from "./env.mjs";
 
 export function resolveVakhtaBin(env = process.env, override) {
@@ -127,6 +128,42 @@ export async function listRunners(options = {}) {
 }
 
 export async function createSession(params = {}, options = {}) {
+  if (typeof options.rpc === "function" && !params.group && !params.facet) {
+    const body = {};
+    if (params.id) body.session_id = String(params.id);
+    if (params.host) body.host_id = String(params.host);
+    if (params.pin) body.pin_host = true;
+    if (params.prompt) body.initial_prompt = String(params.prompt);
+    if (Array.isArray(params.tags) && params.tags.length > 0) {
+      body.tags = params.tags.filter(Boolean).map(String);
+    }
+    const created = await options.rpc(
+      "POST",
+      "/v1/sessions",
+      body,
+      options.timeoutMs,
+    );
+    const createdId = created?.session?.session_id;
+    if (params.driverId && createdId) {
+      const toolsNorm = String(params.driverTools || "remote")
+        .trim()
+        .toLowerCase();
+      const ttlSecs = Math.max(5, Number(params.driverTtlSecs ?? 30));
+      return options.rpc(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(createdId)}/driver/acquire`,
+        {
+          driver_id: String(params.driverId),
+          tool_locality: toolsNorm,
+          lease_ttl_ms: ttlSecs * 1000,
+          drain_timeout_ms: 5000,
+          force: false,
+        },
+        options.timeoutMs,
+      );
+    }
+    return created;
+  }
   const args = ["new", "--json"];
   if (params.id) args.push("--id", params.id);
   if (params.host) args.push("--host", params.host);
@@ -317,6 +354,26 @@ export function spawnAttachStream(sessionId, options = {}) {
 }
 
 export async function driverAcquire(sessionId, params = {}, options = {}) {
+  const effectiveTimeoutMs = Math.max(
+    options.timeoutMs ?? 30_000,
+    ((params.drainTimeoutSecs ?? 15) + 15) * 1000,
+  );
+  if (typeof options.rpc === "function") {
+    const ttlSecs = Math.max(5, Number(params.ttlSecs ?? 30));
+    const drainSecs = Math.max(0, Number(params.drainTimeoutSecs ?? 15));
+    return options.rpc(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/driver/acquire`,
+      {
+        driver_id: params.driverId,
+        tool_locality: params.tools || "remote",
+        lease_ttl_ms: ttlSecs * 1000,
+        drain_timeout_ms: drainSecs * 1000,
+        force: Boolean(params.force),
+      },
+      effectiveTimeoutMs,
+    );
+  }
   const args = ["driver", "acquire", sessionId, "--json"];
   if (params.driverId) args.push("--driver-id", params.driverId);
   if (params.tools) args.push("--tools", params.tools);
@@ -327,15 +384,28 @@ export async function driverAcquire(sessionId, params = {}, options = {}) {
   }
   if (params.force) args.push("--force");
   return runVakhtaJson(args, {
-    timeoutMs: Math.max(
-      options.timeoutMs ?? 30_000,
-      ((params.drainTimeoutSecs ?? 15) + 15) * 1000,
-    ),
+    timeoutMs: effectiveTimeoutMs,
     ...options,
   });
 }
 
 export async function driverHeartbeat(sessionId, params = {}, options = {}) {
+  if (typeof options.rpc === "function") {
+    return options.rpc(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/driver/heartbeat`,
+      {
+        driver_id: params.driverId,
+        epoch: Number(params.epoch),
+        lease_ttl_ms:
+          params.ttlSecs !== undefined
+            ? Math.max(5, Number(params.ttlSecs)) * 1000
+            : null,
+        tool_locality: params.tools ?? null,
+      },
+      options.timeoutMs,
+    );
+  }
   const args = [
     "driver",
     "heartbeat",
@@ -352,6 +422,23 @@ export async function driverHeartbeat(sessionId, params = {}, options = {}) {
 }
 
 export async function driverCheckpoint(sessionId, params = {}, options = {}) {
+  if (typeof options.rpc === "function") {
+    const checkpointText = params.checkpointFile
+      ? readFileSync(params.checkpointFile, "utf8")
+      : null;
+    return options.rpc(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/driver/checkpoint`,
+      {
+        driver_id: params.driverId,
+        epoch: Number(params.epoch),
+        checkpoint_text: checkpointText,
+        summary: params.summary ?? null,
+        model: params.model ?? null,
+      },
+      options.timeoutMs,
+    );
+  }
   const args = [
     "driver",
     "checkpoint",
@@ -369,6 +456,24 @@ export async function driverCheckpoint(sessionId, params = {}, options = {}) {
 }
 
 export async function driverRelease(sessionId, params = {}, options = {}) {
+  if (typeof options.rpc === "function") {
+    const checkpointText = params.checkpointFile
+      ? readFileSync(params.checkpointFile, "utf8")
+      : null;
+    return options.rpc(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/driver/release`,
+      {
+        driver_id: params.driverId,
+        epoch: Number(params.epoch),
+        checkpoint_text: checkpointText,
+        summary: params.summary ?? null,
+        resume_on_runner: Boolean(params.resumeOnRunner),
+        continuation_prompt: params.continuationPrompt ?? null,
+      },
+      options.timeoutMs,
+    );
+  }
   const args = [
     "driver",
     "release",
@@ -431,9 +536,50 @@ export function spawnLlmShim(sessionId, options = {}) {
   });
 
   let stopped = false;
+  let nextRpcId = 1;
+  const pendingRpc = new Map();
+  const rejectAllPendingRpc = (reason) => {
+    for (const entry of pendingRpc.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pendingRpc.clear();
+  };
+
+  const callRpc = (method, path, body = undefined, reqTimeoutMs = 30_000) => {
+    if (stopped) {
+      return Promise.reject(new Error("vakhta llm-shim RPC is stopped"));
+    }
+    const id = nextRpcId++;
+    const key = String(id);
+    const effectiveTimeout = reqTimeoutMs ?? 30_000;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRpc.delete(key);
+        reject(
+          new Error(
+            `vakhta llm-shim RPC ${method} ${path} timed out after ${effectiveTimeout}ms`,
+          ),
+        );
+      }, effectiveTimeout);
+      timer.unref();
+      pendingRpc.set(key, { resolve, reject, timer });
+      try {
+        const payload = { id, method, path };
+        if (body !== undefined) payload.body = body;
+        child.stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        pendingRpc.delete(key);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  };
+
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    rejectAllPendingRpc("vakhta llm-shim stopped");
     try {
       child.stdin?.end();
     } catch {
@@ -476,20 +622,52 @@ export function spawnLlmShim(sessionId, options = {}) {
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
 
-    child.stdout.on("data", (chunk) => {
-      if (settled) return;
-      stdoutBuf += chunk;
-      const nl = stdoutBuf.indexOf("\n");
-      if (nl === -1) return;
-      const line = stdoutBuf.slice(0, nl).trim();
-      if (!line) return;
+    const dispatchRpcReply = (line) => {
       try {
-        const info = JSON.parse(line);
-        finish(null, { info, child, stop });
-      } catch (err) {
-        finish(
-          new Error(`vakhta llm-shim returned invalid JSON: ${err.message}`),
-        );
+        const msg = JSON.parse(line);
+        const key =
+          msg?.id !== undefined && msg?.id !== null ? String(msg.id) : null;
+        if (!key || !pendingRpc.has(key)) return;
+        const entry = pendingRpc.get(key);
+        pendingRpc.delete(key);
+        clearTimeout(entry.timer);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new Error(msg.error || "vakhta llm-shim RPC failed"));
+        }
+      } catch {
+        // Ignore malformed non-RPC output lines.
+      }
+    };
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk;
+      let nl;
+      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        if (!settled) {
+          try {
+            const info = JSON.parse(line);
+            finish(null, {
+              info,
+              child,
+              stop,
+              rpc: info?.rpc ? callRpc : null,
+            });
+          } catch (err) {
+            finish(
+              new Error(
+                `vakhta llm-shim returned invalid JSON: ${err.message}`,
+              ),
+            );
+            return;
+          }
+        } else {
+          dispatchRpcReply(line);
+        }
       }
     });
 
@@ -498,13 +676,15 @@ export function spawnLlmShim(sessionId, options = {}) {
     });
 
     child.on("error", (err) => {
+      rejectAllPendingRpc(`vakhta llm-shim process error: ${err.message}`);
       finish(new Error(`failed to execute ${bin} llm-shim: ${err.message}`));
     });
 
     child.on("close", (code, signal) => {
+      const detail =
+        stderrBuf.trim() || `exited (${code ?? signal ?? "unknown"})`;
+      rejectAllPendingRpc(`vakhta llm-shim closed: ${detail}`);
       if (!settled) {
-        const detail =
-          stderrBuf.trim() || `exited (${code ?? signal ?? "unknown"})`;
         finish(new Error(`vakhta llm-shim closed before ready: ${detail}`));
       } else if (!stopped) {
         options.onClose?.({ code, signal, stderr: stderrBuf.trim() });
@@ -515,8 +695,44 @@ export function spawnLlmShim(sessionId, options = {}) {
 
 /**
  * Spawn `vakhta mcp <sessionId>` as a persistent stdio JSON-RPC 2.0 MCP client.
+ * When `options.rpc` is supplied (from a warm `vakhta llm-shim --json` process),
+ * route MCP JSON-RPC calls over that shared warm mTLS connection directly
+ * without spawning a separate `vakhta mcp` process.
  */
 export function spawnMcpBridge(sessionId, options = {}) {
+  if (typeof options.rpc === "function") {
+    const rpc = options.rpc;
+    const mcpPath = `/v1/sessions/${encodeURIComponent(sessionId)}/mcp`;
+    let nextId = 1;
+    let stopped = false;
+    return {
+      child: null,
+      request(method, params = {}, reqTimeoutMs = 315_000) {
+        if (stopped) {
+          return Promise.reject(new Error("vakhta mcp bridge is stopped"));
+        }
+        const id = nextId++;
+        return rpc(
+          "POST",
+          mcpPath,
+          { jsonrpc: "2.0", id, method, params },
+          reqTimeoutMs,
+        );
+      },
+      notify(method, params = {}) {
+        if (stopped) return;
+        void rpc(
+          "POST",
+          mcpPath,
+          { jsonrpc: "2.0", method, params },
+          10_000,
+        ).catch(() => {});
+      },
+      stop() {
+        stopped = true;
+      },
+    };
+  }
   const { env } = resolveVakhtaEnv(options.env ?? process.env, {
     envFile: options.envFile,
     homeDir: options.homeDir,

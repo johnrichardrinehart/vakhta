@@ -391,6 +391,8 @@ let
     startup:
       setupWizard: false
       checkUpdate: false
+    git:
+      childRepoDiscovery: false
     spelling:
       autocomplete: off
     tui:

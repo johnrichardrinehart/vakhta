@@ -1932,4 +1932,143 @@ console.log(JSON.stringify({ ok: true }));
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("routes first-prompt create, driver acquire, MCP, and release over warm llm-shim RPC with zero extra subprocess spawns", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vakhta-warm-rpc-"));
+    const logPath = join(dir, "cli.log");
+    const rpcLogPath = join(dir, "rpc.jsonl");
+    const mockBin = join(dir, "vakhta-mock");
+    const harness = createHarness();
+    try {
+      writeFileSync(
+        mockBin,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, args.join(" ") + "\\n");
+if (args[0] === "llm-shim") {
+  const sid = args[1];
+  console.log(JSON.stringify({
+    bind_addr: "127.0.0.1:41974",
+    port: 41974,
+    local_token: "tok-warm-rpc",
+    session_id: sid,
+    rpc: true,
+    routes: [{
+      name: "claude-pro-max",
+      protocol: "anthropic",
+      base_url: "http://127.0.0.1:41974/s/" + sid + "/r/claude-pro-max",
+      models: ["claude-opus-5-5"],
+    }],
+  }));
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    fs.appendFileSync(${JSON.stringify(rpcLogPath)}, JSON.stringify({ method: req.method, path: req.path }) + "\\n");
+    if (req.path === "/v1/sessions") {
+      console.log(JSON.stringify({
+        id: req.id,
+        ok: true,
+        result: { session: { session_id: "rpc-sess-1", host_id: "unassigned", epoch: 1, deltas: [] } },
+      }));
+    } else if (req.path === "/v1/sessions/rpc-sess-1/driver/acquire") {
+      console.log(JSON.stringify({
+        id: req.id,
+        ok: true,
+        result: {
+          session: { session_id: "rpc-sess-1", host_id: "uz801-1", epoch: 1, deltas: [] },
+          lease: { epoch: 1 },
+        },
+      }));
+    } else if (req.path === "/v1/sessions/rpc-sess-1/mcp") {
+      const m = req.body?.method;
+      if (m === "initialize") {
+        console.log(JSON.stringify({
+          id: req.id,
+          ok: true,
+          result: { jsonrpc: "2.0", id: req.body.id, result: { serverInfo: { name: "vakhta-runner-mcp-uz801-1" } } },
+        }));
+      } else if (m === "tools/list") {
+        console.log(JSON.stringify({
+          id: req.id,
+          ok: true,
+          result: { jsonrpc: "2.0", id: req.body.id, result: { tools: [{ name: "host_exec", description: "run", inputSchema: { type: "object" } }] } },
+        }));
+      } else {
+        console.log(JSON.stringify({ id: req.id, ok: true, result: { jsonrpc: "2.0", result: {} } }));
+      }
+    } else {
+      console.log(JSON.stringify({ id: req.id, ok: true, result: { ok: true } }));
+    }
+  });
+  return;
+}
+console.error("unexpected subprocess: " + args.join(" "));
+process.exit(1);
+`,
+        { mode: 0o755 },
+      );
+
+      harness.pi.registerProvider = () => {};
+      harness.pi.setModel = async (m) => {
+        harness.ctx.model = m;
+        return true;
+      };
+      harness.pi.getActiveTools = () => ["bash", "vakhta"];
+      harness.pi.setActiveTools = async () => {};
+      harness.ctx.model = {
+        provider: "vakhta",
+        id: "claude-opus-5-5",
+        api: "anthropic-messages",
+        baseUrl: "http://127.0.0.1:41974/s/llm-gateway/r/claude-pro-max",
+        identity: { class: "anthropic", family: "claude-opus" },
+      };
+
+      await vakhtaExtension(harness.pi, {
+        bin: mockBin,
+        homeDir: dir,
+        env: { HOME: dir, VAKHTA_AUTO_SESSION: "1" },
+        autoManageSessions: true,
+        eagerProvider: true,
+        registerSignals: false,
+      });
+      await harness.emit("session_start", {});
+
+      const res = await harness.emit("input", {
+        source: "user",
+        text: "hello over warm rpc",
+      });
+      assert.equal(res, undefined);
+      assert.equal(
+        harness.ctx.model.baseUrl,
+        "http://127.0.0.1:41974/s/rpc-sess-1/r/claude-pro-max",
+      );
+
+      const vakhtaCmd = harness.commands.get("vakhta");
+      await vakhtaCmd.handler("detach", harness.ctx);
+
+      const invocations = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      assert.equal(
+        invocations.length,
+        1,
+        `expected ONLY the single ambient llm-shim subprocess, got: ${JSON.stringify(invocations)}`,
+      );
+      const rpcPaths = readFileSync(rpcLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l).path);
+      assert.ok(rpcPaths.includes("/v1/sessions"));
+      assert.ok(rpcPaths.includes("/v1/sessions/rpc-sess-1/driver/acquire"));
+      assert.ok(rpcPaths.includes("/v1/sessions/rpc-sess-1/mcp"));
+      assert.ok(rpcPaths.includes("/v1/sessions/rpc-sess-1/driver/release"));
+    } finally {
+      await harness.emit("session_shutdown", {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

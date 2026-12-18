@@ -320,6 +320,18 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
   let ambientShimHandle = null;
   let ambientProviderConfig = null;
 
+  // Reuse the warm HTTP/2 mTLS RPC pipe on the running `vakhta llm-shim`
+  // whenever available so session creation, driver lease ops, checkpoints,
+  // and remote MCP calls skip cold Rust process + TLS 1.3 handshakes.
+  const activeCliOptions = (extra = {}, drvOverride = null) => {
+    const rpc =
+      ambientShimHandle?.rpc ??
+      drvOverride?.shimHandle?.rpc ??
+      driverState?.shimHandle?.rpc ??
+      null;
+    return rpc ? { ...cliOptions, ...extra, rpc } : { ...cliOptions, ...extra };
+  };
+
   // Native session mirror state
   let nativeMirrorActive = false;
   let previousLocalSessionFile = null;
@@ -566,11 +578,16 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     return syncDriverCheckpointFromState(drv, ctx);
   };
 
-  const connectRemoteMcpTools = async (sessionId, initialHostId, onClose) => {
-    const mcpBridge = spawnMcpBridge(sessionId, {
-      ...cliOptions,
-      onClose,
-    });
+  const connectRemoteMcpTools = async (
+    sessionId,
+    initialHostId,
+    onClose,
+    drvOverride = null,
+  ) => {
+    const mcpBridge = spawnMcpBridge(
+      sessionId,
+      activeCliOptions({ onClose }, drvOverride),
+    );
     try {
       const initResp = await mcpBridge.request("initialize", {
         protocolVersion: "2024-11-05",
@@ -634,6 +651,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             );
           }
         },
+        drv,
       );
       drv.mcpBridge = connected.mcpBridge;
     } else {
@@ -791,7 +809,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             epoch: drv.epoch,
             resumeOnRunner: Boolean(options.shuttingDown && drv.turnInFlight),
           },
-          cliOptions,
+          activeCliOptions({}, drv),
         );
       } catch {
         // Lease may already have expired or been stolen.
@@ -814,6 +832,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
     }
 
     if (
+      !options.shuttingDown &&
       Array.isArray(drv.savedLocalTools) &&
       typeof pi.setActiveTools === "function"
     ) {
@@ -834,7 +853,10 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       } catch {
         // Best-effort restore of ambient vakhta provider.
       }
-    } else if (typeof pi.unregisterProvider === "function") {
+    } else if (
+      !options.shuttingDown &&
+      typeof pi.unregisterProvider === "function"
+    ) {
       for (const providerName of drv.registeredProviders) {
         try {
           pi.unregisterProvider(providerName);
@@ -844,7 +866,11 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       }
     }
 
-    if (drv.previousModel && typeof pi.setModel === "function") {
+    if (
+      !options.shuttingDown &&
+      drv.previousModel &&
+      typeof pi.setModel === "function"
+    ) {
       try {
         await pi.setModel(drv.previousModel);
       } catch {
@@ -883,7 +909,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
         summary,
         model,
       },
-      cliOptions,
+      activeCliOptions({}, drv),
     );
     drv.lastCheckpointedText = text;
     return true;
@@ -1131,7 +1157,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             drainTimeoutSecs: options.drainTimeoutSecs ?? 15,
             force: Boolean(forceFlag),
           },
-          cliOptions,
+          activeCliOptions(),
         );
 
       // Always acquire the driver lease BEFORE connecting remote MCP tools:
@@ -1413,7 +1439,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             ttlSecs: driverLeaseTtlSecs,
             tools: drv.toolLocality,
           },
-          cliOptions,
+          activeCliOptions({}, drv),
         )
           .then((resp) => {
             if (driverState !== drv) return;
@@ -1474,7 +1500,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
                     drainTimeoutSecs: 5,
                     force: false,
                   },
-                  cliOptions,
+                  activeCliOptions({}, drv),
                 );
                 if (driverState !== drv) return;
                 const nextEpoch = Number(
@@ -1749,7 +1775,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
                 ttlSecs: driverLeaseTtlSecs,
                 tools: driverState.toolLocality,
               },
-              cliOptions,
+              activeCliOptions({}, driverState),
             );
           } catch {
             // Next heartbeat tick will retry.
@@ -1806,7 +1832,7 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
             else promptParts.push(tok);
           }
           if (promptParts.length > 0) params.prompt = promptParts.join(" ");
-          const created = await createSession(params, cliOptions);
+          const created = await createSession(params, activeCliOptions());
           const createdId = created?.session?.session_id;
           if (!createdId) {
             throw new Error("vakhta new response did not include session_id");
@@ -2298,10 +2324,16 @@ export default async function vakhtaExtension(pi, testOptions = {}) {
       }
       const pending = (async () => {
         try {
-          const fastCliOptions = {
-            ...cliOptions,
+          if (ambientRefreshInFlight) {
+            try {
+              await ambientRefreshInFlight;
+            } catch {
+              // Fall back to short-lived CLI if ambient shim failed to start.
+            }
+          }
+          const fastCliOptions = activeCliOptions({
             timeoutMs: Math.min(cliOptions.timeoutMs ?? 12_000, 12_000),
-          };
+          });
           const driverId = `omp-${hostname()}-${process.pid}`;
           const driverTools = resolveDefaultToolsLocality(
             undefined,

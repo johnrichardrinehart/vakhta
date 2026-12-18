@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Method;
@@ -4811,6 +4812,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 "local_token": shim.local_token(),
                 "session_id": id,
                 "routes": route_views,
+                "rpc": as_json,
             });
             if as_json {
                 println!("{}", serde_json::to_string(&ready)?);
@@ -4819,7 +4821,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             let _ = std::io::stdout().flush();
 
-            // Periodically refresh routes and exit cleanly on SIGINT/SIGTERM or stdin EOF.
+            // Periodically refresh routes, serve concurrent warm-mTLS NDJSON
+            // control-plane RPC requests on stdin (when `--json` is enabled),
+            // and exit cleanly on SIGINT/SIGTERM or stdin EOF.
             let refresh_period = std::time::Duration::from_secs(60);
             let mut refresh_tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + refresh_period,
@@ -4827,9 +4831,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             );
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            let mut stdin = tokio::io::stdin();
-            let mut stdin_buf = [0u8; 64];
+            let mut stdin_reader = BufReader::new(tokio::io::stdin());
+            let stdout_lock = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+            let mut stdin_line = String::new();
             loop {
+                stdin_line.clear();
                 tokio::select! {
                     _ = refresh_tick.tick() => {
                         let _ = shim.refresh_routes().await;
@@ -4842,10 +4848,100 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             std::future::pending::<()>().await;
                         }
                     } => break,
-                    res = tokio::io::AsyncReadExt::read(&mut stdin, &mut stdin_buf) => {
+                    res = stdin_reader.read_line(&mut stdin_line) => {
                         match res {
                             Ok(0) | Err(_) => break,
-                            Ok(_) => {}
+                            Ok(_) => {
+                                if !as_json {
+                                    continue;
+                                }
+                                let trimmed = stdin_line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let req: Value = match serde_json::from_str(trimmed) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        let reply = json!({
+                                            "id": Value::Null,
+                                            "ok": false,
+                                            "error": format!("invalid RPC JSON: {err}"),
+                                        });
+                                        if let Ok(encoded) = serde_json::to_string(&reply) {
+                                            let mut out = stdout_lock.lock().await;
+                                            let _ = out.write_all(encoded.as_bytes()).await;
+                                            let _ = out.write_all(b"\n").await;
+                                            let _ = out.flush().await;
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+                                let method_str = req
+                                    .get("method")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("GET")
+                                    .to_ascii_uppercase();
+                                let http_method = match method_str.as_str() {
+                                    "GET" => Some(Method::GET),
+                                    "POST" => Some(Method::POST),
+                                    "PUT" => Some(Method::PUT),
+                                    "PATCH" => Some(Method::PATCH),
+                                    "DELETE" => Some(Method::DELETE),
+                                    _ => None,
+                                };
+                                let path = req
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let body = req.get("body").cloned().filter(|v| !v.is_null());
+                                let rpc_client = client.clone();
+                                let rpc_headers = auth_headers.clone();
+                                let rpc_stdout = Arc::clone(&stdout_lock);
+                                tokio::spawn(async move {
+                                    let reply = match (http_method, path.starts_with("/v1/")) {
+                                        (Some(method), true) => {
+                                            match send_json_request_with_headers(
+                                                &rpc_client,
+                                                method,
+                                                &path,
+                                                body,
+                                                &rpc_headers,
+                                            )
+                                            .await
+                                            {
+                                                Ok(result) => json!({
+                                                    "id": req_id,
+                                                    "ok": true,
+                                                    "result": result,
+                                                }),
+                                                Err(err) => json!({
+                                                    "id": req_id,
+                                                    "ok": false,
+                                                    "error": err.to_string(),
+                                                }),
+                                            }
+                                        }
+                                        (None, _) => json!({
+                                            "id": req_id,
+                                            "ok": false,
+                                            "error": format!("unsupported RPC method '{method_str}'"),
+                                        }),
+                                        (_, false) => json!({
+                                            "id": req_id,
+                                            "ok": false,
+                                            "error": format!("invalid RPC path '{path}'"),
+                                        }),
+                                    };
+                                    if let Ok(encoded) = serde_json::to_string(&reply) {
+                                        let mut out = rpc_stdout.lock().await;
+                                        let _ = out.write_all(encoded.as_bytes()).await;
+                                        let _ = out.write_all(b"\n").await;
+                                        let _ = out.flush().await;
+                                    }
+                                });
+                            }
                         }
                     }
                 }
