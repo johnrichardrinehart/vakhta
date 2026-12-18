@@ -452,17 +452,14 @@ pub async fn run_hold(
                     Err(_) => continue,
                 };
                 client_attached.store(true, Ordering::Release);
-                handle_client(
-                    stream,
+                let pty_ctx = HolderPtyCtx {
                     master_raw,
                     child_pid,
-                    &mut current_size,
-                    &replay,
-                    &modes,
-                    &out_tx,
-                    &mut exit_rx,
-                )
-                .await;
+                    replay: &replay,
+                    modes: &modes,
+                    out_tx: &out_tx,
+                };
+                handle_client(stream, &pty_ctx, &mut current_size, &mut exit_rx).await;
                 client_attached.store(false, Ordering::Release);
                 if let Some(code) = *exit_rx.borrow() {
                     break code;
@@ -479,23 +476,29 @@ pub async fn run_hold(
     Ok(final_code)
 }
 
-async fn handle_client(
-    stream: UnixStream,
+struct HolderPtyCtx<'a> {
     master_raw: RawFd,
     child_pid: libc::pid_t,
+    replay: &'a Arc<Mutex<VecDeque<u8>>>,
+    modes: &'a Arc<Mutex<TerminalModes>>,
+    out_tx: &'a broadcast::Sender<Vec<u8>>,
+}
+
+async fn handle_client(
+    stream: UnixStream,
+    pty: &HolderPtyCtx<'_>,
     current_size: &mut (u16, u16),
-    replay: &Arc<Mutex<VecDeque<u8>>>,
-    modes: &Arc<Mutex<TerminalModes>>,
-    out_tx: &broadcast::Sender<Vec<u8>>,
     exit_rx: &mut watch::Receiver<Option<i32>>,
 ) {
     // Subscribe BEFORE snapshotting the replay buffer so no output is lost in the gap.
-    let mut sub = out_tx.subscribe();
-    let mode_restore = modes
+    let mut sub = pty.out_tx.subscribe();
+    let mode_restore = pty
+        .modes
         .lock()
         .map(|m| m.restore_sequence())
         .unwrap_or_default();
-    let initial_replay: Vec<u8> = replay
+    let initial_replay: Vec<u8> = pty
+        .replay
         .lock()
         .map(|buf| buf.iter().copied().collect())
         .unwrap_or_default();
@@ -578,7 +581,7 @@ async fn handle_client(
                                 _ => {}
                             }
                         }
-                        if !bytes.is_empty() && write_all_fd(master_raw, &bytes).is_err() {
+                        if !bytes.is_empty() && write_all_fd(pty.master_raw, &bytes).is_err() {
                             reader_task.abort();
                             return;
                         }
@@ -587,11 +590,11 @@ async fn handle_client(
                             let rows = u16::from_be_bytes([rbytes[2], rbytes[3]]).max(1);
                             if (cols, rows) != *current_size {
                                 *current_size = (cols, rows);
-                                set_winsize(master_raw, cols, rows);
+                                set_winsize(pty.master_raw, cols, rows);
                             }
                             // SAFETY: `child_pid` is a valid session leader spawned by this holder.
                             unsafe {
-                                let _ = libc::kill(-child_pid, libc::SIGWINCH);
+                                let _ = libc::kill(-pty.child_pid, libc::SIGWINCH);
                             }
                         }
                     }
@@ -600,13 +603,13 @@ async fn handle_client(
                         let rows = u16::from_be_bytes([bytes[2], bytes[3]]).max(1);
                         if (cols, rows) != *current_size {
                             *current_size = (cols, rows);
-                            set_winsize(master_raw, cols, rows);
+                            set_winsize(pty.master_raw, cols, rows);
                         }
                         // Always deliver SIGWINCH on attach/resize so the TUI repaints
                         // with current status bar state and terminal dimensions.
                         // SAFETY: `child_pid` is a valid session leader spawned by this holder.
                         unsafe {
-                            let _ = libc::kill(-child_pid, libc::SIGWINCH);
+                            let _ = libc::kill(-pty.child_pid, libc::SIGWINCH);
                         }
                     }
                     Some(_) => {}
